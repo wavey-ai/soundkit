@@ -7,17 +7,20 @@ description = "Streaming audio decoder pipeline with automatic format detection"
 repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
+default = ["amr", "g729"]
+amr = ["dep:soundkit-amr"]
+g729 = ["dep:soundkit-g729"]
 encodec = ["dep:soundkit-encodec"]
 
 [dependencies]
 soundkit = { path = "../soundkit", version = "0.13.3", features = ["sinc-resampler"] }
 soundkit-encodec = { path = "../soundkit-encodec", optional = true }
 access-unit = "0.1.5"
-soundkit-amr = { path = "../soundkit-amr", version = "0.13.3" }
+soundkit-amr = { path = "../soundkit-amr", version = "0.13.3", optional = true }
 soundkit-g711 = { path = "../soundkit-g711", version = "0.13.3" }
 soundkit-g722 = { path = "../soundkit-g722", version = "0.13.3" }
 soundkit-g726 = { path = "../soundkit-g726", version = "0.13.3" }
-soundkit-g729 = { path = "../soundkit-g729", version = "0.13.3" }
+soundkit-g729 = { path = "../soundkit-g729", version = "0.13.3", optional = true }
 soundkit-gsm = { path = "../soundkit-gsm", version = "0.13.3" }
 soundkit-speex = { path = "../soundkit-speex", version = "0.13.3" }
 soundkit-vorbis = { path = "../soundkit-vorbis", version = "0.13.3" }

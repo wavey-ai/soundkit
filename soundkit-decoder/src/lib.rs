@@ -15,6 +15,7 @@ use soundkit_aac_lc::AacLcDecoder;
 use soundkit_ac3::Ac3Decoder;
 use soundkit_aiff::AiffDecoder;
 use soundkit_alac::{AlacDecoder, AlacPacketDecoder};
+#[cfg(feature = "amr")]
 use soundkit_amr::AmrNbDecoder;
 use soundkit_audio_demux::{
     AudioCodec, AudioDemuxEvent, AudioPacketFormat, AudioTrackConfig, AudioTrackDemuxer,
@@ -27,6 +28,7 @@ pub use soundkit_g711::G711Law;
 use soundkit_g722::G722Decoder;
 use soundkit_g726::G726Decoder;
 pub use soundkit_g726::{G726Packing, G726Rate};
+#[cfg(feature = "g729")]
 use soundkit_g729::G729Decoder;
 use soundkit_gsm::GsmDecoder;
 pub use soundkit_gsm::GsmVariant;
@@ -2154,6 +2156,7 @@ enum FormatDecoder {
     /// Headerless raw PCM stream with caller-provided metadata
     RawPcm(Box<RawPcmStreamProcessor>),
     /// AMR-NB file/raw frame stream
+    #[cfg(feature = "amr")]
     AmrNb(Box<AmrNbDecoder>),
     /// Headerless G.711 stream with caller-provided law/sample metadata
     G711(Box<G711Decoder>),
@@ -2162,6 +2165,7 @@ enum FormatDecoder {
     /// Headerless G.726 8 kHz mono ADPCM stream
     G726(Box<G726Decoder>),
     /// Headerless G.729 8 kbit/s mono stream
+    #[cfg(feature = "g729")]
     G729(Box<G729Decoder>),
     /// Headerless GSM 06.10 8 kHz mono stream
     Gsm(Box<GsmDecoder>),
@@ -2362,6 +2366,7 @@ impl StreamingDecoder for FormatDecoder {
             FormatDecoder::RawPcm(dec) => {
                 process_with_add_api(dec.as_mut(), chunk, |d, data| d.add(data))
             }
+            #[cfg(feature = "amr")]
             FormatDecoder::AmrNb(dec) => decode_i16_with_drain(
                 dec.as_mut(),
                 chunk,
@@ -2410,6 +2415,7 @@ impl StreamingDecoder for FormatDecoder {
                     ))
                 },
             ),
+            #[cfg(feature = "g729")]
             FormatDecoder::G729(dec) => decode_i16_with_drain(
                 dec.as_mut(),
                 chunk,
@@ -2474,10 +2480,12 @@ impl StreamingDecoder for FormatDecoder {
                 Ok(results)
             }
             FormatDecoder::RawPcm(dec) => dec.flush().map(|frame| frame.into_iter().collect()),
+            #[cfg(feature = "amr")]
             FormatDecoder::AmrNb(dec) => {
                 dec.flush()?;
                 Ok(Vec::new())
             }
+            #[cfg(feature = "g729")]
             FormatDecoder::G729(dec) => {
                 dec.flush()?;
                 Ok(Vec::new())
@@ -2562,11 +2570,13 @@ impl DecodePipeline {
     /// Both 3GPP AMR files with `#!AMR\n` magic and raw AMR-NB frame streams
     /// are accepted. AMR-WB is intentionally separate because it has a
     /// different sample rate, frame size, and OpenCORE API.
+    #[cfg(feature = "amr")]
     pub fn spawn_amr_nb() -> Result<DecodePipelineHandle, DecodeError> {
         Self::spawn_amr_nb_with_options(DecodeOptions::default())
     }
 
     /// Create an AMR-NB pipeline with output conversion options.
+    #[cfg(feature = "amr")]
     pub fn spawn_amr_nb_with_options(
         options: DecodeOptions,
     ) -> Result<DecodePipelineHandle, DecodeError> {
@@ -2682,11 +2692,13 @@ impl DecodePipeline {
     }
 
     /// Create a pipeline for headerless G.729 8 kbit/s mono streams.
+    #[cfg(feature = "g729")]
     pub fn spawn_g729() -> Result<DecodePipelineHandle, DecodeError> {
         Self::spawn_g729_with_options(DecodeOptions::default())
     }
 
     /// Create a G.729 pipeline with output conversion options.
+    #[cfg(feature = "g729")]
     pub fn spawn_g729_with_options(
         options: DecodeOptions,
     ) -> Result<DecodePipelineHandle, DecodeError> {
@@ -4167,6 +4179,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "g729")]
     #[test]
     fn test_decode_explicit_g729_stream() {
         let samples: Vec<i16> = (0..240)
@@ -4212,6 +4225,7 @@ mod tests {
         assert_eq!(decoded, expected);
     }
 
+    #[cfg(feature = "amr")]
     #[test]
     fn test_decode_explicit_amr_nb_stream() {
         let data = Bytes::from(
