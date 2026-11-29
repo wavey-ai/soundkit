@@ -1,6 +1,6 @@
 [package]
 name = "soundkit-ogg-opus"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Streaming Ogg Opus decoder built on soundkit and ogg"
@@ -9,8 +9,8 @@ readme = "README.md"
 
 [dependencies]
 frame-header = { version = "0.2.1", optional = true }
-soundkit = { version = "0.13.1", path = "../soundkit" }
-soundkit-opus = { version = "0.13.1", path = "../soundkit-opus", optional = true }
+soundkit = { version = "0.14.0", path = "../soundkit" }
+soundkit-opus = { version = "0.14.0", path = "../soundkit-opus", optional = true }
 tracing = "0.1.40"
 
 [features]

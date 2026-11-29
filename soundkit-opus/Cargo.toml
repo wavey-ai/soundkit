@@ -1,6 +1,6 @@
 [package]
 name = "soundkit-opus"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 license = "MIT AND BSD-3-Clause"
 description = "SoundKit-authored native Opus codec with packet and streaming APIs"
@@ -23,7 +23,7 @@ tuning = []
 trace = []
 
 [dependencies]
-soundkit = { version = "0.13.1", path = "../soundkit" }
+soundkit = { version = "0.14.0", path = "../soundkit" }
 frame-header = "0.2.2"
 tracing = "0.1.40"
 wasm-bindgen = { version = "0.2", optional = true }

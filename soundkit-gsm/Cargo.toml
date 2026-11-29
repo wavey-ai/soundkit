@@ -1,10 +1,10 @@
 [package]
 name = "soundkit-gsm"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust ETSI GSM 06.10 (RPE-LTP) and Microsoft WAV-49 codec for soundkit."
 repository = "https://github.com/wavey-ai/soundkit"
 
 [dependencies]
-soundkit = { path = "../soundkit", version = "0.13.3" }
+soundkit = { path = "../soundkit", version = "0.14.0" }
