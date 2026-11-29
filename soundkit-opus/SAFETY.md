@@ -36,22 +36,38 @@ then use unchecked indexing without changing the scalar operation order.
 The pulse-cache wrapper validates the maximum index in the first cache byte.
 The fixed six-step search cannot read outside that checked range.
 
+The compact ragged CWRS table (`CwrsTable`) validates every row offset and
+monotonic row length at construction time (`const fn new`) and checks the
+dimension, pulse count, and output slice length before any unchecked table
+indexing during encode or decode.
+
 The x86 pitch-correlation wrapper checks AVX2 and FMA support, all input
 ranges, and every output group. Its short tail uses a fixed 15-value mask. The
 selected eight-value mask window remains inside that array for tail lengths
 from one through seven.
 
-The AArch64 radix-5 FFT wrapper checks multiplication overflow, the five value
-blocks, the four packed-twiddle blocks, and NEON support before it uses raw
-pointers. `Complex32` has a C-compatible pair-of-`f32` layout for interleaved
-NEON loads. A direct test compares every output bit with the scalar butterfly.
+The AArch64 NEON FFT wrappers (radix-2 `m == 4`, radix-3, radix-4, radix-4
+`m == 1`, and radix-5) check multiplication overflow, value and packed-twiddle
+slice lengths, and NEON support before using raw pointers. `Complex32` has a
+C-compatible pair-of-`f32` layout for interleaved NEON loads. Direct unit tests
+compare every output bit against scalar butterflies and check invalid-length
+rejection.
+
+The AArch64 NEON MDCT, PVQ search (`pvq_search_full_neon`,
+`pvq_search_pulses_neon`), 8-lane exact pitch correlation (`pitch_xcorr_8_exact`),
+16-lag pitch correlation (`pitch_xcorr_4`), signed 24-bit input conversion
+(`convert_i24_to_f32_neon`), and round-half-to-even PCM conversion
+(`round_f32_to_i32_even`) wrappers validate all slice bounds, strides, and NEON
+support before entering `unsafe` kernels. Direct unit tests verify bit-exact
+output against checked scalar references and boundary/error rejection.
 
 The stereo i24 CELT deemphasis wrapper checks output-length multiplication,
 equal channel lengths, two filter-state values, and output capacity before it
 uses raw pointers. The inner kernel clamps each sample to a finite signed
-24-bit range before it uses unchecked float-to-integer conversion. Direct tests
-cover odd and even lengths, compare every output value and final filter state
-with the scalar calculation, and reject invalid slice lengths.
+24-bit range before float-to-integer conversion (four stereo frames per vector
+iteration on AArch64 NEON plus scalar tail). Direct tests cover odd and even
+lengths, compare every output value and final filter state with the scalar
+calculation, and reject invalid slice lengths.
 
 The wasm32 SIMD128 kernels take checked slices. Each wrapper checks the block
 lengths before the vector loads and stores. The two MDCT pre-rotation heads

@@ -67,44 +67,32 @@ pub fn dual_inner_prod(x: &[f32], y1: &[f32], y2: &[f32], n: usize) -> (f32, f32
 /// `xcorr_kernel_sse`: four correlations `sum[k] += sum_j x[j] * y[j + k]`
 /// accumulated in two interleaved partial sums.
 pub fn xcorr_kernel(x: &[f32], y: &[f32], sum: &mut [f32; 4], len: usize) {
-    let mut s1 = *sum;
-    let mut s2 = [0.0f32; 4];
+    let mut s1 = f32x4::new(*sum);
+    let mut s2 = f32x4::ZERO;
     let mut j = 0usize;
     while j + 3 < len {
-        for k in 0..4 {
-            s1[k] += x[j] * y[j + k];
-        }
-        for k in 0..4 {
-            s2[k] += x[j + 1] * y[j + 1 + k];
-        }
-        for k in 0..4 {
-            s1[k] += x[j + 2] * y[j + 2 + k];
-        }
-        for k in 0..4 {
-            s2[k] += x[j + 3] * y[j + 3 + k];
-        }
+        let y0 = f32x4::new([y[j], y[j + 1], y[j + 2], y[j + 3]]);
+        let y1 = f32x4::new([y[j + 1], y[j + 2], y[j + 3], y[j + 4]]);
+        let y2 = f32x4::new([y[j + 2], y[j + 3], y[j + 4], y[j + 5]]);
+        let y3 = f32x4::new([y[j + 3], y[j + 4], y[j + 5], y[j + 6]]);
+        s1 += f32x4::splat(x[j]) * y0;
+        s2 += f32x4::splat(x[j + 1]) * y1;
+        s1 += f32x4::splat(x[j + 2]) * y2;
+        s2 += f32x4::splat(x[j + 3]) * y3;
         j += 4;
     }
     if j < len {
-        for k in 0..4 {
-            s1[k] += x[j] * y[j + k];
-        }
+        s1 += f32x4::splat(x[j]) * f32x4::new([y[j], y[j + 1], y[j + 2], y[j + 3]]);
         j += 1;
         if j < len {
-            for k in 0..4 {
-                s2[k] += x[j] * y[j + k];
-            }
+            s2 += f32x4::splat(x[j]) * f32x4::new([y[j], y[j + 1], y[j + 2], y[j + 3]]);
             j += 1;
             if j < len {
-                for k in 0..4 {
-                    s1[k] += x[j] * y[j + k];
-                }
+                s1 += f32x4::splat(x[j]) * f32x4::new([y[j], y[j + 1], y[j + 2], y[j + 3]]);
             }
         }
     }
-    for k in 0..4 {
-        sum[k] = s1[k] + s2[k];
-    }
+    *sum = (s1 + s2).to_array();
 }
 
 /// `celt_pitch_xcorr_avx2`: eight lags at a time with eight-lane fused
@@ -134,7 +122,16 @@ pub fn pitch_xcorr_from(
     } else {
         0
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let mut i = if hardware
+        && grouped > 0
+        && crate::kernels::pitch_xcorr_8_exact(x, y, len, grouped, &mut xcorr[..grouped])
+    {
+        grouped
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let mut i = 0usize;
     let _ = (grouped, hardware);
     while i + 7 < max_pitch {
@@ -401,22 +398,20 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
         .zip(departing.iter().zip(arriving))
         .enumerate()
     {
-        if correlation > 0.0 {
-            let xcorr16 = correlation * 1e-12;
-            let num = xcorr16 * xcorr16;
-            if num * best_den[1] > best_num[1] * syy {
-                if num * best_den[0] > best_num[0] * syy {
-                    best_num[1] = best_num[0];
-                    best_den[1] = best_den[0];
-                    best_pitch[1] = best_pitch[0];
-                    best_num[0] = num;
-                    best_den[0] = syy;
-                    best_pitch[0] = i;
-                } else {
-                    best_num[1] = num;
-                    best_den[1] = syy;
-                    best_pitch[1] = i;
-                }
+        let xcorr16 = correlation * 1e-12;
+        let num = xcorr16 * xcorr16;
+        if (correlation > 0.0) & (num * best_den[1] > best_num[1] * syy) {
+            if num * best_den[0] > best_num[0] * syy {
+                best_num[1] = best_num[0];
+                best_den[1] = best_den[0];
+                best_pitch[1] = best_pitch[0];
+                best_num[0] = num;
+                best_den[0] = syy;
+                best_pitch[0] = i;
+            } else {
+                best_num[1] = num;
+                best_den[1] = syy;
+                best_pitch[1] = i;
             }
         }
         syy += incoming * incoming - outgoing * outgoing;
@@ -449,8 +444,11 @@ pub fn pitch_search(
     );
     let best = find_best_pitch(&scratch.xcorr, &scratch.y_lp4, len >> 2, max_pitch >> 2);
     // Only the windows around the coarse peaks need fine correlations.
-    scratch.xcorr.fill(0.0);
     let [first, second] = best;
+    let scan_end = (2 * first.max(second) + 3)
+        .min(fine_lags)
+        .max(2.min(fine_lags));
+    scratch.xcorr[..scan_end].fill(0.0);
     let mut last_end = 0;
     for center in [first.min(second), first.max(second)] {
         let center = 2 * center;
@@ -461,11 +459,15 @@ pub fn pitch_search(
         }
         last_end = end;
     }
-    let best = find_best_pitch(&scratch.xcorr, y, len >> 1, max_pitch >> 1);
+    let best = find_best_pitch(&scratch.xcorr, y, len >> 1, scan_end);
     let offset = if best[0] > 0 && best[0] < (max_pitch >> 1) - 1 {
         let a = scratch.xcorr[best[0] - 1];
         let b = scratch.xcorr[best[0]];
-        let c = scratch.xcorr[best[0] + 1];
+        let c = if best[0] + 1 < scan_end {
+            scratch.xcorr[best[0] + 1]
+        } else {
+            0.0
+        };
         if (c - a) > 0.7 * (b - a) {
             1
         } else if (a - c) > 0.7 * (b - c) {
@@ -533,19 +535,16 @@ pub fn comb_filter_const_in_place(
     g12: f32,
 ) {
     debug_assert!(t >= COMBFILTER_MINPERIOD);
+    let g10v = f32x4::splat(g10);
+    let g11v = f32x4::splat(g11);
+    let g12v = f32x4::splat(g12);
     let mut i = start;
     while i + 3 < n {
-        let mut out = [0.0f32; 4];
-        for (l, value) in out.iter_mut().enumerate() {
-            let k = base + i + l;
-            let x0 = y[k - t - 2];
-            let x1 = y[k - t - 1];
-            let x2 = y[k - t];
-            let x3 = y[k - t + 1];
-            let x4 = y[k - t + 2];
-            *value = (y[k] + g10 * x2) + (g11 * (x3 + x1) + g12 * (x4 + x0));
-        }
-        y[base + i..base + i + 4].copy_from_slice(&out);
+        let k = base + i;
+        let [center, near, far] = comb_taps4(y, k, t);
+        let cur = f32x4::new(y[k..k + 4].try_into().unwrap());
+        let out = (cur + g10v * center) + (g11v * near + g12v * far);
+        y[k..k + 4].copy_from_slice(&out.to_array());
         i += 4;
     }
     while i < n {
@@ -595,13 +594,16 @@ pub fn comb_filter_no_window_gains(
     g11: f32,
     g12: f32,
 ) {
+    let g10v = f32x4::splat(g10);
+    let g11v = f32x4::splat(g11);
+    let g12v = f32x4::splat(g12);
     let mut i = 0usize;
     while i + 3 < n {
-        for l in 0..4 {
-            let k = x_base + i + l;
-            y[i + l] = (x[k] + g10 * x[k - t])
-                + (g11 * (x[k - t + 1] + x[k - t - 1]) + g12 * (x[k - t + 2] + x[k - t - 2]));
-        }
+        let k = x_base + i;
+        let [center, near, far] = comb_taps4(x, k, t);
+        let cur = f32x4::new(x[k..k + 4].try_into().unwrap());
+        let out = (cur + g10v * center) + (g11v * near + g12v * far);
+        y[i..i + 4].copy_from_slice(&out.to_array());
         i += 4;
     }
     while i < n {
@@ -662,5 +664,120 @@ mod tests {
                 assert_eq!(a, b, "len {len} max_pitch {max_pitch}");
             }
         }
+    }
+
+    #[test]
+    fn vectorized_xcorr_and_comb_filters_match_scalar_bit_for_bit() {
+        let mut seed = 42u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 2000.0
+        };
+
+        for len in [1usize, 2, 3, 4, 5, 11, 24, 33] {
+            let x: Vec<f32> = (0..len).map(|_| noise()).collect();
+            let y: Vec<f32> = (0..len + 4).map(|_| noise()).collect();
+            let init = [noise(), noise(), noise(), noise()];
+            let mut got = init;
+            super::xcorr_kernel(&x, &y, &mut got, len);
+
+            let mut s1 = init;
+            let mut s2 = [0.0f32; 4];
+            let mut j = 0usize;
+            while j + 3 < len {
+                for k in 0..4 {
+                    s1[k] += x[j] * y[j + k];
+                }
+                for k in 0..4 {
+                    s2[k] += x[j + 1] * y[j + 1 + k];
+                }
+                for k in 0..4 {
+                    s1[k] += x[j + 2] * y[j + 2 + k];
+                }
+                for k in 0..4 {
+                    s2[k] += x[j + 3] * y[j + 3 + k];
+                }
+                j += 4;
+            }
+            if j < len {
+                for k in 0..4 {
+                    s1[k] += x[j] * y[j + k];
+                }
+                j += 1;
+                if j < len {
+                    for k in 0..4 {
+                        s2[k] += x[j] * y[j + k];
+                    }
+                    j += 1;
+                    if j < len {
+                        for k in 0..4 {
+                            s1[k] += x[j] * y[j + k];
+                        }
+                    }
+                }
+            }
+            let want: [f32; 4] = std::array::from_fn(|k| s1[k] + s2[k]);
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "len {len}");
+        }
+
+        let base = 64usize;
+        let t = 23usize;
+        let n = 75usize;
+        let orig: Vec<f32> = (0..base + n + 8).map(|_| noise()).collect();
+        let [g10, g11, g12] = crate::celt::pitch::GAINS[0];
+
+        let mut got_in_place = orig.clone();
+        super::comb_filter_const_in_place(&mut got_in_place, base, 5, n, t, g10, g11, g12);
+        let mut want_in_place = orig.clone();
+        let mut i = 5usize;
+        while i + 3 < n {
+            let mut out = [0.0f32; 4];
+            for (l, value) in out.iter_mut().enumerate() {
+                let k = base + i + l;
+                *value = (want_in_place[k] + g10 * want_in_place[k - t])
+                    + (g11 * (want_in_place[k - t + 1] + want_in_place[k - t - 1])
+                        + g12 * (want_in_place[k - t + 2] + want_in_place[k - t - 2]));
+            }
+            want_in_place[base + i..base + i + 4].copy_from_slice(&out);
+            i += 4;
+        }
+        while i < n {
+            let k = base + i;
+            want_in_place[k] = want_in_place[k]
+                + g10 * want_in_place[k - t]
+                + g11 * (want_in_place[k - t + 1] + want_in_place[k - t - 1])
+                + g12 * (want_in_place[k - t + 2] + want_in_place[k - t - 2]);
+            i += 1;
+        }
+        assert_eq!(
+            got_in_place.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_in_place.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let mut got_out = vec![0.0f32; n];
+        super::comb_filter_no_window_gains(&orig, base, &mut got_out, t, n, g10, g11, g12);
+        let mut want_out = vec![0.0f32; n];
+        let mut i = 0usize;
+        while i + 3 < n {
+            for l in 0..4 {
+                let k = base + i + l;
+                want_out[i + l] = (orig[k] + g10 * orig[k - t])
+                    + (g11 * (orig[k - t + 1] + orig[k - t - 1])
+                        + g12 * (orig[k - t + 2] + orig[k - t - 2]));
+            }
+            i += 4;
+        }
+        while i < n {
+            let k = base + i;
+            want_out[i] = orig[k]
+                + g10 * orig[k - t]
+                + g11 * (orig[k - t + 1] + orig[k - t - 1])
+                + g12 * (orig[k - t + 2] + orig[k - t - 2]);
+            i += 1;
+        }
+        assert_eq!(
+            got_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 }

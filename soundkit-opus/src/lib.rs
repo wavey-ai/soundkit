@@ -162,27 +162,46 @@ impl OpusStreamEncoder {
                 self.bits_per_sample
             ));
         }
-        self.compact_i16();
-        self.pcm_i16.extend_from_slice(input);
         self.emit_header(output);
 
         let samples_per_packet = self.frame_size * self.channels;
         let mut packets = 0;
-        while self.pcm_i16.len() - self.pcm_start >= samples_per_packet {
-            let end = self.pcm_start + samples_per_packet;
+        let mut rest = input;
+
+        if self.pcm_start < self.pcm_i16.len() {
+            self.compact_i16();
+            let need = samples_per_packet.saturating_sub(self.pcm_i16.len());
+            let take = need.min(rest.len());
+            self.pcm_i16.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pcm_i16.len() >= samples_per_packet {
+                let packet_len = self
+                    .encoder
+                    .encode_i16_into(
+                        &self.pcm_i16[..samples_per_packet],
+                        self.frame_size,
+                        &mut self.packet,
+                    )
+                    .map_err(|error| error.to_string())?;
+                append_length_prefixed_packet(output, &self.packet[..packet_len])?;
+                self.pcm_start = samples_per_packet;
+                self.clear_consumed_i16();
+                packets += 1;
+            }
+        }
+
+        let mut chunks = rest.chunks_exact(samples_per_packet);
+        for chunk in chunks.by_ref() {
             let packet_len = self
                 .encoder
-                .encode_i16_into(
-                    &self.pcm_i16[self.pcm_start..end],
-                    self.frame_size,
-                    &mut self.packet,
-                )
+                .encode_i16_into(chunk, self.frame_size, &mut self.packet)
                 .map_err(|error| error.to_string())?;
             append_length_prefixed_packet(output, &self.packet[..packet_len])?;
-            self.pcm_start = end;
             packets += 1;
         }
-        self.clear_consumed_i16();
+        if !chunks.remainder().is_empty() {
+            self.pcm_i16.extend_from_slice(chunks.remainder());
+        }
         Ok(packets)
     }
 
@@ -194,27 +213,46 @@ impl OpusStreamEncoder {
                 self.bits_per_sample
             ));
         }
-        self.compact_i24();
-        self.pcm_i24.extend_from_slice(input);
         self.emit_header(output);
 
         let samples_per_packet = self.frame_size * self.channels;
         let mut packets = 0;
-        while self.pcm_i24.len() - self.pcm_start >= samples_per_packet {
-            let end = self.pcm_start + samples_per_packet;
+        let mut rest = input;
+
+        if self.pcm_start < self.pcm_i24.len() {
+            self.compact_i24();
+            let need = samples_per_packet.saturating_sub(self.pcm_i24.len());
+            let take = need.min(rest.len());
+            self.pcm_i24.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pcm_i24.len() >= samples_per_packet {
+                let packet_len = self
+                    .encoder
+                    .encode_i24_into(
+                        &self.pcm_i24[..samples_per_packet],
+                        self.frame_size,
+                        &mut self.packet,
+                    )
+                    .map_err(|error| error.to_string())?;
+                append_length_prefixed_packet(output, &self.packet[..packet_len])?;
+                self.pcm_start = samples_per_packet;
+                self.clear_consumed_i24();
+                packets += 1;
+            }
+        }
+
+        let mut chunks = rest.chunks_exact(samples_per_packet);
+        for chunk in chunks.by_ref() {
             let packet_len = self
                 .encoder
-                .encode_i24_into(
-                    &self.pcm_i24[self.pcm_start..end],
-                    self.frame_size,
-                    &mut self.packet,
-                )
+                .encode_i24_into(chunk, self.frame_size, &mut self.packet)
                 .map_err(|error| error.to_string())?;
             append_length_prefixed_packet(output, &self.packet[..packet_len])?;
-            self.pcm_start = end;
             packets += 1;
         }
-        self.clear_consumed_i24();
+        if !chunks.remainder().is_empty() {
+            self.pcm_i24.extend_from_slice(chunks.remainder());
+        }
         Ok(packets)
     }
 
@@ -385,37 +423,34 @@ impl OpusStreamDecoder {
         }
 
         // Parse header if not done yet
-        if !self.header_parsed && self.buffered_len() >= 19 {
+        if !self.header_parsed {
+            if self.buffered_len() < 19 {
+                return Ok(0);
+            }
             let start = self.buffer_start;
             let header = &self.buffer[start..start + 19];
             if !header.starts_with(b"OpusHead") {
                 return Err("Invalid Opus stream: missing OpusHead".to_string());
             }
 
-            self.sample_rate = Some(u32::from_le_bytes([
-                header[12], header[13], header[14], header[15],
-            ]));
-
-            let sample_rate = self.sample_rate.unwrap();
-            if sample_rate == 0 {
-                self.sample_rate = Some(48_000);
-            }
-
-            self.channels = Some(header[9]);
+            let raw_rate = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+            let sample_rate = if raw_rate == 0 { 48_000 } else { raw_rate };
+            let channels = header[9];
             let pre_skip = u16::from_le_bytes([header[10], header[11]]);
-            self.pre_skip_remaining = pre_skip as usize * self.channels.unwrap() as usize;
 
-            let channels = self.channels.unwrap();
-            let decoder = Decoder::new(self.sample_rate.unwrap() as i32, channels as usize)
+            let decoder = Decoder::new(sample_rate as i32, channels as usize)
                 .map_err(|error| error.to_string())?;
 
+            self.sample_rate = Some(sample_rate);
+            self.channels = Some(channels);
+            self.pre_skip_remaining = pre_skip as usize * channels as usize;
             self.decoder = Some(decoder);
             self.scratch_buffer
                 .resize(MAX_OPUS_FRAME_SAMPLES * channels as usize, 0);
             self.header_parsed = true;
 
             debug!(
-                sample_rate_hz = self.sample_rate.unwrap(),
+                sample_rate_hz = sample_rate,
                 channels = channels,
                 pre_skip = pre_skip,
                 "initialized Opus stream decoder"
@@ -474,10 +509,7 @@ impl OpusStreamDecoder {
         let Some(channels) = self.channels else {
             return Ok(None);
         };
-        let mut pcm_bytes = Vec::with_capacity(pcm.len() * 2);
-        for sample in pcm {
-            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
-        }
+        let pcm_bytes = soundkit::audio_bytes::i16s_to_le_bytes(&pcm);
         Ok(Some(AudioData::new(
             16,
             channels,
@@ -964,6 +996,50 @@ mod tests {
             .expect("Failed to write to output file");
 
         encoder.reset().expect("Failed to reset encoder");
+    }
+
+    #[test]
+    fn opus_stream_decoder_waits_for_full_header_and_is_atomic_on_bad_header() {
+        let mut enc = OpusStreamEncoder::new(48_000, 16, 2, 960, 128_000).unwrap();
+        let pcm: Vec<i16> = (0..960 * 2 * 2)
+            .map(|i| ((i as f32 * 0.05).sin() * 8000.0) as i16)
+            .collect();
+        let mut single_shot = Vec::new();
+        enc.add_i16(&pcm, &mut single_shot).unwrap();
+        enc.finish(&mut single_shot).unwrap();
+
+        // Chunked stream encoding must match single-shot byte-for-byte.
+        let mut chunked_enc = OpusStreamEncoder::new(48_000, 16, 2, 960, 128_000).unwrap();
+        let mut chunked_stream = Vec::new();
+        for piece in pcm.chunks(333) {
+            chunked_enc.add_i16(piece, &mut chunked_stream).unwrap();
+        }
+        chunked_enc.finish(&mut chunked_stream).unwrap();
+        assert_eq!(chunked_stream, single_shot);
+
+        // Feeding 1 byte at a time must wait for all 19 header bytes.
+        let mut dec = OpusStreamDecoder::new();
+        let mut decoded = Vec::new();
+        for &byte in &single_shot {
+            dec.decode_i16_into(&[byte], &mut decoded).unwrap();
+        }
+        assert_eq!(dec.sample_rate(), Some(48_000));
+        assert_eq!(dec.channels(), Some(2));
+        assert_eq!(decoded.len(), pcm.len());
+
+        // Starting with [0, 0] before 19 bytes must NOT error with "zero-length packet".
+        let mut dec_wait = OpusStreamDecoder::new();
+        assert_eq!(dec_wait.decode_i16_into(&[0, 0], &mut Vec::new()).unwrap(), 0);
+        assert!(dec_wait.sample_rate().is_none());
+
+        // Invalid OpusHead (0 channels) must fail atomically without mutating state.
+        let mut bad_head = b"OpusHead".to_vec();
+        bad_head.extend_from_slice(&[1, 0, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+        assert_eq!(bad_head.len(), 19);
+        let mut dec_bad = OpusStreamDecoder::new();
+        assert!(dec_bad.decode_i16_into(&bad_head, &mut Vec::new()).is_err());
+        assert!(dec_bad.sample_rate().is_none());
+        assert!(dec_bad.channels().is_none());
     }
 
     #[test]

@@ -23,9 +23,55 @@ fn imul32(a: u32, b: u32) -> u32 {
     a.wrapping_mul(b)
 }
 
+/// Precomputed `ceil(2^64 / d)` reciprocals for `d in 2..=515` so exact 32-bit
+/// floor division `n / d` becomes a single `umulh` instruction instead of a
+/// hardware `udiv` on 64-bit CPUs (covers 100% of `encode_uint`/`decode_uint`
+/// and stereo theta denominators `ft <= 515`).
+const SMALL_DIV_MAX: usize = 515;
+const RECIP_U64: [u64; SMALL_DIV_MAX + 1] = {
+    let mut table = [0u64; SMALL_DIV_MAX + 1];
+    let mut d = 2usize;
+    while d <= SMALL_DIV_MAX {
+        table[d] = (1u128 << 64).div_ceil(d as u128) as u64;
+        d += 1;
+    }
+    table
+};
+
+/// Precomputed `ceil(2^64 / (h + 1)^2)` reciprocals for triangular theta
+/// denominators `ft = (half + 1)^2` with `half in 1..=128` (`qn in 2..=256`).
+const MAX_SQUARE_HALF: usize = 128;
+const SQUARE_RECIP_U64: [u64; MAX_SQUARE_HALF + 1] = {
+    let mut table = [0u64; MAX_SQUARE_HALF + 1];
+    let mut h = 1usize;
+    while h <= MAX_SQUARE_HALF {
+        let d = (h + 1) * (h + 1);
+        table[h] = (1u128 << 64).div_ceil(d as u128) as u64;
+        h += 1;
+    }
+    table
+};
+
 #[inline]
-fn celt_udiv(n: u32, d: u32) -> u32 {
-    n / d
+pub(crate) fn celt_udiv(n: u32, d: u32) -> u32 {
+    if d >= 2 && (d as usize) <= SMALL_DIV_MAX {
+        // For any `n < 2^32` and `d >= 2`, `ceil(2^64 / d) = 2^64 / d + eps`
+        // with `0 <= eps < 1`, so `n * eps / 2^64 < 2^-32 << 1 / d`.
+        // The high 64 bits of the 128-bit product equal `n / d` for every `u32`.
+        ((u128::from(n) * u128::from(RECIP_U64[d as usize])) >> 64) as u32
+    } else {
+        n / d
+    }
+}
+
+#[inline]
+pub(crate) fn celt_udiv_square(n: u32, half: u32) -> u32 {
+    if half >= 1 && (half as usize) <= MAX_SQUARE_HALF {
+        ((u128::from(n) * u128::from(SQUARE_RECIP_U64[half as usize])) >> 64) as u32
+    } else {
+        let side = half + 1;
+        n / (side * side)
+    }
 }
 
 #[inline]
@@ -36,6 +82,7 @@ fn mini(a: u32, b: u32) -> u32 {
 #[derive(Clone, Debug)]
 pub struct RangeEncoder {
     buf: Vec<u8>,
+    prefix: usize,
     storage: u32,
     end_offs: u32,
     end_window: u32,
@@ -72,13 +119,24 @@ impl RangeEncoder {
         Self::with_buffer(size, extra_capacity, Vec::new())
     }
 
-    pub(crate) fn with_buffer(size: usize, extra_capacity: usize, mut buf: Vec<u8>) -> Self {
-        let required_capacity = size.saturating_add(extra_capacity);
+    pub(crate) fn with_buffer(size: usize, extra_capacity: usize, buf: Vec<u8>) -> Self {
+        Self::with_buffer_and_prefix(size, 0, extra_capacity, buf)
+    }
+
+    pub(crate) fn with_buffer_and_prefix(
+        size: usize,
+        prefix: usize,
+        extra_capacity: usize,
+        mut buf: Vec<u8>,
+    ) -> Self {
+        let total = size.saturating_add(prefix);
+        let required_capacity = total.saturating_add(extra_capacity);
         buf.reserve(required_capacity.saturating_sub(buf.len()));
-        buf.resize(size, 0);
-        buf.fill(0);
+        buf.resize(total, 0);
+        buf[..total].fill(0);
         Self {
             buf,
+            prefix,
             storage: size as u32,
             end_offs: 0,
             end_window: 0,
@@ -94,7 +152,7 @@ impl RangeEncoder {
     }
 
     pub fn buffer(&self) -> &[u8] {
-        &self.buf[..self.storage as usize]
+        &self.buf[self.prefix..self.prefix + self.storage as usize]
     }
 
     pub fn range_data(&self) -> &[u8] {
@@ -102,7 +160,7 @@ impl RangeEncoder {
     }
 
     pub(crate) fn into_range_data(mut self) -> Vec<u8> {
-        self.buf.truncate(self.storage as usize);
+        self.buf.truncate(self.prefix + self.storage as usize);
         self.buf
     }
 
@@ -150,25 +208,25 @@ impl RangeEncoder {
         let end = self.storage as usize;
         debug_assert!(start <= end);
         saved.clear();
-        saved.extend_from_slice(&self.buf[start..end]);
+        saved.extend_from_slice(&self.buf[self.prefix + start..self.prefix + end]);
     }
 
     pub(crate) fn restore_buffer_tail(&mut self, start: usize, saved: &[u8]) {
         let end = self.storage as usize;
         debug_assert_eq!(saved.len(), end.saturating_sub(start));
-        self.buf[start..end].copy_from_slice(saved);
+        self.buf[self.prefix + start..self.prefix + end].copy_from_slice(saved);
     }
 
     pub(crate) fn copy_buffer_range_into(&self, start: usize, end: usize, saved: &mut Vec<u8>) {
         debug_assert!(start <= end && end <= self.storage as usize);
         saved.clear();
-        saved.extend_from_slice(&self.buf[start..end]);
+        saved.extend_from_slice(&self.buf[self.prefix + start..self.prefix + end]);
     }
 
     pub(crate) fn restore_buffer_range(&mut self, start: usize, saved: &[u8]) {
         let end = start + saved.len();
         debug_assert!(end <= self.storage as usize);
-        self.buf[start..end].copy_from_slice(saved);
+        self.buf[self.prefix + start..self.prefix + end].copy_from_slice(saved);
     }
 
     pub fn storage_bytes(&self) -> usize {
@@ -193,7 +251,7 @@ impl RangeEncoder {
         if self.offs + self.end_offs >= self.storage {
             -1
         } else {
-            self.buf[self.offs as usize] = value as u8;
+            self.buf[self.prefix + self.offs as usize] = value as u8;
             self.offs += 1;
             0
         }
@@ -204,7 +262,7 @@ impl RangeEncoder {
             -1
         } else {
             self.end_offs += 1;
-            self.buf[(self.storage - self.end_offs) as usize] = value as u8;
+            self.buf[self.prefix + (self.storage - self.end_offs) as usize] = value as u8;
             0
         }
     }
@@ -242,6 +300,23 @@ impl RangeEncoder {
 
     pub fn encode(&mut self, fl: u32, fh: u32, ft: u32) {
         let r = celt_udiv(self.rng, ft);
+        if fl > 0 {
+            self.val = self
+                .val
+                .wrapping_add(self.rng.wrapping_sub(imul32(r, ft - fl)));
+            self.rng = imul32(r, fh - fl);
+        } else {
+            self.rng = self.rng.wrapping_sub(imul32(r, ft - fh));
+        }
+        self.normalize();
+    }
+
+    /// Encodes a symbol with square denominator `ft = (half + 1)^2` using the
+    /// precomputed reciprocal table instead of hardware division.
+    #[inline]
+    pub(crate) fn encode_square(&mut self, fl: u32, fh: u32, half: u32) {
+        let ft = (half + 1) * (half + 1);
+        let r = celt_udiv_square(self.rng, half);
         if fl > 0 {
             self.val = self
                 .val
@@ -346,7 +421,7 @@ impl RangeEncoder {
         let shift = EC_SYM_BITS as u32 - nbits;
         let mask = ((1u32 << nbits) - 1) << shift;
         if self.offs > 0 {
-            self.buf[0] = ((self.buf[0] as u32 & !mask) | (val << shift)) as u8;
+            self.buf[self.prefix] = ((self.buf[self.prefix] as u32 & !mask) | (val << shift)) as u8;
         } else if self.rem >= 0 {
             self.rem = ((self.rem as u32 & !mask) | (val << shift)) as i32;
         } else if self.rng <= (EC_CODE_TOP >> nbits) {
@@ -359,13 +434,13 @@ impl RangeEncoder {
 
     pub fn shrink(&mut self, size: usize) {
         let end_offs = self.end_offs as usize;
-        if size > self.buf.len() {
+        if size > self.buf.len().saturating_sub(self.prefix) || size < end_offs {
             self.error = -1;
             return;
         }
         if end_offs > 0 {
-            let src_start = self.storage as usize - end_offs;
-            let dst_start = size - end_offs;
+            let src_start = self.prefix + self.storage as usize - end_offs;
+            let dst_start = self.prefix + size - end_offs;
             self.buf
                 .copy_within(src_start..src_start + end_offs, dst_start);
         }
@@ -401,7 +476,7 @@ impl RangeEncoder {
             let start = self.offs as usize;
             let end_clear = (self.storage - self.end_offs) as usize;
             if end_clear > start {
-                self.buf[start..end_clear].fill(0);
+                self.buf[self.prefix + start..self.prefix + end_clear].fill(0);
             }
             if used > 0 {
                 if self.end_offs >= self.storage {
@@ -416,7 +491,7 @@ impl RangeEncoder {
                         };
                         self.error = -1;
                     }
-                    let byte = (self.storage - self.end_offs - 1) as usize;
+                    let byte = self.prefix + (self.storage - self.end_offs - 1) as usize;
                     self.buf[byte] |= window as u8;
                 }
             }
@@ -523,6 +598,16 @@ impl<'a> RangeDecoder<'a> {
 
     pub fn decode(&mut self, ft: u32) -> u32 {
         self.ext = celt_udiv(self.rng, ft);
+        let s = self.val / self.ext;
+        ft - mini(s + 1, ft)
+    }
+
+    /// Decodes a symbol with square denominator `ft = (half + 1)^2` using the
+    /// precomputed reciprocal table instead of hardware division for `rng / ft`.
+    #[inline]
+    pub(crate) fn decode_square(&mut self, half: u32) -> u32 {
+        let ft = (half + 1) * (half + 1);
+        self.ext = celt_udiv_square(self.rng, half);
         let s = self.val / self.ext;
         ft - mini(s + 1, ft)
     }
@@ -796,6 +881,86 @@ mod decoder_tests {
                     assert_eq!(actual.nbits_total, scalar.nbits_total);
                     assert_eq!(actual.head, scalar.head);
                     assert_eq!(actual.rem, scalar.rem);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shrink_rejects_size_smaller_than_end_offs_and_prefix_matches_unprefixed() {
+        use super::RangeEncoder;
+        let mut enc = RangeEncoder::new(8);
+        enc.encode_bits(0xdead_beef, 32);
+        enc.encode_bits(0x1234_5678, 32);
+        assert!(enc.end_offs > 2);
+        enc.shrink(1);
+        assert_ne!(enc.error(), 0);
+
+        let mut plain = RangeEncoder::with_buffer_and_prefix(32, 0, 0, Vec::new());
+        let mut prefixed = RangeEncoder::with_buffer_and_prefix(32, 1, 0, Vec::new());
+        for (fl, fh, ft) in [(0, 1, 4), (2, 3, 5), (1, 4, 7)] {
+            plain.encode(fl, fh, ft);
+            prefixed.encode(fl, fh, ft);
+        }
+        plain.encode_bits(0x5a, 7);
+        prefixed.encode_bits(0x5a, 7);
+        plain.shrink(16);
+        prefixed.shrink(16);
+        plain.patch_initial_bits(1, 1);
+        prefixed.patch_initial_bits(1, 1);
+        plain.finish();
+        prefixed.finish();
+        assert_eq!(plain.error(), 0);
+        assert_eq!(prefixed.error(), 0);
+        let mut with_toc = prefixed.into_range_data();
+        with_toc[0] = 0xfc;
+        assert_eq!(with_toc[0], 0xfc);
+        assert_eq!(&with_toc[1..], plain.into_range_data().as_slice());
+    }
+
+    #[test]
+    fn reciprocal_udiv_matches_exact_division_across_bounds() {
+        use super::{celt_udiv, celt_udiv_square, MAX_SQUARE_HALF, SMALL_DIV_MAX};
+
+        let boundary_numerators = [
+            0u32,
+            1,
+            2,
+            3,
+            4,
+            255,
+            256,
+            515,
+            16_384,
+            65_535,
+            1 << 23,
+            1 << 24,
+            0x7fff_ffff,
+            0x8000_0000,
+            u32::MAX - 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for d in 1..=(SMALL_DIV_MAX as u32 + 4) {
+            for &n in &boundary_numerators {
+                assert_eq!(celt_udiv(n, d), n / d, "n={n}, d={d}");
+            }
+            for k in [1u32, 2, 17, 1024, (u32::MAX / d).saturating_sub(1), u32::MAX / d] {
+                let prod = k.saturating_mul(d);
+                for n in [prod.saturating_sub(1), prod, prod.saturating_add(1)] {
+                    assert_eq!(celt_udiv(n, d), n / d, "n={n}, d={d}");
+                }
+            }
+        }
+        for half in 1..=(MAX_SQUARE_HALF as u32 + 2) {
+            let ft = (half + 1) * (half + 1);
+            for &n in &boundary_numerators {
+                assert_eq!(celt_udiv_square(n, half), n / ft, "n={n}, half={half}");
+            }
+            for k in [1u32, 2, 17, (u32::MAX / ft).saturating_sub(1), u32::MAX / ft] {
+                let prod = k.saturating_mul(ft);
+                for n in [prod.saturating_sub(1), prod, prod.saturating_add(1)] {
+                    assert_eq!(celt_udiv_square(n, half), n / ft, "n={n}, half={half}");
                 }
             }
         }

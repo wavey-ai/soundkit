@@ -570,17 +570,19 @@ pub fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool, n: usize) -> i32 {
 
     let mut emid = 1e-15f32;
     let mut eside = 1e-15f32;
+    let xv = &x[..n];
+    let yv = &y[..n];
     if stereo {
-        for i in 0..n {
-            let mid = 0.5 * (x[i] + y[i]);
-            let side = 0.5 * (x[i] - y[i]);
+        for (&a, &b) in xv.iter().zip(yv) {
+            let mid = 0.5 * (a + b);
+            let side = 0.5 * (a - b);
             emid += mid * mid;
             eside += side * side;
         }
     } else {
-        for i in 0..n {
-            emid += x[i] * x[i];
-            eside += y[i] * y[i];
+        for (&a, &b) in xv.iter().zip(yv) {
+            emid += a * a;
+            eside += b * b;
         }
     }
 
@@ -843,7 +845,9 @@ trait ThetaCoder {
     fn theta_uint(&mut self, value: usize, ft: u32) -> usize;
     fn theta_bit(&mut self, value: bool, logp: u32) -> bool;
     fn theta_encode(&mut self, fl: u32, fh: u32, ft: u32);
+    fn theta_encode_square(&mut self, fl: u32, fh: u32, half: u32);
     fn theta_decode(&mut self, ft: u32) -> u32;
+    fn theta_decode_square(&mut self, half: u32) -> u32;
     fn theta_update(&mut self, fl: u32, fh: u32, ft: u32);
 }
 
@@ -873,7 +877,17 @@ impl ThetaCoder for RangeEncoder {
     }
 
     #[inline]
+    fn theta_encode_square(&mut self, fl: u32, fh: u32, half: u32) {
+        self.encode_square(fl, fh, half);
+    }
+
+    #[inline]
     fn theta_decode(&mut self, _ft: u32) -> u32 {
+        unreachable!("decode-only theta operation while encoding")
+    }
+
+    #[inline]
+    fn theta_decode_square(&mut self, _half: u32) -> u32 {
         unreachable!("decode-only theta operation while encoding")
     }
 
@@ -907,8 +921,18 @@ impl ThetaCoder for RangeDecoder<'_> {
     }
 
     #[inline]
+    fn theta_encode_square(&mut self, _fl: u32, _fh: u32, _half: u32) {
+        unreachable!("encode-only theta operation while decoding")
+    }
+
+    #[inline]
     fn theta_decode(&mut self, ft: u32) -> u32 {
         self.decode(ft)
+    }
+
+    #[inline]
+    fn theta_decode_square(&mut self, half: u32) -> u32 {
+        self.decode_square(half)
     }
 
     #[inline]
@@ -1122,12 +1146,11 @@ fn compute_theta_impl<C: ThetaCoder + ?Sized>(
             } else {
                 ((half + 1) * (half + 1)) - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1)
             };
-            let ft = (half + 1) * (half + 1);
-            coder.theta_encode(fl as u32, (fl + fs) as u32, ft as u32);
+            coder.theta_encode_square(fl as u32, (fl + fs) as u32, half as u32);
         } else {
             let half = qn >> 1;
             let ft = (half + 1) * (half + 1);
-            let fm = coder.theta_decode(ft as u32);
+            let fm = coder.theta_decode_square(half as u32);
             itheta = decode_triangular_theta(qn, fm);
             let fs = if itheta <= half {
                 itheta + 1
@@ -1142,7 +1165,7 @@ fn compute_theta_impl<C: ThetaCoder + ?Sized>(
             coder.theta_update(fl as u32, (fl + fs) as u32, ft as u32);
         }
 
-        itheta = itheta * 16384 / qn;
+        itheta = crate::celt::entropy::celt_udiv((itheta * 16384) as u32, qn as u32) as i32;
         if encode && stereo {
             if itheta == 0 {
                 intensity_stereo(ctx.mode, x, y, ctx.band_e, ctx.band, n);

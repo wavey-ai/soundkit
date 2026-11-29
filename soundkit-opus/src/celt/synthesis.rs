@@ -409,6 +409,19 @@ pub fn deemphasis_interleaved_i16_into(
     Ok(())
 }
 
+pub(crate) fn deemphasis_interleaved_i16_slice(
+    mode: &CeltMode,
+    channels: &[Vec<f32>],
+    preemph_mem: &mut [f32],
+    pcm: &mut [i16],
+) -> Result<usize> {
+    let (n, c_count) = deemphasis_shape(channels, preemph_mem)?;
+    let required = n.checked_mul(c_count).ok_or(Error::BadArg)?;
+    let pcm = pcm.get_mut(..required).ok_or(Error::BufferTooSmall)?;
+    deemphasis_interleaved_i16_prepared(mode, channels, preemph_mem, pcm);
+    Ok(n)
+}
+
 fn deemphasis_interleaved_i16_prepared(
     mode: &CeltMode,
     channels: &[Vec<f32>],

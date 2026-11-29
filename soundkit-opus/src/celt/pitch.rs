@@ -58,6 +58,12 @@ pub(crate) struct PrefilterHistory {
 }
 
 impl PrefilterHistory {
+    pub(crate) fn reset(&mut self) {
+        for channel in &mut self.samples {
+            channel.fill(0.0);
+        }
+        self.head = 0;
+    }
     pub(crate) fn new(channels: usize) -> Self {
         Self {
             samples: vec![vec![0.0; 2 * COMBFILTER_MAXPERIOD]; channels],
@@ -94,22 +100,47 @@ fn prefilter_channels(samples: &[Vec<f32>], start: usize, end: usize) -> [&[f32]
     [channel(0), channel(1)]
 }
 
-fn tone_lpc(x: &[f32], delay: usize) -> Option<[f32; 2]> {
+fn tone_lpc(x: &[f32], delay: usize, exact: bool) -> Option<[f32; 2]> {
     debug_assert!(x.len() > 2 * delay);
     let len = x.len();
-    let mut r00 = 0.0f32;
-    let mut r01 = 0.0f32;
-    let mut r02 = 0.0f32;
     let count = len - 2 * delay;
-    for ((&current, &first_delay), &second_delay) in x[..count]
-        .iter()
-        .zip(&x[delay..delay + count])
-        .zip(&x[2 * delay..])
-    {
-        r00 += current * current;
-        r01 += current * first_delay;
-        r02 += current * second_delay;
-    }
+    let (mut r00, mut r01, mut r02) = if exact {
+        let mut r00 = 0.0f32;
+        let mut r01 = 0.0f32;
+        let mut r02 = 0.0f32;
+        for ((&current, &first_delay), &second_delay) in x[..count]
+            .iter()
+            .zip(&x[delay..delay + count])
+            .zip(&x[2 * delay..])
+        {
+            r00 += current * current;
+            r01 += current * first_delay;
+            r02 += current * second_delay;
+        }
+        (r00, r01, r02)
+    } else {
+        let mut s0 = f32x4::ZERO;
+        let mut s1 = f32x4::ZERO;
+        let mut s2 = f32x4::ZERO;
+        let (c0, c0_tail) = x[..count].as_chunks::<4>();
+        let (c1, c1_tail) = x[delay..delay + count].as_chunks::<4>();
+        let (c2, c2_tail) = x[2 * delay..2 * delay + count].as_chunks::<4>();
+        for ((&a, &b), &c) in c0.iter().zip(c1).zip(c2) {
+            let va = f32x4::new(a);
+            s0 += va * va;
+            s1 += va * f32x4::new(b);
+            s2 += va * f32x4::new(c);
+        }
+        let mut r00 = s0.reduce_add();
+        let mut r01 = s1.reduce_add();
+        let mut r02 = s2.reduce_add();
+        for ((&a, &b), &c) in c0_tail.iter().zip(c1_tail).zip(c2_tail) {
+            r00 += a * a;
+            r01 += a * b;
+            r02 += a * c;
+        }
+        (r00, r01, r02)
+    };
 
     let mut edges = 0.0f32;
     for i in 0..delay {
@@ -201,7 +232,7 @@ pub fn tone_detect_mode(
     }
 
     let mut delay = 1usize;
-    let mut lpc = tone_lpc(x, delay);
+    let mut lpc = tone_lpc(x, delay, exact);
     while delay <= sample_rate / 3_000
         && match lpc {
             None => true,
@@ -209,7 +240,7 @@ pub fn tone_detect_mode(
         }
     {
         delay *= 2;
-        lpc = tone_lpc(x, delay);
+        lpc = tone_lpc(x, delay, exact);
     }
 
     let Some([lpc0, lpc1]) = lpc else {
@@ -253,6 +284,54 @@ fn inner_prod(x: &[f32], y: &[f32], len: usize) -> f32 {
 
 fn autocorr(x: &[f32], lag: usize, n: usize, ac: &mut Vec<f32>) {
     ac.resize(lag + 1, 0.0);
+    if lag == 4 && n >= 8 {
+        // Compute all five whitening lags in one SIMD pass (4-wide accumulators)
+        // instead of five serial float reduction loops.
+        let mut s0 = f32x4::ZERO;
+        let mut s1 = f32x4::ZERO;
+        let mut s2 = f32x4::ZERO;
+        let mut s3 = f32x4::ZERO;
+        let mut s4 = f32x4::ZERO;
+        let mut i = 4usize;
+        while i + 4 <= n {
+            let x0 = f32x4::new([x[i], x[i + 1], x[i + 2], x[i + 3]]);
+            let x1 = f32x4::new([x[i - 1], x[i], x[i + 1], x[i + 2]]);
+            let x2 = f32x4::new([x[i - 2], x[i - 1], x[i], x[i + 1]]);
+            let x3 = f32x4::new([x[i - 3], x[i - 2], x[i - 1], x[i]]);
+            let x4 = f32x4::new([x[i - 4], x[i - 3], x[i - 2], x[i - 1]]);
+            s0 += x0 * x0;
+            s1 += x0 * x1;
+            s2 += x0 * x2;
+            s3 += x0 * x3;
+            s4 += x0 * x4;
+            i += 4;
+        }
+        let mut a0 = s0.reduce_add();
+        let mut a1 = s1.reduce_add();
+        let mut a2 = s2.reduce_add();
+        let mut a3 = s3.reduce_add();
+        let mut a4 = s4.reduce_add();
+        while i < n {
+            let xi = x[i];
+            a0 += xi * xi;
+            a1 += xi * x[i - 1];
+            a2 += xi * x[i - 2];
+            a3 += xi * x[i - 3];
+            a4 += xi * x[i - 4];
+            i += 1;
+        }
+        // Add leading samples `i < 4` for each lag `k <= i`.
+        a0 += x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+        a1 += x[1] * x[0] + x[2] * x[1] + x[3] * x[2];
+        a2 += x[2] * x[0] + x[3] * x[1];
+        a3 += x[3] * x[0];
+        ac[0] = a0;
+        ac[1] = a1;
+        ac[2] = a2;
+        ac[3] = a3;
+        ac[4] = a4;
+        return;
+    }
     for k in 0..=lag {
         let mut sum = 0.0f32;
         for i in k..n {
@@ -403,26 +482,32 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize, max_pitch: usize) -> [u
     for sample in y.iter().take(len) {
         syy += sample * sample;
     }
-    for i in 0..max_pitch {
-        if xcorr[i] > 0.0 {
-            let xcorr16 = xcorr[i] * 1e-12;
-            let num = xcorr16 * xcorr16;
-            if num * best_den[1] > best_num[1] * syy {
-                if num * best_den[0] > best_num[0] * syy {
-                    best_num[1] = best_num[0];
-                    best_den[1] = best_den[0];
-                    best_pitch[1] = best_pitch[0];
-                    best_num[0] = num;
-                    best_den[0] = syy;
-                    best_pitch[0] = i;
-                } else {
-                    best_num[1] = num;
-                    best_den[1] = syy;
-                    best_pitch[1] = i;
-                }
+    let departing = &y[..max_pitch];
+    let arriving = &y[len..len + max_pitch];
+    for (i, (&xc, (&outgoing, &incoming))) in xcorr[..max_pitch]
+        .iter()
+        .zip(departing.iter().zip(arriving))
+        .enumerate()
+    {
+        let xcorr16 = xc * 1e-12;
+        let num = xcorr16 * xcorr16;
+        // Combine positivity and threshold test with `&` so the unpredictable
+        // sign of `xcorr[i]` does not cause a ~50% branch misprediction.
+        if (xc > 0.0) & (num * best_den[1] > best_num[1] * syy) {
+            if num * best_den[0] > best_num[0] * syy {
+                best_num[1] = best_num[0];
+                best_den[1] = best_den[0];
+                best_pitch[1] = best_pitch[0];
+                best_num[0] = num;
+                best_den[0] = syy;
+                best_pitch[0] = i;
+            } else {
+                best_num[1] = num;
+                best_den[1] = syy;
+                best_pitch[1] = i;
             }
         }
-        syy += y[i + len] * y[i + len] - y[i] * y[i];
+        syy += incoming * incoming - outgoing * outgoing;
         syy = syy.max(1.0);
     }
 
@@ -451,22 +536,31 @@ fn pitch_search(
     pitch_xcorr(x_lp4, y_lp4, len >> 2, max_pitch >> 2, xcorr);
     let best_pitch = find_best_pitch(xcorr, y_lp4, len >> 2, max_pitch >> 2);
 
-    xcorr.resize(max_pitch >> 1, 0.0);
-    xcorr[..max_pitch >> 1].fill(0.0);
-    for i in 0..max_pitch >> 1 {
-        if (i as isize - 2 * best_pitch[0] as isize).abs() > 2
-            && (i as isize - 2 * best_pitch[1] as isize).abs() > 2
-        {
-            continue;
+    let fine_lags = max_pitch >> 1;
+    xcorr.resize(fine_lags, 0.0);
+    let [first, second] = best_pitch;
+    let scan_end = (2 * first.max(second) + 3).min(fine_lags).max(2.min(fine_lags));
+    xcorr[..scan_end].fill(0.0);
+    let mut last_end = 0usize;
+    for center in [first.min(second), first.max(second)] {
+        let center = 2 * center;
+        let end = (center + 3).min(fine_lags);
+        let start = center.saturating_sub(2).max(last_end).min(end);
+        for i in start..end {
+            xcorr[i] = inner_prod(x_lp, &y[i..], len >> 1).max(-1.0);
         }
-        xcorr[i] = inner_prod(x_lp, &y[i..], len >> 1).max(-1.0);
+        last_end = end;
     }
-    let best_pitch = find_best_pitch(xcorr, y, len >> 1, max_pitch >> 1);
+    let best_pitch = find_best_pitch(xcorr, y, len >> 1, scan_end);
 
     let offset = if best_pitch[0] > 0 && best_pitch[0] < (max_pitch >> 1) - 1 {
         let a = xcorr[best_pitch[0] - 1];
         let b = xcorr[best_pitch[0]];
-        let c = xcorr[best_pitch[0] + 1];
+        let c = if best_pitch[0] + 1 < scan_end {
+            xcorr[best_pitch[0] + 1]
+        } else {
+            0.0
+        };
         if c - a > 0.7 * (b - a) {
             1
         } else if a - c > 0.7 * (b - c) {

@@ -10,12 +10,16 @@ pub fn pcm_soft_clip(pcm: &mut [f32], channels: usize, softclip_mem: &mut [f32])
 
     let frame_size = pcm.len() / channels;
     for c in 0..channels {
-        let mut a = softclip_mem[c];
+        let mut a = if softclip_mem[c].is_finite() {
+            softclip_mem[c]
+        } else {
+            0.0
+        };
         let mut i = 0usize;
         while i < frame_size {
             let idx = i * channels + c;
             let x = pcm[idx];
-            if x * a >= 0.0 {
+            if !x.is_finite() || x * a >= 0.0 {
                 break;
             }
             pcm[idx] = x + a * x * x;
@@ -26,7 +30,13 @@ pub fn pcm_soft_clip(pcm: &mut [f32], channels: usize, softclip_mem: &mut [f32])
         let first = pcm[c];
         loop {
             while curr < frame_size {
-                let x = pcm[curr * channels + c];
+                let idx = curr * channels + c;
+                let x = pcm[idx];
+                if x.is_nan() {
+                    pcm[idx] = 0.0;
+                    curr += 1;
+                    continue;
+                }
                 if !(-1.0..=1.0).contains(&x) {
                     break;
                 }
@@ -54,6 +64,11 @@ pub fn pcm_soft_clip(pcm: &mut [f32], channels: usize, softclip_mem: &mut [f32])
                     peak = end;
                 }
                 end += 1;
+            }
+            if end == curr {
+                pcm[curr * channels + c] = 0.0;
+                curr += 1;
+                continue;
             }
 
             if maxval > 1.0 {
@@ -88,4 +103,27 @@ pub fn pcm_soft_clip(pcm: &mut [f32], channels: usize, softclip_mem: &mut [f32])
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pcm_soft_clip;
+
+    #[test]
+    fn pcm_soft_clip_handles_nan_and_infinities_without_looping() {
+        let mut pcm = [
+            f32::NAN,
+            0.5,
+            1.5,
+            f32::INFINITY,
+            -1.5,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.25,
+        ];
+        let mut mem = [f32::NAN, 0.0];
+        pcm_soft_clip(&mut pcm, 2, &mut mem).unwrap();
+        assert!(pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(mem.iter().all(|s| s.is_finite()));
+    }
 }

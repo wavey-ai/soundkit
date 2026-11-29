@@ -222,6 +222,9 @@ pub fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
 
 pub fn float_to_i16(x: f32) -> i16 {
     let x = (x * 32768.0).clamp(-32768.0, 32767.0);
+    if x.is_nan() {
+        return 0;
+    }
     floor_bounded_to_i32(x + 0.5) as i16
 }
 
@@ -250,4 +253,18 @@ pub fn opus_limit2_checkwithin1(samples: &mut [f32]) -> bool {
         *sample = sample.clamp(-2.0, 2.0);
     }
     within
+}
+
+#[cfg(test)]
+mod tests {
+    use super::float_to_i16;
+
+    #[test]
+    fn float_to_i16_handles_nan_and_extrema() {
+        assert_eq!(float_to_i16(f32::NAN), 0);
+        assert_eq!(float_to_i16(f32::INFINITY), i16::MAX);
+        assert_eq!(float_to_i16(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(float_to_i16(0.0), 0);
+        assert_eq!(float_to_i16(-1.0), i16::MIN);
+    }
 }
