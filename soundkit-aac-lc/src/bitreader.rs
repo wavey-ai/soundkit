@@ -4,11 +4,20 @@ use crate::error::{AacLcError, Result};
 pub struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
+    /// Left-aligned 64-bit MSB-first register cache holding `cached_bits` valid
+    /// bits starting at `bit_pos` (lower `64 - cached_bits` bits are zero).
+    cache: u64,
+    cached_bits: u8,
 }
 
 impl<'a> BitReader<'a> {
     pub const fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
+        Self {
+            data,
+            bit_pos: 0,
+            cache: 0,
+            cached_bits: 0,
+        }
     }
 
     pub const fn bit_pos(&self) -> usize {
@@ -27,10 +36,43 @@ impl<'a> BitReader<'a> {
         self.remaining_bits() == 0
     }
 
+    /// Loads 57..=64 bits starting at `self.bit_pos` into `self.cache` in a
+    /// single unaligned 8-byte load when at least 8 source bytes remain.
+    #[inline(always)]
+    fn try_refill_fast(&mut self) -> bool {
+        let byte_pos = self.bit_pos >> 3;
+        if self.data.len().saturating_sub(byte_pos) >= 8 {
+            // SAFETY: `byte_pos + 8 <= self.data.len()`.
+            let word = unsafe {
+                core::ptr::read_unaligned(self.data.as_ptr().add(byte_pos).cast::<u64>())
+            };
+            let bit_offset = (self.bit_pos & 7) as u8;
+            self.cache = u64::from_be(word) << bit_offset;
+            self.cached_bits = 64 - bit_offset;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn advance_cache(&mut self, bits: u8) {
+        self.bit_pos += usize::from(bits);
+        if bits < self.cached_bits {
+            self.cache <<= bits;
+            self.cached_bits -= bits;
+        } else {
+            self.cache = 0;
+            self.cached_bits = 0;
+        }
+    }
+
+    #[inline(always)]
     pub fn read_bool(&mut self) -> Result<bool> {
         Ok(self.read_bits(1)? != 0)
     }
 
+    #[inline(always)]
     pub fn read_u8(&mut self, bits: u8) -> Result<u8> {
         if bits > 8 {
             return Err(AacLcError::InvalidConfig("read_u8 accepts at most 8 bits"));
@@ -38,6 +80,7 @@ impl<'a> BitReader<'a> {
         Ok(self.read_bits(bits)? as u8)
     }
 
+    #[inline(always)]
     pub fn read_u16(&mut self, bits: u8) -> Result<u16> {
         if bits > 16 {
             return Err(AacLcError::InvalidConfig(
@@ -47,6 +90,7 @@ impl<'a> BitReader<'a> {
         Ok(self.read_bits(bits)? as u16)
     }
 
+    #[inline(always)]
     pub fn read_u32(&mut self, bits: u8) -> Result<u32> {
         self.read_bits(bits)
     }
@@ -59,6 +103,9 @@ impl<'a> BitReader<'a> {
             return Err(AacLcError::InvalidConfig(
                 "cannot read more than 32 bits at once",
             ));
+        }
+        if bits <= self.cached_bits || (self.try_refill_fast() && bits <= self.cached_bits) {
+            return Ok((self.cache >> (64 - u32::from(bits))) as u32);
         }
         if self.remaining_bits() < bits as usize {
             return Err(AacLcError::UnexpectedEof {
@@ -88,15 +135,22 @@ impl<'a> BitReader<'a> {
         Ok((self.peek_bits_unchecked(bits), bits))
     }
 
-    /// Fast fixed-width prefix access for padded interior bytes. AAC VLC
-    /// tables need at most 19 bits, so four source bytes cover the prefix at
-    /// every bit alignment. Only the final three bytes take the checked tail
-    /// path.
+    /// Fast fixed-width prefix access backed by the 64-bit register cache.
+    /// AAC VLC tables need at most 20 bits (16-bit code + up to 4 sign bits),
+    /// so one 8-byte refill serves 3–6 consecutive spectral tuples from
+    /// registers before touching memory again.
     #[inline(always)]
     pub(crate) fn peek_prefix_fast<const MAX_BITS: u8>(&mut self) -> Result<(u32, u8)> {
         debug_assert!(MAX_BITS > 0 && MAX_BITS <= 24);
+        if self.cached_bits >= MAX_BITS || self.try_refill_fast() {
+            return Ok((
+                (self.cache >> (64 - u32::from(MAX_BITS))) as u32,
+                MAX_BITS,
+            ));
+        }
         let byte_pos = self.bit_pos >> 3;
-        if self.data.len() - byte_pos >= 4 {
+        if self.data.len().saturating_sub(byte_pos) >= 4 {
+            // SAFETY: `byte_pos + 4 <= self.data.len()`.
             let word = unsafe {
                 core::ptr::read_unaligned(self.data.as_ptr().add(byte_pos).cast::<u32>())
             };
@@ -109,6 +163,7 @@ impl<'a> BitReader<'a> {
         self.peek_prefix(MAX_BITS)
     }
 
+    #[inline(always)]
     pub fn read_bits(&mut self, bits: u8) -> Result<u32> {
         if bits == 0 {
             return Ok(0);
@@ -118,6 +173,11 @@ impl<'a> BitReader<'a> {
                 "cannot read more than 32 bits at once",
             ));
         }
+        if bits <= self.cached_bits || self.try_refill_fast() {
+            let value = (self.cache >> (64 - u32::from(bits))) as u32;
+            self.advance_cache(bits);
+            return Ok(value);
+        }
         if self.remaining_bits() < bits as usize {
             return Err(AacLcError::UnexpectedEof {
                 requested_bits: bits,
@@ -126,7 +186,7 @@ impl<'a> BitReader<'a> {
         }
 
         let value = self.peek_bits_unchecked(bits);
-        self.bit_pos += usize::from(bits);
+        self.advance_cache(bits);
         Ok(value)
     }
 
@@ -137,36 +197,36 @@ impl<'a> BitReader<'a> {
                 remaining_bits: self.remaining_bits(),
             });
         }
+        if bits < usize::from(self.cached_bits) {
+            self.cache <<= bits as u8;
+            self.cached_bits -= bits as u8;
+        } else {
+            self.cache = 0;
+            self.cached_bits = 0;
+        }
         self.bit_pos += bits;
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn consume_cached_prefix(&mut self, bits: u8) {
         debug_assert!(usize::from(bits) <= self.remaining_bits());
-        self.bit_pos += usize::from(bits);
-    }
-
-    /// Reads a single sign bit without the full `read_bits` accounting path.
-    #[inline]
-    pub(crate) fn read_sign_bit(&mut self) -> Result<bool> {
-        if self.remaining_bits() == 0 {
-            return Err(AacLcError::UnexpectedEof {
-                requested_bits: 1,
-                remaining_bits: 0,
-            });
-        }
-        let bit = self.peek_bits_unchecked(1);
-        self.bit_pos += 1;
-        Ok(bit != 0)
+        self.advance_cache(bits);
     }
 
     /// Reads up to four consecutive spectral sign bits. AAC codebooks never
     /// need more than four signs per tuple.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn read_sign_bits(&mut self, bits: u8) -> Result<u32> {
         debug_assert!(bits <= 4);
         if bits == 0 {
             return Ok(0);
+        }
+        if bits <= self.cached_bits || self.try_refill_fast() {
+            let value = (self.cache >> (64 - u32::from(bits))) as u32;
+            self.advance_cache(bits);
+            return Ok(value);
         }
         if self.remaining_bits() < usize::from(bits) {
             return Err(AacLcError::UnexpectedEof {
@@ -176,7 +236,7 @@ impl<'a> BitReader<'a> {
         }
 
         let value = self.peek_bits_unchecked(bits);
-        self.bit_pos += usize::from(bits);
+        self.advance_cache(bits);
         Ok(value)
     }
 

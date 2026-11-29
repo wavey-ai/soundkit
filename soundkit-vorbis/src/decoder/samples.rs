@@ -53,6 +53,45 @@ pub struct InterleavedPcm16 {
     pub channel_count: usize,
 }
 
+/// Appends interleaved signed 16-bit little-endian PCM directly from planar
+/// channel slices into `out` without allocating an intermediate byte buffer.
+/// Returns the number of output frames written.
+pub fn append_floats_pcm16(
+    floats: &[Vec<f32>],
+    frame_limit: Option<usize>,
+    out: &mut Vec<u8>,
+) -> usize {
+    let channel_count = floats.len();
+    assert!(channel_count > 0);
+    let mut frame_count = floats[0].len();
+    if let Some(limit) = frame_limit {
+        frame_count = frame_count.min(limit);
+    }
+    if frame_count == 0 {
+        return 0;
+    }
+    let byte_len = frame_count * channel_count * 2;
+    let start = out.len();
+    out.resize(start + byte_len, 0);
+    let dst = &mut out[start..];
+    if channel_count == 2 {
+        convert_stereo_pcm16(&floats[0][..frame_count], &floats[1][..frame_count], dst);
+    } else if channel_count == 1 {
+        convert_mono_pcm16(&floats[0][..frame_count], dst);
+    } else {
+        for frame in 0..frame_count {
+            for (channel_index, channel) in floats.iter().enumerate() {
+                write_pcm16(
+                    dst,
+                    (frame * channel_count + channel_index) * 2,
+                    channel[frame],
+                );
+            }
+        }
+    }
+    frame_count
+}
+
 impl Samples for InterleavedPcm16 {
     fn num_samples(&self) -> usize {
         self.bytes.len() / (self.channel_count * 2)

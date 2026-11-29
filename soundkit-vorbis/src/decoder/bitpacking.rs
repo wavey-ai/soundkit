@@ -345,6 +345,19 @@ impl<'a> BitpackCursor<'a> {
     #[inline]
     pub fn read_huffman(&mut self, tree: &VorbisHuffmanTree) -> Result<u32, ()> {
         let byte_pos = self.bit_position >> 3;
+        // Fast path: when 8 bytes remain, at least 57 bits are valid, which covers
+        // every valid Vorbis Huffman codeword (max 32 bits) in one register load.
+        if byte_pos + 8 <= self.inner.len() {
+            let word = u64::from_le_bytes(
+                self.inner[byte_pos..byte_pos + 8]
+                    .try_into()
+                    .expect("checked eight-byte Vorbis Huffman window"),
+            ) >> (self.bit_position & 7);
+            let (consumed, payload) = tree.decode_u64_window(word);
+            self.bit_position += consumed;
+            return Ok(payload);
+        }
+
         let mut iter = if byte_pos + 2 <= self.inner.len() {
             let raw = u16::from_le_bytes([self.inner[byte_pos], self.inner[byte_pos + 1]]);
             let peeked = (raw >> (self.bit_position & 7)) as u8;

@@ -1122,7 +1122,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Rebuilds the cached-reader state at an absolute bit position.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     fn seek_to_bit(&mut self, bit_position: usize) -> io::Result<()> {
         if bit_position > self.bytes.len().saturating_mul(8) {
@@ -1142,12 +1142,13 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Apple silicon can resolve multiple Rice symbols from a single 64-bit
-    /// register window, avoiding a per-symbol L1 load + byte-swap dependency
-    /// chain. Only window exhaustion (~once every 4–8 symbols) reloads the next
+    /// Resolves multiple Rice symbols from a single 64-bit register window on
+    /// native 64-bit targets (arm64 and x86-64), avoiding a per-symbol L1 load
+    /// + byte-swap dependency chain and BitReader ahead-buffer bookkeeping.
+    /// Only window exhaustion (~once every 4–8 symbols) reloads the next
     /// unaligned word, and only packet tails or >=57-bit unary runs fall back to
     /// the cached reader.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     fn decode_rice_partition_direct<F>(
         &mut self,
@@ -1355,7 +1356,7 @@ impl BitSource for BitReader<'_> {
         read_rice_unsigned_default(self, rice_param)
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(target_arch = "wasm32"))]
     fn decode_rice_partition_into<F>(
         &mut self,
         param_bits: u32,
@@ -1369,7 +1370,7 @@ impl BitSource for BitReader<'_> {
         self.decode_rice_partition_direct(param_bits, buffer, map)
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "wasm32")]
     fn decode_rice_partition_into<F>(
         &mut self,
         param_bits: u32,
@@ -1395,66 +1396,32 @@ impl BitSource for BitReader<'_> {
                 return Err(eof_error());
             }
 
-            #[cfg(target_arch = "wasm32")]
-            {
-                // WebAssembly benefits from keeping the window state in
-                // locals across complete symbols; native x86 code generation
-                // does not, so it retains the stateful loop below.
-                let mut cache = self.cache;
-                let mut bits_left = self.bits_left;
-                for slot in &mut buffer[i..] {
-                    let zeros = cache.leading_zeros();
-                    let symbol_bits = zeros + 1 + param_bits;
-                    if symbol_bits >= bits_left {
-                        break;
-                    }
-                    let shifted = cache << (zeros + 1);
-                    let r = if param_bits > 0 {
-                        (shifted >> shift_back) as u32
-                    } else {
-                        0
-                    };
-                    cache = shifted << param_bits;
-                    bits_left -= symbol_bits;
-                    *slot = map(((zeros as u32) << param_bits) | r);
-                    i += 1;
+            // WebAssembly benefits from keeping the window state in locals
+            // across complete symbols.
+            let mut cache = self.cache;
+            let mut bits_left = self.bits_left;
+            for slot in &mut buffer[i..] {
+                let zeros = cache.leading_zeros();
+                let symbol_bits = zeros + 1 + param_bits;
+                if symbol_bits >= bits_left {
+                    break;
                 }
-
-                self.cache = cache;
-                self.bits_left = bits_left;
-                if i == buffer.len() {
-                    return Ok(());
-                }
+                let shifted = cache << (zeros + 1);
+                let r = if param_bits > 0 {
+                    (shifted >> shift_back) as u32
+                } else {
+                    0
+                };
+                cache = shifted << param_bits;
+                bits_left -= symbol_bits;
+                *slot = map(((zeros as u32) << param_bits) | r);
+                i += 1;
             }
 
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                // Resolve symbols while each whole symbol sits in one window:
-                // quotient and remainder resolve with shifts alone.
-                loop {
-                    let zeros = self.cache.leading_zeros();
-                    let symbol_bits = zeros + 1 + param_bits;
-                    if symbol_bits > self.bits_left {
-                        break;
-                    }
-                    let rest = (self.cache << zeros) << 1;
-                    let r = if param_bits > 0 {
-                        (rest >> shift_back) as u32
-                    } else {
-                        0
-                    };
-                    self.bits_left -= symbol_bits;
-                    self.cache = if self.bits_left == 0 {
-                        0
-                    } else {
-                        self.cache << symbol_bits
-                    };
-                    buffer[i] = map(((zeros as u32) << param_bits) | r);
-                    i += 1;
-                    if i == buffer.len() {
-                        return Ok(());
-                    }
-                }
+            self.cache = cache;
+            self.bits_left = bits_left;
+            if i == buffer.len() {
+                return Ok(());
             }
 
             // The inner loop exits for two different reasons and they need

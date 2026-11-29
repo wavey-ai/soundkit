@@ -776,14 +776,99 @@ fn predict_lpc_low_order(raw_coefficients: &[i16], qlp_shift: i16, buffer: &mut 
     // costs far more than the multiplies it saves. A runtime bound keeps one
     // plain scalar chain per output sample.
     let order = raw_coefficients.len();
+    if buffer.len() <= order {
+        return;
+    }
     let mut coefficients = [0i64; 12];
     for j in 0..order {
         coefficients[j] = raw_coefficients[j] as i64;
     }
+
+    // Specialized sliding-register scalar loops for the two dominant subset
+    // FLAC LPC orders (8 and 12) avoid store-to-load forwarding stalls and
+    // per-tap bounds checks across all architectures.
+    if order == 8 {
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = [
+            coefficients[0],
+            coefficients[1],
+            coefficients[2],
+            coefficients[3],
+            coefficients[4],
+            coefficients[5],
+            coefficients[6],
+            coefficients[7],
+        ];
+        let mut s0 = buffer[0] as i64;
+        let mut s1 = buffer[1] as i64;
+        let mut s2 = buffer[2] as i64;
+        let mut s3 = buffer[3] as i64;
+        let mut s4 = buffer[4] as i64;
+        let mut s5 = buffer[5] as i64;
+        let mut s6 = buffer[6] as i64;
+        let mut s7 = buffer[7] as i64;
+        for slot in &mut buffer[8..] {
+            let sum = (c0 * s0 + c1 * s1)
+                + (c2 * s2 + c3 * s3)
+                + (c4 * s4 + c5 * s5)
+                + (c6 * s6 + c7 * s7);
+            let next = ((sum >> qlp_shift) + *slot as i64) as i32;
+            *slot = next;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = s4;
+            s4 = s5;
+            s5 = s6;
+            s6 = s7;
+            s7 = next as i64;
+        }
+        return;
+    }
+
+    if order == 12 {
+        let [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11] = coefficients;
+        let mut s0 = buffer[0] as i64;
+        let mut s1 = buffer[1] as i64;
+        let mut s2 = buffer[2] as i64;
+        let mut s3 = buffer[3] as i64;
+        let mut s4 = buffer[4] as i64;
+        let mut s5 = buffer[5] as i64;
+        let mut s6 = buffer[6] as i64;
+        let mut s7 = buffer[7] as i64;
+        let mut s8 = buffer[8] as i64;
+        let mut s9 = buffer[9] as i64;
+        let mut s10 = buffer[10] as i64;
+        let mut s11 = buffer[11] as i64;
+        for slot in &mut buffer[12..] {
+            let sum = (c0 * s0 + c1 * s1)
+                + (c2 * s2 + c3 * s3)
+                + (c4 * s4 + c5 * s5)
+                + (c6 * s6 + c7 * s7)
+                + (c8 * s8 + c9 * s9)
+                + (c10 * s10 + c11 * s11);
+            let next = ((sum >> qlp_shift) + *slot as i64) as i32;
+            *slot = next;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = s4;
+            s4 = s5;
+            s5 = s6;
+            s6 = s7;
+            s7 = s8;
+            s8 = s9;
+            s9 = s10;
+            s10 = s11;
+            s11 = next as i64;
+        }
+        return;
+    }
+
+    let coefs = &coefficients[..order];
     for i in order..buffer.len() {
         let mut sum = 0i64;
-        for j in 0..order {
-            sum += coefficients[j] * buffer[i - order + j] as i64;
+        for (&coef, &sample) in coefs.iter().zip(&buffer[i - order..i]) {
+            sum += coef * sample as i64;
         }
         buffer[i] = ((sum >> qlp_shift) + buffer[i] as i64) as i32;
     }

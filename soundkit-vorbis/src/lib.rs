@@ -1,11 +1,13 @@
 use frame_header::{EncodingFlag, Endianness};
 mod decoder;
 
-use decoder::audio::{read_audio_packet_generic, PreviousWindowRight};
+use decoder::audio::{
+    read_audio_packet_generic, read_audio_packet_into_pcm16, PreviousWindowRight,
+};
 use decoder::header::{
     read_header_comment, read_header_ident, read_header_setup, IdentHeader, SetupHeader,
 };
-use decoder::samples::{InterleavedPcm16, InterleavedSamples, Samples};
+use decoder::samples::InterleavedSamples;
 use soundkit::audio_types::AudioData;
 use soundkit::ogg::{OggPacket as SharedOggPacket, OggPacketParser as SharedOggPacketParser};
 #[cfg(test)]
@@ -251,25 +253,31 @@ impl VorbisDecoder {
                 mut cur_absgp,
             } => {
                 self.ensure_serial(packet.serial)?;
-                let mut decoded: InterleavedPcm16 =
-                    read_audio_packet_generic(&ident, &setup, &packet.data, &mut pwr)
-                        .map_err(|error| format!("{error:?}"))?;
-
-                if let (Some(previous_absgp), true, Some(page_absgp)) =
+                let frame_limit = if let (Some(previous_absgp), true, Some(page_absgp)) =
                     (cur_absgp, packet.last_in_stream, packet.granule_position)
                 {
-                    decoded.truncate(page_absgp.saturating_sub(previous_absgp) as usize);
-                }
+                    Some(page_absgp.saturating_sub(previous_absgp) as usize)
+                } else {
+                    None
+                };
+                let emitted_frames = read_audio_packet_into_pcm16(
+                    &ident,
+                    &setup,
+                    &packet.data,
+                    &mut pwr,
+                    frame_limit,
+                    pcm_bytes,
+                )
+                .map_err(|error| format!("{error:?}"))?;
 
                 if packet.last_in_page {
                     if let Some(page_absgp) = packet.granule_position {
                         cur_absgp = Some(page_absgp);
                     }
                 } else if let Some(absgp) = cur_absgp.as_mut() {
-                    *absgp += decoded.num_samples() as u64;
+                    *absgp += emitted_frames as u64;
                 }
 
-                pcm_bytes.extend(decoded.bytes);
                 self.state = VorbisDecodeState::Audio {
                     ident,
                     setup,
