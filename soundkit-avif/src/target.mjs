@@ -1,3 +1,5 @@
+import initWasm, { encodeAvifQuantizer } from './soundkit_avif.js';
+
 const DEFAULT_MIN_QUANTIZER = 0;
 const DEFAULT_MAX_QUANTIZER = 63;
 const DEFAULT_SPEED = 2;
@@ -26,7 +28,7 @@ function normalizeRgbaBytes(input, width, height) {
   if (bytes.length !== expected) {
     throw new RangeError(`expected ${expected} RGBA bytes, got ${bytes.length}`);
   }
-  return bytes;
+  return bytes instanceof Uint8ClampedArray ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : bytes;
 }
 
 function clampQuantizer(value, fallback, name) {
@@ -61,18 +63,27 @@ function clampBitDepth(value) {
   return depth;
 }
 
+async function resolveWasmInput(options = {}) {
+  if (options.wasmBinary) return options.wasmBinary;
+  const url = options.locateFile
+    ? options.locateFile('soundkit_avif.wasm', new URL('./', import.meta.url).href)
+    : new URL('./soundkit_avif.wasm', import.meta.url);
+  const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
+  if (isNode && (url instanceof URL ? url.protocol === 'file:' : !/^https?:/.test(String(url)))) {
+    const [{ readFile }, { fileURLToPath }] = await Promise.all([
+      import('node:fs/promises'),
+      import('node:url'),
+    ]);
+    const path = url instanceof URL ? fileURLToPath(url) : url.startsWith('file:') ? fileURLToPath(url) : url;
+    return await readFile(path);
+  }
+  return url;
+}
+
 export async function createAvifEncoder(moduleFactory, init = {}) {
-  const factory = moduleFactory ?? (await import("./soundkit_avif.js")).default;
-  if (typeof factory !== "function") {
-    throw new TypeError("moduleFactory must be an Emscripten module factory");
-  }
-
-  const module = await factory(init);
-
-  function lastError() {
-    const ptr = module._skavif_last_error_ptr();
-    return ptr ? module.UTF8ToString(ptr) : "AVIF encode failed";
-  }
+  const instance = moduleFactory
+    ? await moduleFactory(init)
+    : await initWasm({ module_or_path: await resolveWasmInput(init) });
 
   function encode(input, options) {
     const width = options?.width ?? input?.width;
@@ -82,39 +93,16 @@ export async function createAvifEncoder(moduleFactory, init = {}) {
 
     const quantizer = clampQuantizer(options?.quantizer, 32, "quantizer");
     const speed = clampSpeed(options?.speed);
-    const denoise = clampDenoise(options?.denoise);
+    clampDenoise(options?.denoise);
     const bitDepth = clampBitDepth(options?.bitDepth);
     const monochrome = options?.monochrome !== false;
     const rgba = normalizeRgbaBytes(input, width, height);
 
-    const ptr = module._skavif_malloc(rgba.length);
-    if (!ptr) {
-      throw new Error("failed to allocate WASM input buffer");
-    }
-
     try {
-      module.HEAPU8.set(rgba, ptr);
-      const ok = module._skavif_encode_rgba(
-        ptr,
-        width,
-        height,
-        quantizer,
-        speed,
-        monochrome ? 1 : 0,
-        denoise,
-        bitDepth,
-      );
-      if (!ok) {
-        throw new Error(lastError());
-      }
-      const outPtr = module._skavif_output_ptr();
-      const outSize = module._skavif_output_size();
-      if (!outPtr || outSize <= 0) {
-        throw new Error("encoder returned empty AVIF output");
-      }
-      return new Uint8Array(module.HEAPU8.subarray(outPtr, outPtr + outSize));
-    } finally {
-      module._skavif_free(ptr);
+      return encodeAvifQuantizer(rgba, width, height, quantizer, speed, monochrome, bitDepth);
+    } catch (err) {
+      if (err instanceof Error) throw err;
+      throw new Error(typeof err === 'string' && err ? err : 'AVIF encode failed');
     }
   }
 
@@ -195,9 +183,9 @@ export async function createAvifEncoder(moduleFactory, init = {}) {
   }
 
   return {
-    module,
+    module: instance,
     encode,
     encodeForTarget,
-    rgbaToGreyscale
+    rgbaToGreyscale,
   };
 }

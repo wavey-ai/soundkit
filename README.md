@@ -18,7 +18,7 @@ AVIF encoding, PCM conversion, resampling, and browser-safe streaming.
 | Video decode | `soundkit-video`, `soundkit-dnx` | Pure-Rust H.264, HEVC, VP9, AV1, ProRes, DNxHD, and DNxHR decoding. |
 | Camera RAW | [`soundkit-raw`](soundkit-raw/README.md) | LibRaw WASM decoder, 16-bit camera RGB, metadata, linear colour processing and proportional crop/resize. |
 | HEIF / HEIC | [`soundkit-heif`](soundkit-heif/README.md) | Pure-Rust HEIC/HEIF WASM & native decoder (ISOBMFF/MIAF + `rust_h265`), 8/10/12-bit, tiled grids, alpha, ICC & transforms. |
-| AVIF | [`soundkit-avif`](soundkit-avif/README.md) | WASM encode/decode, 8/10/12-bit samples and checked 10-bit sRGB colour metadata. |
+| AVIF | [`soundkit-avif`](soundkit-avif/README.md) | Pure-Rust WASM & native encode/decode (`rav1e` + `rusty_av1d`), 8/10/12-bit, checked 10-bit sRGB & target-byte modes. |
 | WASM | `soundkit-wasm` | Seekable browser media adapters and deterministic Rust audio/video decode. |
 | Stored streams | `soundkit-stream`, `soundkit-stream-wasm` | SoundKit v2 frame-stream encoding (Opus and FLAC) and the sidecar byte-offset index a player range-seeks with. |
 

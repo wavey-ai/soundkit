@@ -1,9 +1,9 @@
 {
   "name": "@wavey-ai/soundkit-avif",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "AVIF encoding and decoding with WebAssembly, including 10-bit sRGB output.",
-  "license": "SEE LICENSE IN LICENSE",
+  "description": "Pure-Rust AVIF still-image encoding and decoding (rav1e + rusty_av1d WebAssembly), including 10-bit sRGB and target-byte modes.",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/wavey-ai/soundkit.git",
@@ -20,19 +20,16 @@
     "dist",
     "src",
     "scripts",
+    "Cargo.toml",
     "README.md",
-    "LICENSE",
-    "libavif"
+    "LICENSE"
   ],
   "scripts": {
-    "build": "node scripts/build.mjs && node scripts/build-target.mjs",
+    "build": "node scripts/build.mjs",
     "prepare": "npm run build",
     "test": "node --test test/*.test.mjs",
-    "build:target": "node scripts/build-target.mjs",
+    "build:target": "node scripts/build.mjs",
     "test:target": "node --test test/target.test.mjs"
-  },
-  "dependencies": {
-    "@jsquash/avif": "2.1.1"
   },
   "engines": {
     "node": ">=20"
