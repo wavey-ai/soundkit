@@ -1,5 +1,7 @@
+mod rpe_ltp;
+
+use rpe_ltp::GsmCodecState;
 use soundkit::audio_packet::{Decoder, Encoder};
-use std::ptr::NonNull;
 
 pub const GSM_SAMPLE_RATE: u32 = 8_000;
 pub const GSM_CHANNELS: u8 = 1;
@@ -32,47 +34,27 @@ impl GsmVariant {
 }
 
 struct GsmState {
-    ptr: NonNull<gsm_sys::GsmState>,
+    inner: GsmCodecState,
 }
 
 impl GsmState {
     fn new() -> Result<Self, String> {
-        let ptr = unsafe { gsm_sys::gsm_create() };
-        let ptr = NonNull::new(ptr).ok_or_else(|| "failed to initialize GSM state".to_string())?;
-        Ok(Self { ptr })
+        Ok(Self {
+            inner: GsmCodecState::new(),
+        })
     }
 
     fn encode_standard(&mut self, samples: &[i16; GSM_FRAME_SAMPLES]) -> [u8; GSM_FRAME_BYTES] {
-        let mut input = *samples;
-        let mut output = [0u8; GSM_FRAME_BYTES];
-        unsafe { gsm_sys::gsm_encode(self.ptr.as_ptr(), input.as_mut_ptr(), output.as_mut_ptr()) };
-        output
+        self.inner.encode_standard(samples)
     }
 
     fn decode_standard(
         &mut self,
         frame: &[u8; GSM_FRAME_BYTES],
     ) -> Result<[i16; GSM_FRAME_SAMPLES], String> {
-        let mut input = *frame;
-        let mut output = [0i16; GSM_FRAME_SAMPLES];
-        let status = unsafe {
-            gsm_sys::gsm_decode(self.ptr.as_ptr(), input.as_mut_ptr(), output.as_mut_ptr())
-        };
-        if status < 0 {
-            return Err("GSM decoder rejected frame".to_string());
-        }
-        Ok(output)
+        self.inner.decode_standard(frame)
     }
 }
-
-impl Drop for GsmState {
-    fn drop(&mut self) {
-        unsafe { gsm_sys::gsm_destroy(self.ptr.as_ptr()) };
-    }
-}
-
-// The libgsm state is owned exclusively and accessed only via `&mut self`.
-unsafe impl Send for GsmState {}
 
 pub struct GsmEncoder {
     state: GsmState,
@@ -696,9 +678,47 @@ mod tests {
             GSM_SAMPLE_RATE,
         )
         .unwrap();
-        let output_path = golden_path("gsm/A_Tusk_is_used_to_make_costly_gifts.decoded.wav");
-        fs::create_dir_all(output_path.parent().unwrap()).unwrap();
-        fs::write(output_path, wav).unwrap();
+        let golden = fs::read(golden_path("gsm/A_Tusk_is_used_to_make_costly_gifts.decoded.wav")).unwrap();
+        assert_eq!(
+            wav, golden,
+            "pure-Rust GSM 06.10 decoder must match committed libgsm golden WAV bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn pure_rust_encoder_matches_committed_libgsm_fixture_bit_exact() {
+        let pcm_bytes =
+            fs::read(testdata_path("linear16_8/A_Tusk_is_used_to_make_costly_gifts.s16le")).unwrap();
+        let pcm: Vec<i16> = pcm_bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let expected_gsm =
+            fs::read(testdata_path("gsm/A_Tusk_is_used_to_make_costly_gifts.gsm")).unwrap();
+        let mut encoder = GsmEncoder::new_standard();
+        let mut encoded = Vec::new();
+        encoder.encode_to_vec(&pcm, &mut encoded).unwrap();
+        encoder.flush_to_vec(&mut encoded).unwrap();
+        assert_eq!(
+            encoded.len(),
+            expected_gsm.len(),
+            "encoded GSM length mismatch"
+        );
+        let diff_frames: Vec<usize> = (0..expected_gsm.len() / GSM_FRAME_BYTES)
+            .filter(|&f| {
+                encoded[f * GSM_FRAME_BYTES..(f + 1) * GSM_FRAME_BYTES]
+                    != expected_gsm[f * GSM_FRAME_BYTES..(f + 1) * GSM_FRAME_BYTES]
+            })
+            .collect();
+        assert!(
+            diff_frames.is_empty(),
+            "pure-Rust GSM 06.10 encoder differed on {} / {} frames (first: {:?})\n  got: {:02x?}\n  exp: {:02x?}",
+            diff_frames.len(),
+            expected_gsm.len() / GSM_FRAME_BYTES,
+            diff_frames.first(),
+            &encoded[diff_frames[0] * GSM_FRAME_BYTES..(diff_frames[0] + 1) * GSM_FRAME_BYTES],
+            &expected_gsm[diff_frames[0] * GSM_FRAME_BYTES..(diff_frames[0] + 1) * GSM_FRAME_BYTES],
+        );
     }
 
     #[test]
