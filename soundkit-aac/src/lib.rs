@@ -27,7 +27,106 @@ pub use decoder::{AacDecoder, AacDecoderBackend};
 /// Container and transport adapters should use this facade instead of taking
 /// a direct dependency on the internal `soundkit-aac-lc` implementation.
 #[cfg(feature = "owned-lc")]
-pub use soundkit_aac_lc::AacLcDecoder as AacLcAccessUnitDecoder;
+pub use soundkit_aac_lc::{
+    encode_adts_header, AacLcDecoder as AacLcAccessUnitDecoder, AacLcEncoder, AacLcEncoderConfig,
+};
+
+#[cfg(all(feature = "owned-lc", not(feature = "fdk")))]
+pub struct AacEncoder {
+    encoder: AacLcEncoder,
+    scratch: Vec<u8>,
+}
+
+#[cfg(all(feature = "owned-lc", not(feature = "fdk")))]
+impl AacEncoder {
+    pub fn with_bitrate(sample_rate: u32, channels: u8, bitrate_bps: u32) -> Result<Self, String> {
+        let config = AacLcEncoderConfig::new(sample_rate, channels, bitrate_bps)
+            .map_err(|e| e.to_string())?;
+        let encoder = AacLcEncoder::new(config).map_err(|e| e.to_string())?;
+        Ok(Self {
+            encoder,
+            scratch: Vec::with_capacity(8192),
+        })
+    }
+
+    pub fn flush(&mut self, output: &mut [u8]) -> Result<usize, String> {
+        self.scratch.clear();
+        self.encoder
+            .flush_adts(&mut self.scratch)
+            .map_err(|e| e.to_string())?;
+        if self.scratch.len() > output.len() {
+            return Err(format!(
+                "Output buffer too small: {} bytes needed but only {} bytes available",
+                self.scratch.len(),
+                output.len()
+            ));
+        }
+        output[..self.scratch.len()].copy_from_slice(&self.scratch);
+        Ok(self.scratch.len())
+    }
+}
+
+#[cfg(all(feature = "owned-lc", not(feature = "fdk")))]
+impl soundkit::audio_packet::Encoder for AacEncoder {
+    fn new(
+        sample_rate: u32,
+        _bits_per_sample: u32,
+        channels: u32,
+        _frame_length: u32,
+        _compression_level: u32,
+    ) -> Self {
+        let ch = channels.clamp(1, 2) as u8;
+        let bitrate = if ch == 1 { 128_000 } else { 256_000 };
+        Self::with_bitrate(sample_rate, ch, bitrate)
+            .expect("Failed to initialize pure-Rust AAC-LC encoder")
+    }
+
+    fn init(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn encode_i16(&mut self, input: &[i16], output: &mut [u8]) -> Result<usize, String> {
+        self.scratch.clear();
+        self.encoder
+            .push_i16_adts(input, &mut self.scratch)
+            .map_err(|e| e.to_string())?;
+        if self.scratch.len() > output.len() {
+            return Err(format!(
+                "Output buffer too small: {} bytes needed but only {} bytes available",
+                self.scratch.len(),
+                output.len()
+            ));
+        }
+        output[..self.scratch.len()].copy_from_slice(&self.scratch);
+        Ok(self.scratch.len())
+    }
+
+    fn encode_i32(&mut self, input: &[i32], output: &mut [u8]) -> Result<usize, String> {
+        let pcm_f32: Vec<f32> = input
+            .iter()
+            .map(|&s| (s as f32) / 2_147_483_648.0)
+            .collect();
+        self.scratch.clear();
+        self.encoder
+            .push_f32_adts(&pcm_f32, &mut self.scratch)
+            .map_err(|e| e.to_string())?;
+        if self.scratch.len() > output.len() {
+            return Err(format!(
+                "Output buffer too small: {} bytes needed but only {} bytes available",
+                self.scratch.len(),
+                output.len()
+            ));
+        }
+        output[..self.scratch.len()].copy_from_slice(&self.scratch);
+        Ok(self.scratch.len())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.encoder.reset();
+        self.scratch.clear();
+        Ok(())
+    }
+}
 
 #[cfg(feature = "fdk")]
 pub struct AacEncoder {
@@ -820,5 +919,34 @@ mod tests {
         assert_eq!(frames.len() as u32, config.sample_count);
         assert!(frames[0].adts.starts_with(&[0xff, 0xf1]));
         assert!(frames[0].adts.len() > frames[0].raw.len());
+    }
+
+    #[test]
+    #[cfg(all(feature = "owned-lc", not(feature = "fdk")))]
+    fn test_owned_aac_encoder_roundtrips_through_decoder() {
+        use soundkit::audio_packet::{Decoder, Encoder};
+        let mut enc = crate::AacEncoder::with_bitrate(48_000, 2, 256_000).unwrap();
+        let frames = 16 * 1024;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let l = (0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+            let r = (0.35 * (2.0 * std::f32::consts::PI * 660.0 * t).sin() * 32767.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        let mut adts = vec![0u8; 64 * 1024];
+        let mut n = enc.encode_i16(&pcm, &mut adts).unwrap();
+        n += enc.flush(&mut adts[n..]).unwrap();
+        assert!(n > 200);
+
+        let mut dec = crate::AacDecoder::new();
+        dec.init().unwrap();
+        let mut out = vec![0i16; frames * 4];
+        let mut decoded_samples = dec.decode_i16(&adts[..n], &mut out, false).unwrap();
+        decoded_samples += dec
+            .decode_i16(&[], &mut out[decoded_samples..], true)
+            .unwrap();
+        assert!(decoded_samples >= frames * 2);
     }
 }

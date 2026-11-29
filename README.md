@@ -55,7 +55,7 @@ the device and presentation services they are designed to provide.
 | Codec decode supported by SoundKit | SoundKit first | SoundKit first | Produce the same bounded decoded-frame contract across native and WASM targets. |
 | Unsupported codec profile | `AVAssetReader` or `AVAudioConverter` fallback | `AudioDecoder` fallback after `isConfigSupported()` | Demux first, supply access units, validate output, and consume fallback PCM immediately in bounded blocks. |
 | Canonical normalization and resampling | SoundKit | SoundKit | Keep channel mapping, sample rate, priming, finite-sample handling, and hashes consistent across platforms. |
-| Application media creation | SoundKit only | SoundKit only | Opus and FLAC are writable today. Owned AAC writing and fragmented-MP4 boxing for SoundKit LL-HLS are the final planned encoding phase. |
+| Application media creation | SoundKit only | SoundKit only | Opus, FLAC, and AAC-LC are writable in pure Rust today. Fragmented-MP4 boxing for SoundKit LL-HLS is next. |
 | Random-access editing or cached playback | SoundKit indexed stream | SoundKit indexed stream | Resolve byte ranges and decode only the requested packets. Do not create a persistent PCM working copy. |
 | Video presentation decode | VideoToolbox may be selected | WebCodecs may be selected | Retain container/index ownership and provide Rust fallback for supported codecs and profiles. |
 
@@ -217,7 +217,7 @@ codec work or canonical SoundKit storage.
 | Raw PCM | Core byte helpers | Yes | Headerless PCM is just framed bytes. |
 | WAV / RF64 | `WavStreamEncoder` / `WasmWavEncoder` | Yes | Emits an exact header, then bounded interleaved PCM chunks. Uses RF64 beyond 4 GiB. |
 | MP3 | `mp3lame` | Yes | Feature-gated encoder path. |
-| AAC ADTS | `fdk-aac` | Yes | Existing native compatibility encoder. A SoundKit-owned AAC writer is planned last, after decoder consolidation. |
+| AAC ADTS | `soundkit-aac` (`AacLcEncoder` / `WasmAacEncoder`) | Yes | Pure-Rust ISO/IEC 13818-7 / 14496-3 mono/stereo AAC-LC encoder (ADTS + raw access units + AudioSpecificConfig); replaces Emscripten `fdk-aac` in WASM. Native `fdk` feature remains optional. |
 | Fragmented MP4 / SoundKit LL-HLS | Planned SoundKit boxer | Planned | The final encoding phase will box SoundKit-authored AAC access units into fragmented MP4 for LL-HLS. |
 | FLAC | `wavey-flac` | Yes | The default encoder and decoder come from the standalone Wavey-owned codec. |
 | Opus | `soundkit-opus` | Yes | Pure Rust 48 kHz CELT packet encoder with 16-bit and 24-bit APIs. |

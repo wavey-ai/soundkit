@@ -1,6 +1,6 @@
-pub mod v2;
 #[cfg(feature = "encodec")]
 pub mod encodec;
+pub mod v2;
 
 use frame_header::{EncodingFlag, Endianness};
 #[cfg(any(feature = "aac", feature = "flac", feature = "opus"))]
@@ -10,7 +10,6 @@ use js_sys::Int32Array;
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use sha2::{Digest, Sha256};
 use soundkit::audio_content_crypto::{AudioContentCipher, AudioGroupMetadata};
-use std::borrow::Cow;
 #[cfg(any(
     feature = "aac",
     feature = "m4a",
@@ -27,6 +26,7 @@ use soundkit::crypto::ChaCha20Poly1305PacketCipher;
 use soundkit::frame_stream::{SoundKitFrame, SoundKitFrameStream, SoundKitFrameStreamOptions};
 use soundkit::raw_pcm::{RawPcmFormat, RawPcmStreamProcessor};
 use soundkit::wav::{WavSampleFormat, WavStreamEncoder, WavStreamProcessor};
+use std::borrow::Cow;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -35,7 +35,7 @@ use access_unit::{detect_audio, AudioType};
 #[cfg(feature = "m4a")]
 use soundkit_aac::AacDecoderMp4;
 #[cfg(feature = "aac")]
-use soundkit_aac::{AacDecoder, AacLcAccessUnitDecoder};
+use soundkit_aac::{AacDecoder, AacLcAccessUnitDecoder, AacLcEncoder, AacLcEncoderConfig};
 #[cfg(feature = "aac-debox")]
 use soundkit_aac::{AacMp4DemuxEvent, AacMp4Demuxer};
 #[cfg(feature = "ac3")]
@@ -47,18 +47,16 @@ use soundkit_alac::{
     inspect_caf_chunk, validate_caf_file_header, AlacPacketDecoder, CafAlacPacketIndex,
     SEEKABLE_ALAC_REQUIRED,
 };
-#[cfg(feature = "audio-demux")]
-use soundkit_audio_demux::{
-    inspect_mp4_top_level_box, AudioCodec, AudioDemuxEvent, AudioPacketFormat, AudioTrackConfig,
-    AudioTrackDemuxer,
-    CafAudioIndex, CafPcmEncoder, CafPcmFormat, MediaSampleIndex, MediaTrackConfig,
-    MediaTrackKind, MediaTrackPacket,
-    Mp4MediaDemuxEvent, Mp4MediaDemuxer, Mp4MediaIndex, MxfMediaDemuxEvent, MxfMediaDemuxer,
-    PcmEndianness,
-};
 #[cfg(feature = "video-keyframes")]
 use soundkit_audio_demux::{
     decode_mp4_keyframe_at, mp4_keyframes_from_index, Mp4KeyframeOptions, Mp4KeyframeTimeline,
+};
+#[cfg(feature = "audio-demux")]
+use soundkit_audio_demux::{
+    inspect_mp4_top_level_box, AudioCodec, AudioDemuxEvent, AudioPacketFormat, AudioTrackConfig,
+    AudioTrackDemuxer, CafAudioIndex, CafPcmEncoder, CafPcmFormat, MediaSampleIndex,
+    MediaTrackConfig, MediaTrackKind, MediaTrackPacket, Mp4MediaDemuxEvent, Mp4MediaDemuxer,
+    Mp4MediaIndex, MxfMediaDemuxEvent, MxfMediaDemuxer, PcmEndianness,
 };
 #[cfg(feature = "flac")]
 use soundkit_flac::{
@@ -333,6 +331,14 @@ pub struct WasmAacLcDecoder {
     interleaved: Vec<f32>,
 }
 
+/// Pure-Rust streaming AAC-LC ADTS encoder for browser workers (replaces Emscripten FDK-AAC).
+#[cfg(feature = "aac")]
+#[wasm_bindgen]
+pub struct WasmAacEncoder {
+    encoder: AacLcEncoder,
+    out: Vec<u8>,
+}
+
 #[cfg(feature = "audio-demux")]
 #[wasm_bindgen]
 pub struct WasmAudioTrackDemuxer {
@@ -597,10 +603,16 @@ pub struct WasmOpusDecodeResult {
 }
 
 enum DecoderState {
-    Detecting { buffer: Vec<u8> },
-    Decoding { decoder: FormatDecoder },
+    Detecting {
+        buffer: Vec<u8>,
+    },
+    Decoding {
+        decoder: FormatDecoder,
+    },
     #[cfg(all(feature = "audio-demux", feature = "aac"))]
-    Demuxing { demuxer: ContainerAudioDecoder },
+    Demuxing {
+        demuxer: ContainerAudioDecoder,
+    },
     Finished,
 }
 
@@ -965,9 +977,7 @@ impl WasmCanonicalPcmDecoder {
 
     #[wasm_bindgen(js_name = newWithFormat)]
     pub fn new_with_format(format: &str) -> Result<WasmCanonicalPcmDecoder, JsValue> {
-        Ok(Self::from_decoder(Decoder::new_with_format(
-            format,
-        )?))
+        Ok(Self::from_decoder(Decoder::new_with_format(format)?))
     }
 
     #[wasm_bindgen(js_name = newRawLinear16)]
@@ -975,9 +985,10 @@ impl WasmCanonicalPcmDecoder {
         sample_rate: u32,
         channels: u8,
     ) -> Result<WasmCanonicalPcmDecoder, JsValue> {
-        Ok(Self::from_decoder(
-            Decoder::new_raw_linear16(sample_rate, channels)?,
-        ))
+        Ok(Self::from_decoder(Decoder::new_raw_linear16(
+            sample_rate,
+            channels,
+        )?))
     }
 
     /// Decode one bounded source byte range.
@@ -1594,6 +1605,77 @@ impl WasmAacLcDecoder {
     }
 }
 
+#[cfg(feature = "aac")]
+#[wasm_bindgen]
+impl WasmAacEncoder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        sample_rate: u32,
+        channels: u8,
+        bitrate_bps: u32,
+    ) -> Result<WasmAacEncoder, JsValue> {
+        let config = AacLcEncoderConfig::new(sample_rate, channels, bitrate_bps)
+            .map_err(|error| js_error(error.to_string()))?;
+        let encoder = AacLcEncoder::new(config).map_err(|error| js_error(error.to_string()))?;
+        Ok(Self {
+            encoder,
+            out: Vec::with_capacity(16_384),
+        })
+    }
+
+    #[wasm_bindgen(getter, js_name = sampleRate)]
+    pub fn sample_rate(&self) -> u32 {
+        self.encoder.config().sample_rate
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn channels(&self) -> u8 {
+        self.encoder.config().channels
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn bitrate(&self) -> u32 {
+        self.encoder.config().bitrate_bps
+    }
+
+    #[wasm_bindgen(js_name = audioSpecificConfig)]
+    pub fn audio_specific_config(&self) -> Uint8Array {
+        let asc = self.encoder.audio_specific_config();
+        Uint8Array::from(asc.as_slice())
+    }
+
+    #[wasm_bindgen(js_name = encodeI16)]
+    pub fn encode_i16(&mut self, interleaved: &[i16]) -> Result<Uint8Array, JsValue> {
+        self.out.clear();
+        self.encoder
+            .push_i16_adts(interleaved, &mut self.out)
+            .map_err(|error| js_error(error.to_string()))?;
+        Ok(Uint8Array::from(self.out.as_slice()))
+    }
+
+    #[wasm_bindgen(js_name = encodeF32)]
+    pub fn encode_f32(&mut self, interleaved: &[f32]) -> Result<Uint8Array, JsValue> {
+        self.out.clear();
+        self.encoder
+            .push_f32_adts(interleaved, &mut self.out)
+            .map_err(|error| js_error(error.to_string()))?;
+        Ok(Uint8Array::from(self.out.as_slice()))
+    }
+
+    pub fn flush(&mut self) -> Result<Uint8Array, JsValue> {
+        self.out.clear();
+        self.encoder
+            .flush_adts(&mut self.out)
+            .map_err(|error| js_error(error.to_string()))?;
+        Ok(Uint8Array::from(self.out.as_slice()))
+    }
+
+    pub fn reset(&mut self) {
+        self.encoder.reset();
+        self.out.clear();
+    }
+}
+
 #[cfg(feature = "audio-demux")]
 #[wasm_bindgen]
 impl WasmAudioTrackDemuxer {
@@ -1879,7 +1961,12 @@ fn moov_payload(read: &js_sys::Function, size: u64) -> Result<Vec<u8>, String> {
         let top_level = inspect_mp4_top_level_box(&header, offset, size)
             .map_err(|error| format!("MOV/MP4 box at byte {offset}: {error}"))?;
         if top_level.box_type == *b"moov" {
-            return read_range(read, size, top_level.payload_offset, top_level.payload_size as usize);
+            return read_range(
+                read,
+                size,
+                top_level.payload_offset,
+                top_level.payload_size as usize,
+            );
         }
         if top_level.end <= offset {
             return Err("MOV/MP4 box range does not advance".to_string());
@@ -1912,12 +1999,9 @@ impl WasmMp4Keyframes {
         if size == 0 {
             return Err(js_error("the source is empty".to_owned()));
         }
-        let probe = read_range(&read, size, 0, 16.min(size as usize))
-            .map_err(js_error)?;
+        let probe = read_range(&read, size, 0, 16.min(size as usize)).map_err(js_error)?;
         if !looks_like_mp4_source(&probe) {
-            return Err(js_error(
-                "the source is not a MOV or MP4 file".to_owned(),
-            ));
+            return Err(js_error("the source is not a MOV or MP4 file".to_owned()));
         }
         let payload = moov_payload(&read, size).map_err(js_error)?;
         let index = Mp4MediaIndex::from_moov_payload(&payload).map_err(js_error)?;
@@ -1980,9 +2064,11 @@ impl WasmMp4Keyframes {
     /// One entry of the timeline: where the keyframe sits in the film.
     #[wasm_bindgen(js_name = keyframe)]
     pub fn keyframe(&self, index: usize) -> Result<Object, JsValue> {
-        let entry = self.timeline.keyframes.get(index).ok_or_else(|| {
-            js_error(format!("keyframe index {index} is out of range"))
-        })?;
+        let entry = self
+            .timeline
+            .keyframes
+            .get(index)
+            .ok_or_else(|| js_error(format!("keyframe index {index} is out of range")))?;
         let object = Object::new();
         Reflect::set(
             &object,
@@ -2026,13 +2112,11 @@ impl WasmMp4Keyframes {
     /// unpacked the same way `WasmVideoDecoder::decode` does.
     #[wasm_bindgen(js_name = frame)]
     pub fn frame(&self, position: usize) -> Result<Array, JsValue> {
-        let frames = decode_mp4_keyframe_at(
-            &self.index,
-            &self.timeline,
-            position,
-            |offset, length| read_range(&self.read, self.size, offset, length),
-        )
-        .map_err(js_error)?;
+        let frames =
+            decode_mp4_keyframe_at(&self.index, &self.timeline, position, |offset, length| {
+                read_range(&self.read, self.size, offset, length)
+            })
+            .map_err(js_error)?;
         let pitched = frames.into_iter().collect::<Vec<_>>();
         export_video_frames(pitched)
     }
@@ -2637,11 +2721,7 @@ impl WasmAiffEncoder {
             "i16" | "s16" | "pcm16" => AiffSampleFormat::I16,
             "i24" | "s24" | "pcm24" => AiffSampleFormat::I24,
             "i32" | "s32" | "pcm32" => AiffSampleFormat::I32,
-            other => {
-                return Err(js_error(format!(
-                    "unsupported AIFF sample format: {other}"
-                )))
-            }
+            other => return Err(js_error(format!("unsupported AIFF sample format: {other}"))),
         };
         let encoder = AiffStreamEncoder::new(format, sample_rate, channels as usize, total_frames)
             .map_err(js_error)?;
@@ -2747,11 +2827,7 @@ impl WasmCafEncoder {
             "i24" | "s24" | "pcm24" => CafPcmFormat::I24,
             "i32" | "s32" | "pcm32" => CafPcmFormat::I32,
             "f32" | "float32" => CafPcmFormat::F32,
-            other => {
-                return Err(js_error(format!(
-                    "unsupported CAF sample format: {other}"
-                )))
-            }
+            other => return Err(js_error(format!("unsupported CAF sample format: {other}"))),
         };
         let encoder = CafPcmEncoder::new(format, sample_rate, channels as usize, total_frames)
             .map_err(js_error)?;
@@ -5383,17 +5459,13 @@ fn detect_and_init(bytes: &[u8]) -> Result<DetectedDecoder, String> {
         #[cfg(feature = "ac3")]
         AudioType::AC3 => Ok(DetectedDecoder::Codec(decoder_for_format("ac3")?)),
         #[cfg(all(feature = "audio-demux", feature = "aac"))]
-        AudioType::MpegTs => Ok(DetectedDecoder::Demux(
-            ContainerAudioDecoder::new("mpeg-ts")?,
-        )),
+        AudioType::MpegTs => Ok(DetectedDecoder::Demux(ContainerAudioDecoder::new(
+            "mpeg-ts",
+        )?)),
         #[cfg(all(feature = "audio-demux", feature = "aac"))]
-        AudioType::FragmentedMp4 => Ok(DetectedDecoder::Demux(
-            ContainerAudioDecoder::new("fmp4")?,
-        )),
+        AudioType::FragmentedMp4 => Ok(DetectedDecoder::Demux(ContainerAudioDecoder::new("fmp4")?)),
         #[cfg(all(feature = "audio-demux", feature = "webm"))]
-        AudioType::Matroska => Ok(DetectedDecoder::Demux(
-            ContainerAudioDecoder::new("mkv")?,
-        )),
+        AudioType::Matroska => Ok(DetectedDecoder::Demux(ContainerAudioDecoder::new("mkv")?)),
         detected => Err(format!(
             "unsupported or disabled detected format: {detected:?}"
         )),
@@ -7353,7 +7425,9 @@ impl WasmSoundKitV2Decoder {
         let batch = self.inner.push_float(bytes).map_err(js_error)?;
         let mut samples = Vec::new();
         for frame in batch.frames {
-            samples.extend(soundkit::audio_pipeline::f32s_from_le_bytes(frame.data()).map_err(js_error)?);
+            samples.extend(
+                soundkit::audio_pipeline::f32s_from_le_bytes(frame.data()).map_err(js_error)?,
+            );
         }
         Ok(Float32Array::from(samples.as_slice()))
     }
@@ -7369,7 +7443,11 @@ impl WasmSoundKitV2Decoder {
     #[wasm_bindgen(getter, js_name = sampleRate)]
     pub fn sample_rate(&self) -> u32 {
         let rate = self.inner.sample_rate();
-        if rate == 0 { 48_000 } else { rate }
+        if rate == 0 {
+            48_000
+        } else {
+            rate
+        }
     }
 
     #[wasm_bindgen(getter)]
@@ -7438,9 +7516,15 @@ pub struct WasmLibraryImport {
 ))]
 enum LibraryImportSource {
     /// Pushed from the front; the codec works out what it is.
-    Sequential { at: u64 },
+    Sequential {
+        at: u64,
+    },
     /// Indexed first, then read sample by sample wherever they live.
-    Mp4 { index: Mp4MediaIndex, track_id: u64, at: usize },
+    Mp4 {
+        index: Mp4MediaIndex,
+        track_id: u64,
+        at: usize,
+    },
     Done,
 }
 
@@ -7538,7 +7622,12 @@ impl WasmLibraryImport {
                     }
                     let bytes = self.read_range(sample.absolute_offset, sample.size as usize)?;
                     spent += bytes.len().max(1);
-                    batches.push(encode_indexed_aac_sample(&index, at, &bytes, &mut self.encoder)?);
+                    batches.push(encode_indexed_aac_sample(
+                        &index,
+                        at,
+                        &bytes,
+                        &mut self.encoder,
+                    )?);
                     at += 1;
                 }
                 self.done = at;
@@ -7546,7 +7635,11 @@ impl WasmLibraryImport {
                 self.source = if at >= index.samples.len() {
                     LibraryImportSource::Done
                 } else {
-                    LibraryImportSource::Mp4 { index, track_id, at }
+                    LibraryImportSource::Mp4 {
+                        index,
+                        track_id,
+                        at,
+                    }
                 };
                 merge_library_batches(batches)
             }
@@ -7564,10 +7657,18 @@ impl WasmLibraryImport {
     pub fn progress(&self) -> f64 {
         match &self.source {
             LibraryImportSource::Sequential { at } => {
-                if self.size == 0 { 0.0 } else { *at as f64 / self.size as f64 }
+                if self.size == 0 {
+                    0.0
+                } else {
+                    *at as f64 / self.size as f64
+                }
             }
             LibraryImportSource::Mp4 { .. } => {
-                if self.total == 0 { 0.0 } else { self.done as f64 / self.total as f64 }
+                if self.total == 0 {
+                    0.0
+                } else {
+                    self.done as f64 / self.total as f64
+                }
             }
             LibraryImportSource::Done => 1.0,
         }
@@ -7611,9 +7712,7 @@ impl WasmLibraryImport {
                 &JsValue::from_f64(offset as f64),
                 &JsValue::from_f64(length as f64),
             )
-            .map_err(|error| {
-                js_error(format!("the source reader failed: {error:?}"))
-            })?;
+            .map_err(|error| js_error(format!("the source reader failed: {error:?}")))?;
         let array = Uint8Array::new(&bytes);
         if array.length() as usize != length {
             return Err(js_error(format!(
@@ -7703,7 +7802,12 @@ fn looks_like_mp4_source(bytes: &[u8]) -> bool {
 /// The same work `WasmMp4MediaIndex::encodeAacLcSample` does, reached from
 /// inside rather than across the boundary — nothing but this sample's bytes
 /// ever moves.
-#[cfg(all(feature = "audio-demux", feature = "aac", feature = "opus", feature = "flac"))]
+#[cfg(all(
+    feature = "audio-demux",
+    feature = "aac",
+    feature = "opus",
+    feature = "flac"
+))]
 fn encode_indexed_aac_sample(
     index: &Mp4MediaIndex,
     at: usize,
@@ -7724,7 +7828,10 @@ fn encode_indexed_aac_sample(
         .ok_or_else(|| js_error("AAC-LC PCM frame size overflow".to_owned()))?;
     let decoded_frames = u32::try_from(decoded.data().len() / bytes_per_frame)
         .map_err(|_| js_error("AAC-LC packet frame count exceeds u32".to_owned()))?;
-    let decoded = match index.pcm_packet_trim(at, decoded_frames).map_err(js_error)? {
+    let decoded = match index
+        .pcm_packet_trim(at, decoded_frames)
+        .map_err(js_error)?
+    {
         Some(trim) => trim_interleaved_audio(decoded, trim.source_frame_start, trim.frame_count)
             .map_err(js_error)?,
         None => None,

@@ -276,6 +276,18 @@ const STANDARD_SCALE_FACTOR_CODES: [u32; STANDARD_SCALE_FACTOR_CODEBOOK_LEN] = [
     0x0007fff3,
 ];
 
+pub(crate) fn encode_scalefactor_delta(delta: i16) -> (u32, u8) {
+    debug_assert!(
+        (-STANDARD_SCALE_FACTOR_LAV..=STANDARD_SCALE_FACTOR_LAV).contains(&delta),
+        "scalefactor delta {delta} out of [-60, 60]"
+    );
+    let idx = (delta + STANDARD_SCALE_FACTOR_LAV) as usize;
+    (
+        STANDARD_SCALE_FACTOR_CODES[idx],
+        STANDARD_SCALE_FACTOR_CODE_LENGTHS[idx],
+    )
+}
+
 fn read_standard_scalefactor_delta(reader: &mut BitReader<'_>, table: &[u32]) -> Result<i16> {
     let (lookahead, lookahead_bits) =
         reader.peek_prefix_fast::<STANDARD_SCALE_FACTOR_MAX_BITS>()?;

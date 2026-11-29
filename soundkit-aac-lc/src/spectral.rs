@@ -700,6 +700,105 @@ fn escape_lookup_components(packed: u32) -> [i32; 2] {
     ]
 }
 
+pub(crate) fn encode_spectral_quad(cb: u8, w: i32, x: i32, y: i32, z: i32) -> (u16, u8) {
+    match cb {
+        1 => {
+            let (wi, xi, yi, zi) = (
+                (w + 1) as usize,
+                (x + 1) as usize,
+                (y + 1) as usize,
+                (z + 1) as usize,
+            );
+            (
+                STANDARD_CODEBOOK_1_CODES[wi][xi][yi][zi],
+                (STANDARD_CODEBOOK_1_2_LENGTHS[wi][xi][yi][zi] >> 16) as u8,
+            )
+        }
+        2 => {
+            let (wi, xi, yi, zi) = (
+                (w + 1) as usize,
+                (x + 1) as usize,
+                (y + 1) as usize,
+                (z + 1) as usize,
+            );
+            (
+                STANDARD_CODEBOOK_2_CODES[wi][xi][yi][zi],
+                (STANDARD_CODEBOOK_1_2_LENGTHS[wi][xi][yi][zi] & 0xffff) as u8,
+            )
+        }
+        3 => {
+            let (wi, xi, yi, zi) = (w as usize, x as usize, y as usize, z as usize);
+            (
+                STANDARD_CODEBOOK_3_CODES[wi][xi][yi][zi],
+                (STANDARD_CODEBOOK_3_4_LENGTHS[wi][xi][yi][zi] >> 16) as u8,
+            )
+        }
+        4 => {
+            let (wi, xi, yi, zi) = (w as usize, x as usize, y as usize, z as usize);
+            (
+                STANDARD_CODEBOOK_4_CODES[wi][xi][yi][zi],
+                (STANDARD_CODEBOOK_3_4_LENGTHS[wi][xi][yi][zi] & 0xffff) as u8,
+            )
+        }
+        _ => unreachable!("invalid quad codebook {cb}"),
+    }
+}
+
+pub(crate) fn encode_spectral_pair(cb: u8, x: i32, y: i32) -> (u16, u8) {
+    match cb {
+        5 => {
+            let (xi, yi) = ((x + 4) as usize, (y + 4) as usize);
+            (
+                STANDARD_CODEBOOK_5_CODES[xi][yi],
+                (STANDARD_CODEBOOK_5_6_LENGTHS[xi][yi] >> 16) as u8,
+            )
+        }
+        6 => {
+            let (xi, yi) = ((x + 4) as usize, (y + 4) as usize);
+            (
+                STANDARD_CODEBOOK_6_CODES[xi][yi],
+                (STANDARD_CODEBOOK_5_6_LENGTHS[xi][yi] & 0xffff) as u8,
+            )
+        }
+        7 => {
+            let (xi, yi) = (x as usize, y as usize);
+            (
+                STANDARD_CODEBOOK_7_CODES[xi][yi],
+                (STANDARD_CODEBOOK_7_8_LENGTHS[xi][yi] >> 16) as u8,
+            )
+        }
+        8 => {
+            let (xi, yi) = (x as usize, y as usize);
+            (
+                STANDARD_CODEBOOK_8_CODES[xi][yi],
+                (STANDARD_CODEBOOK_7_8_LENGTHS[xi][yi] & 0xffff) as u8,
+            )
+        }
+        9 => {
+            let (xi, yi) = (x as usize, y as usize);
+            (
+                STANDARD_CODEBOOK_9_CODES[xi][yi],
+                (STANDARD_CODEBOOK_9_10_LENGTHS[xi][yi] >> 16) as u8,
+            )
+        }
+        10 => {
+            let (xi, yi) = (x as usize, y as usize);
+            (
+                STANDARD_CODEBOOK_10_CODES[xi][yi],
+                (STANDARD_CODEBOOK_9_10_LENGTHS[xi][yi] & 0xffff) as u8,
+            )
+        }
+        11 => {
+            let (xi, yi) = (x as usize, y as usize);
+            (
+                STANDARD_CODEBOOK_11_CODES[xi][yi],
+                STANDARD_CODEBOOK_11_LENGTHS[xi][yi],
+            )
+        }
+        _ => unreachable!("invalid pair codebook {cb}"),
+    }
+}
+
 pub(crate) fn warm_standard_spectral_tables() {
     let _ = standard_codebooks();
 }

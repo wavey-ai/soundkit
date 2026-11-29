@@ -748,7 +748,16 @@ fn imdct_fast(
         // SAFETY: `quarter = half / 2`, `fft.len() == transform.twiddle.len() == half`,
         // and each output slice has length `half`. NEON is baseline on AArch64.
         unsafe {
-            post_imdct_scatter_neon(&transform.twiddle, fft, out0, out1, out2, out3, quarter, half);
+            post_imdct_scatter_neon(
+                &transform.twiddle,
+                fft,
+                out0,
+                out1,
+                out2,
+                out3,
+                quarter,
+                half,
+            );
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -825,7 +834,10 @@ unsafe fn post_imdct_scatter_neon(
 
         let fwd = 2 * k;
         let rev = half - 8 - fwd;
-        vst2q_f32(o0.add(rev), float32x4x2_t(vnegq_f32(h_re_rev), vnegq_f32(low_im_rev)));
+        vst2q_f32(
+            o0.add(rev),
+            float32x4x2_t(vnegq_f32(h_re_rev), vnegq_f32(low_im_rev)),
+        );
         vst2q_f32(o1.add(fwd), float32x4x2_t(low_im, high_re));
         vst2q_f32(o2.add(rev), float32x4x2_t(h_im_rev, low_re_rev));
         vst2q_f32(o3.add(fwd), float32x4x2_t(low_re, high_im));
@@ -1019,14 +1031,14 @@ fn prepare_imdct_fft(input: &[f32], twiddles: &[Complex], fft: &mut [Complex]) {
     }
 }
 
-fn sine_window(len: usize) -> Vec<f32> {
+pub(crate) fn sine_window(len: usize) -> Vec<f32> {
     let scale = std::f32::consts::PI / len as f32;
     (0..len)
         .map(|idx| ((idx as f32 + 0.5) * scale).sin())
         .collect()
 }
 
-fn kbd_window(len: usize, alpha: f32) -> Vec<f32> {
+pub(crate) fn kbd_window(len: usize, alpha: f32) -> Vec<f32> {
     let half = len / 2;
     let mut kernel = vec![0.0f64; half + 1];
     let denom_arg = std::f64::consts::PI * alpha as f64;
