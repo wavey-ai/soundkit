@@ -1142,10 +1142,11 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Apple silicon can resolve a Rice symbol cheaply from one unaligned
-    /// word. Keeping the absolute bit position in a register
-    /// removes the cached reader's per-symbol state stores; only partition
-    /// boundaries and rare 64-bit-spanning unary codes rebuild that state.
+    /// Apple silicon can resolve multiple Rice symbols from a single 64-bit
+    /// register window, avoiding a per-symbol L1 load + byte-swap dependency
+    /// chain. Only window exhaustion (~once every 4–8 symbols) reloads the next
+    /// unaligned word, and only packet tails or >=57-bit unary runs fall back to
+    /// the cached reader.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn decode_rice_partition_direct<F>(
@@ -1158,34 +1159,66 @@ impl<'a> BitReader<'a> {
         F: FnMut(u32) -> i32,
     {
         let mut bit_position = self.bits_consumed();
-        let mut index = 0;
-        while index < buffer.len() {
+        let total_bytes = self.bytes.len();
+        let ptr = self.bytes.as_ptr();
+        let param_plus_1 = param_bits + 1;
+        let shift_back = 64 - param_bits;
+        let len = buffer.len();
+        let mut index = 0usize;
+
+        while index < len {
             let byte = bit_position >> 3;
-            let bit_shift = (bit_position & 7) as u32;
-            if self.bytes.len().saturating_sub(byte) >= 8 {
-                let pointer = unsafe { self.bytes.as_ptr().add(byte) };
-                let high = unsafe { u64::from_be((pointer as *const u64).read_unaligned()) };
-                let window = high << bit_shift;
-                let quotient = window.leading_zeros();
-                let symbol_bits = quotient + 1 + param_bits;
-                // The low `bit_shift` bits were shifted in as zeros. They are
-                // harmless only when the complete symbol ends before them.
-                if symbol_bits <= 64 - bit_shift {
-                    let remainder = if param_bits == 0 {
-                        0
-                    } else {
-                        ((window << (quotient + 1)) >> (64 - param_bits)) as u32
-                    };
-                    let unsigned = (quotient << param_bits) | remainder;
-                    buffer[index] = map(unsigned);
-                    bit_position += symbol_bits as usize;
-                    index += 1;
+            if total_bytes.saturating_sub(byte) >= 8 {
+                let bit_shift = (bit_position & 7) as u32;
+                // SAFETY: `byte + 8 <= total_bytes == self.bytes.len()`.
+                let high = unsafe { u64::from_be((ptr.add(byte) as *const u64).read_unaligned()) };
+                let mut window = high << bit_shift;
+                let mut bits_left = 64 - bit_shift;
+                let window_end_bit = bit_position + bits_left as usize;
+
+                if param_bits == 0 {
+                    while index < len {
+                        let quotient = window.leading_zeros();
+                        let symbol_bits = quotient + 1;
+                        if symbol_bits >= bits_left {
+                            break;
+                        }
+                        window <<= symbol_bits;
+                        bits_left -= symbol_bits;
+                        // SAFETY: `index < len == buffer.len()`.
+                        unsafe { *buffer.get_unchecked_mut(index) = map(quotient) };
+                        index += 1;
+                    }
+                } else {
+                    while index < len {
+                        let quotient = window.leading_zeros();
+                        let symbol_bits = quotient + param_plus_1;
+                        if symbol_bits >= bits_left {
+                            break;
+                        }
+                        let remainder = ((window << (quotient + 1)) >> shift_back) as u32;
+                        window <<= symbol_bits;
+                        bits_left -= symbol_bits;
+                        // SAFETY: `index < len == buffer.len()`.
+                        unsafe {
+                            *buffer.get_unchecked_mut(index) =
+                                map((quotient << param_bits) | remainder);
+                        }
+                        index += 1;
+                    }
+                }
+
+                bit_position = window_end_bit - bits_left as usize;
+                if index == len {
+                    break;
+                }
+                if bits_left < 57 && total_bytes.saturating_sub(bit_position >> 3) >= 8 {
                     continue;
                 }
             }
 
             // Near the end of a packet, or for an exceptionally long unary
-            // quotient, use the fully checked cached reader for one symbol.
+            // quotient (>= 57 bits), use the fully checked cached reader for one symbol.
             self.seek_to_bit(bit_position)?;
             buffer[index] = map(read_rice_unsigned_default(self, param_bits)?);
             bit_position = self.bits_consumed();

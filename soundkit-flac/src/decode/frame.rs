@@ -7,7 +7,6 @@
 
 //! The `frame` module deals with the frames that make up a FLAC stream.
 
-use std::i32;
 use std::io;
 
 use crate::crc::{crc16_flac, crc8_flac, Crc16Reader, Crc8Reader};

@@ -383,7 +383,16 @@ fn append_right_aligned_i32_samples(
     let destination = &mut out[start..];
     match bit_depth {
         16 => {
-            for (bytes, &sample) in destination.chunks_exact_mut(2).zip(samples) {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is always available on AArch64 and `destination` has
+            // `samples.len() * 2` bytes.
+            let done = unsafe { pack_i32_to_i16_le_neon(samples, destination) };
+            #[cfg(not(target_arch = "aarch64"))]
+            let done = 0usize;
+            for (bytes, &sample) in destination[done * 2..]
+                .chunks_exact_mut(2)
+                .zip(&samples[done..])
+            {
                 bytes.copy_from_slice(&(sample as i16).to_le_bytes());
             }
         }
@@ -401,6 +410,25 @@ fn append_right_aligned_i32_samples(
     }
 
     Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_i32_to_i16_le_neon(samples: &[i32], dst: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    let count = samples.len() & !7;
+    let s_ptr = samples.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < count {
+        unsafe {
+            let a = vmovn_s32(vld1q_s32(s_ptr.add(i)));
+            let b = vmovn_s32(vld1q_s32(s_ptr.add(i + 4)));
+            vst1q_s16(d_ptr.add(i * 2).cast::<i16>(), vcombine_s16(a, b));
+        }
+        i += 8;
+    }
+    count
 }
 
 #[cfg(test)]

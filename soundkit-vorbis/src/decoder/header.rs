@@ -453,6 +453,7 @@ pub(crate) struct FloorTypeOne {
     pub floor1_class_masterbooks: Vec<u8>,
     pub floor1_x_list: Vec<u32>,
     pub floor1_x_list_sorted: Vec<(usize, u32)>,
+    pub floor1_neighbors: Vec<(u8, u8)>,
 }
 
 #[derive(Clone)]
@@ -537,21 +538,21 @@ fn lookup_vec_val_decode(
         Vec::with_capacity(codebook_entries as usize * codebook_dimensions as usize);
     if lup.codebook_lookup_type == 1 {
         let codebook_lookup_values = lup.codebook_multiplicands.len();
+        let delta = lup.codebook_delta_value;
+        let min_val = lup.codebook_minimum_value;
+        let seq_p = lup.codebook_sequence_p;
         for lookup_offset in 0..codebook_entries {
-            let mut last = 0.;
-            let mut index_divisor = 1;
+            let mut last = 0.0f32;
+            let mut q = lookup_offset as usize;
             for _ in 0..codebook_dimensions {
-                let multiplicand_offset =
-                    (lookup_offset / index_divisor as u32) as usize % codebook_lookup_values;
-                let vec_elem = lup.codebook_multiplicands[multiplicand_offset] as f32
-                    * lup.codebook_delta_value
-                    + lup.codebook_minimum_value
-                    + last;
-                if lup.codebook_sequence_p {
+                let multiplicand_offset = q % codebook_lookup_values;
+                q /= codebook_lookup_values;
+                let vec_elem =
+                    lup.codebook_multiplicands[multiplicand_offset] as f32 * delta + min_val + last;
+                if seq_p {
                     last = vec_elem;
                 }
                 value_vectors.push(vec_elem);
-                index_divisor *= codebook_lookup_values;
             }
         }
     } else {
@@ -950,6 +951,33 @@ fn read_floor(
                 last = el.1;
             }
 
+            let mut floor1_neighbors = Vec::with_capacity(floor1_x_list.len().saturating_sub(2));
+            for i in 2..floor1_x_list.len() {
+                let bound = floor1_x_list[i];
+                let mut low_idx = 0usize;
+                let mut low_val = 0u32;
+                let mut low_found = false;
+                let mut high_idx = 0usize;
+                let mut high_val = u32::MAX;
+                let mut high_found = false;
+                for (j, &val) in floor1_x_list[..i].iter().enumerate() {
+                    if val < bound && (!low_found || val > low_val) {
+                        low_idx = j;
+                        low_val = val;
+                        low_found = true;
+                    }
+                    if val > bound && (!high_found || val < high_val) {
+                        high_idx = j;
+                        high_val = val;
+                        high_found = true;
+                    }
+                }
+                if !low_found || !high_found {
+                    r#try!(Err(HeaderReadError::HeaderBadFormat));
+                }
+                floor1_neighbors.push((low_idx as u8, high_idx as u8));
+            }
+
             // Only now return the result
             Ok(Floor::TypeOne(FloorTypeOne {
                 floor1_multiplier,
@@ -960,6 +988,7 @@ fn read_floor(
                 floor1_class_masterbooks,
                 floor1_x_list,
                 floor1_x_list_sorted,
+                floor1_neighbors,
             }))
         }
         // Type greater than 1 is error condition per spec

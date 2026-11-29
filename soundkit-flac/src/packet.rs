@@ -65,22 +65,39 @@ impl PacketEncoder {
             }
             2 => {
                 let (left, right) = self.planar.split_at_mut(frame_length);
-                if matches!(self.config.profile, FlacProfile::Balanced) {
-                    for (frame, samples) in interleaved.chunks_exact(2).enumerate() {
-                        let l = samples[0].clamp(minimum, maximum);
-                        let r = samples[1].clamp(minimum, maximum);
-                        left[frame] = l;
-                        right[frame] = r;
-                        self.mid[frame] = (l + r) >> 1;
-                        self.side[frame] = l - r;
-                    }
-                } else {
-                    // Realtime always writes independent stereo. Avoid filling
-                    // the two decorrelation buffers that only Balanced can
-                    // analyze and select.
-                    for (frame, samples) in interleaved.chunks_exact(2).enumerate() {
-                        left[frame] = samples[0].clamp(minimum, maximum);
-                        right[frame] = samples[1].clamp(minimum, maximum);
+                let right = &mut right[..frame_length];
+                let balanced = matches!(self.config.profile, FlacProfile::Balanced);
+                #[cfg(target_arch = "aarch64")]
+                let handled = neon_prepare_stereo(
+                    interleaved,
+                    left,
+                    right,
+                    &mut self.mid[..frame_length],
+                    &mut self.side[..frame_length],
+                    minimum,
+                    maximum,
+                    balanced,
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                let handled = false;
+                if !handled {
+                    if balanced {
+                        for (frame, samples) in interleaved.chunks_exact(2).enumerate() {
+                            let l = samples[0].clamp(minimum, maximum);
+                            let r = samples[1].clamp(minimum, maximum);
+                            left[frame] = l;
+                            right[frame] = r;
+                            self.mid[frame] = (l + r) >> 1;
+                            self.side[frame] = l - r;
+                        }
+                    } else {
+                        // Realtime always writes independent stereo. Avoid filling
+                        // the two decorrelation buffers that only Balanced can
+                        // analyze and select.
+                        for (frame, samples) in interleaved.chunks_exact(2).enumerate() {
+                            left[frame] = samples[0].clamp(minimum, maximum);
+                            right[frame] = samples[1].clamp(minimum, maximum);
+                        }
                     }
                 }
             }
@@ -289,8 +306,7 @@ fn analyze_channel(
 
     let max_order = max_order.min(samples.len() - 1);
     let order = select_fixed_order(samples, max_order);
-    fill_fixed_residual(samples, order, residual);
-    let rice = analyze_rice(residual, order);
+    let rice = fill_fixed_residual_and_analyze_rice(samples, order, residual);
     let fixed_bits = 8 + order * usize::from(bits_per_sample) + rice.estimated_bits;
     if fixed_bits >= verbatim_bits {
         ChannelPlan {
@@ -311,6 +327,11 @@ fn analyze_channel(
 
 fn select_fixed_order(signal: &[i32], max_order: usize) -> usize {
     debug_assert_eq!(max_order, MAX_FIXED_ORDER);
+    #[cfg(target_arch = "aarch64")]
+    if signal.len() >= MAX_FIXED_ORDER + 4 {
+        return neon_select_fixed_order(signal);
+    }
+
     let mut totals = [0_u64; MAX_FIXED_ORDER + 1];
     let mut previous_first = signal[3].wrapping_sub(signal[2]);
     let mut previous_second = previous_first.wrapping_sub(signal[2].wrapping_sub(signal[1]));
@@ -343,6 +364,399 @@ fn select_fixed_order(signal: &[i32], max_order: usize) -> usize {
         .map_or(0, |(order, _)| order)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_prepare_stereo(
+    interleaved: &[i32],
+    left: &mut [i32],
+    right: &mut [i32],
+    mid: &mut [i32],
+    side: &mut [i32],
+    minimum: i32,
+    maximum: i32,
+    balanced: bool,
+) -> bool {
+    let n = left.len();
+    if right.len() < n || interleaved.len() < 2 * n || (balanced && (mid.len() < n || side.len() < n)) {
+        return false;
+    }
+    // SAFETY: All slice bounds validated above; NEON is baseline on AArch64.
+    unsafe {
+        neon_prepare_stereo_inner(interleaved, left, right, mid, side, minimum, maximum, balanced);
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_prepare_stereo_inner(
+    interleaved: &[i32],
+    left: &mut [i32],
+    right: &mut [i32],
+    mid: &mut [i32],
+    side: &mut [i32],
+    minimum: i32,
+    maximum: i32,
+    balanced: bool,
+) {
+    use core::arch::aarch64::{
+        vdupq_n_s32, vhaddq_s32, vld2q_s32, vmaxq_s32, vminq_s32, vst1q_s32, vsubq_s32,
+    };
+    let n = left.len();
+    let src = interleaved.as_ptr();
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    let mp = mid.as_mut_ptr();
+    let sp = side.as_mut_ptr();
+    let min_v = vdupq_n_s32(minimum);
+    let max_v = vdupq_n_s32(maximum);
+    let mut i = 0usize;
+    if balanced {
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n` covers `2*i + 8 <= 2*n` and `i + 4 <= n` on all outputs.
+            let pair = unsafe { vld2q_s32(src.add(2 * i)) };
+            let l = vminq_s32(vmaxq_s32(pair.0, min_v), max_v);
+            let r = vminq_s32(vmaxq_s32(pair.1, min_v), max_v);
+            // `vhaddq_s32` computes `(l + r) >> 1` with exact signed floor rounding (no overflow).
+            let m = vhaddq_s32(l, r);
+            let s = vsubq_s32(l, r);
+            unsafe {
+                vst1q_s32(lp.add(i), l);
+                vst1q_s32(rp.add(i), r);
+                vst1q_s32(mp.add(i), m);
+                vst1q_s32(sp.add(i), s);
+            }
+            i += 4;
+        }
+        while i < n {
+            let l = interleaved[2 * i].clamp(minimum, maximum);
+            let r = interleaved[2 * i + 1].clamp(minimum, maximum);
+            left[i] = l;
+            right[i] = r;
+            mid[i] = (l + r) >> 1;
+            side[i] = l - r;
+            i += 1;
+        }
+    } else {
+        while i + 4 <= n {
+            let pair = unsafe { vld2q_s32(src.add(2 * i)) };
+            let l = vminq_s32(vmaxq_s32(pair.0, min_v), max_v);
+            let r = vminq_s32(vmaxq_s32(pair.1, min_v), max_v);
+            unsafe {
+                vst1q_s32(lp.add(i), l);
+                vst1q_s32(rp.add(i), r);
+            }
+            i += 4;
+        }
+        while i < n {
+            left[i] = interleaved[2 * i].clamp(minimum, maximum);
+            right[i] = interleaved[2 * i + 1].clamp(minimum, maximum);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_select_fixed_order(signal: &[i32]) -> usize {
+    // SAFETY: Caller verified `signal.len() >= 8`; NEON is baseline on AArch64.
+    unsafe { neon_select_fixed_order_inner(signal) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_select_fixed_order_inner(signal: &[i32]) -> usize {
+    use core::arch::aarch64::{
+        vabsq_s32, vaddvq_u64, vdupq_n_u64, vextq_s32, vld1q_s32, vpadalq_u32,
+        vreinterpretq_u32_s32, vsubq_s32,
+    };
+    let n = signal.len();
+    let ptr = signal.as_ptr();
+    let mut sum0 = vdupq_n_u64(0);
+    let mut sum1 = vdupq_n_u64(0);
+    let mut sum2 = vdupq_n_u64(0);
+    let mut sum3 = vdupq_n_u64(0);
+    let mut sum4 = vdupq_n_u64(0);
+
+    // Load `[s0, s1, s2, s3]` to seed the FIR difference pipelines.
+    let mut prev_s = unsafe { vld1q_s32(ptr) };
+    // Compute initial differences for the warm-up lanes `[0..4)` so `vextq_s32::<3>`
+    // yields exact previous differences for lane 0 of the first block `[4..8)`.
+    let d1_init = [
+        0i32,
+        signal[1].wrapping_sub(signal[0]),
+        signal[2].wrapping_sub(signal[1]),
+        signal[3].wrapping_sub(signal[2]),
+    ];
+    let d2_init = [
+        0i32,
+        0,
+        d1_init[2].wrapping_sub(d1_init[1]),
+        d1_init[3].wrapping_sub(d1_init[2]),
+    ];
+    let d3_init = [0i32, 0, 0, d2_init[3].wrapping_sub(d2_init[2])];
+    let mut prev_d1 = unsafe { vld1q_s32(d1_init.as_ptr()) };
+    let mut prev_d2 = unsafe { vld1q_s32(d2_init.as_ptr()) };
+    let mut prev_d3 = unsafe { vld1q_s32(d3_init.as_ptr()) };
+
+    let mut i = MAX_FIXED_ORDER;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n == signal.len()`.
+        let s = unsafe { vld1q_s32(ptr.add(i)) };
+        let d1 = vsubq_s32(s, vextq_s32::<3>(prev_s, s));
+        let d2 = vsubq_s32(d1, vextq_s32::<3>(prev_d1, d1));
+        let d3 = vsubq_s32(d2, vextq_s32::<3>(prev_d2, d2));
+        let d4 = vsubq_s32(d3, vextq_s32::<3>(prev_d3, d3));
+
+        sum0 = vpadalq_u32(sum0, vreinterpretq_u32_s32(vabsq_s32(s)));
+        sum1 = vpadalq_u32(sum1, vreinterpretq_u32_s32(vabsq_s32(d1)));
+        sum2 = vpadalq_u32(sum2, vreinterpretq_u32_s32(vabsq_s32(d2)));
+        sum3 = vpadalq_u32(sum3, vreinterpretq_u32_s32(vabsq_s32(d3)));
+        sum4 = vpadalq_u32(sum4, vreinterpretq_u32_s32(vabsq_s32(d4)));
+
+        prev_s = s;
+        prev_d1 = d1;
+        prev_d2 = d2;
+        prev_d3 = d3;
+        i += 4;
+    }
+
+    let mut totals = [
+        vaddvq_u64(sum0),
+        vaddvq_u64(sum1),
+        vaddvq_u64(sum2),
+        vaddvq_u64(sum3),
+        vaddvq_u64(sum4),
+    ];
+
+    if i < n {
+        let mut previous_first = signal[i - 1].wrapping_sub(signal[i - 2]);
+        let mut previous_second =
+            previous_first.wrapping_sub(signal[i - 2].wrapping_sub(signal[i - 3]));
+        let mut previous_third = previous_second.wrapping_sub(
+            signal[i - 2]
+                .wrapping_sub(signal[i - 3])
+                .wrapping_sub(signal[i - 3].wrapping_sub(signal[i - 4])),
+        );
+        while i < n {
+            let sample = signal[i];
+            let first = sample.wrapping_sub(signal[i - 1]);
+            let second = first.wrapping_sub(previous_first);
+            let third = second.wrapping_sub(previous_second);
+            let fourth = third.wrapping_sub(previous_third);
+            totals[0] += u64::from(sample.unsigned_abs());
+            totals[1] += u64::from(first.unsigned_abs());
+            totals[2] += u64::from(second.unsigned_abs());
+            totals[3] += u64::from(third.unsigned_abs());
+            totals[4] += u64::from(fourth.unsigned_abs());
+            previous_first = first;
+            previous_second = second;
+            previous_third = third;
+            i += 1;
+        }
+    }
+
+    totals
+        .iter()
+        .enumerate()
+        .min_by_key(|(order, total)| (**total, *order))
+        .map_or(0, |(order, _)| order)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_fill_fixed_residual_range(
+    signal: &[i32],
+    order: usize,
+    residual: &mut [u32],
+    start: usize,
+    end: usize,
+) -> u64 {
+    use core::arch::aarch64::{
+        vabsq_s32, vaddq_s32, vaddvq_u64, vdupq_n_u64, veorq_u32, vld1q_s32, vmulq_n_s32,
+        vpadalq_u32, vreinterpretq_u32_s32, vshlq_n_s32, vshrq_n_s32, vst1q_u32, vsubq_s32,
+    };
+    let sp = signal.as_ptr();
+    let rp = residual.as_mut_ptr();
+    let mut acc = vdupq_n_u64(0);
+    let mut i = start;
+    match order {
+        0 => {
+            while i + 4 <= end {
+                let s = unsafe { vld1q_s32(sp.add(i)) };
+                acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(s)));
+                let folded = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(s)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(s)),
+                );
+                unsafe { vst1q_u32(rp.add(i), folded) };
+                i += 4;
+            }
+            let mut sum = vaddvq_u64(acc);
+            while i < end {
+                let e = signal[i];
+                residual[i] = encode_signbit(e);
+                sum += u64::from(e.unsigned_abs());
+                i += 1;
+            }
+            sum
+        }
+        1 => {
+            while i + 4 <= end {
+                let s0 = unsafe { vld1q_s32(sp.add(i)) };
+                let s1 = unsafe { vld1q_s32(sp.add(i - 1)) };
+                let e = vsubq_s32(s0, s1);
+                acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(e)));
+                let folded = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(e)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(e)),
+                );
+                unsafe { vst1q_u32(rp.add(i), folded) };
+                i += 4;
+            }
+            let mut sum = vaddvq_u64(acc);
+            while i < end {
+                let e = signal[i].wrapping_sub(signal[i - 1]);
+                residual[i] = encode_signbit(e);
+                sum += u64::from(e.unsigned_abs());
+                i += 1;
+            }
+            sum
+        }
+        2 => {
+            while i + 4 <= end {
+                let s0 = unsafe { vld1q_s32(sp.add(i)) };
+                let s1 = unsafe { vld1q_s32(sp.add(i - 1)) };
+                let s2 = unsafe { vld1q_s32(sp.add(i - 2)) };
+                let e = vaddq_s32(vsubq_s32(s0, vshlq_n_s32::<1>(s1)), s2);
+                acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(e)));
+                let folded = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(e)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(e)),
+                );
+                unsafe { vst1q_u32(rp.add(i), folded) };
+                i += 4;
+            }
+            let mut sum = vaddvq_u64(acc);
+            while i < end {
+                let e = signal[i]
+                    .wrapping_sub(signal[i - 1].wrapping_mul(2))
+                    .wrapping_add(signal[i - 2]);
+                residual[i] = encode_signbit(e);
+                sum += u64::from(e.unsigned_abs());
+                i += 1;
+            }
+            sum
+        }
+        3 => {
+            while i + 4 <= end {
+                let s0 = unsafe { vld1q_s32(sp.add(i)) };
+                let s1 = unsafe { vld1q_s32(sp.add(i - 1)) };
+                let s2 = unsafe { vld1q_s32(sp.add(i - 2)) };
+                let s3 = unsafe { vld1q_s32(sp.add(i - 3)) };
+                let e = vsubq_s32(
+                    vsubq_s32(s0, s3),
+                    vmulq_n_s32(vsubq_s32(s1, s2), 3),
+                );
+                acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(e)));
+                let folded = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(e)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(e)),
+                );
+                unsafe { vst1q_u32(rp.add(i), folded) };
+                i += 4;
+            }
+            let mut sum = vaddvq_u64(acc);
+            while i < end {
+                let e = signal[i]
+                    .wrapping_sub(signal[i - 1].wrapping_mul(3))
+                    .wrapping_add(signal[i - 2].wrapping_mul(3))
+                    .wrapping_sub(signal[i - 3]);
+                residual[i] = encode_signbit(e);
+                sum += u64::from(e.unsigned_abs());
+                i += 1;
+            }
+            sum
+        }
+        4 => {
+            while i + 4 <= end {
+                let s0 = unsafe { vld1q_s32(sp.add(i)) };
+                let s1 = unsafe { vld1q_s32(sp.add(i - 1)) };
+                let s2 = unsafe { vld1q_s32(sp.add(i - 2)) };
+                let s3 = unsafe { vld1q_s32(sp.add(i - 3)) };
+                let s4 = unsafe { vld1q_s32(sp.add(i - 4)) };
+                let e = vaddq_s32(
+                    vsubq_s32(vaddq_s32(s0, s4), vshlq_n_s32::<2>(vaddq_s32(s1, s3))),
+                    vmulq_n_s32(s2, 6),
+                );
+                acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(e)));
+                let folded = veorq_u32(
+                    vreinterpretq_u32_s32(vshlq_n_s32::<1>(e)),
+                    vreinterpretq_u32_s32(vshrq_n_s32::<31>(e)),
+                );
+                unsafe { vst1q_u32(rp.add(i), folded) };
+                i += 4;
+            }
+            let mut sum = vaddvq_u64(acc);
+            while i < end {
+                let e = signal[i]
+                    .wrapping_sub(signal[i - 1].wrapping_mul(4))
+                    .wrapping_add(signal[i - 2].wrapping_mul(6))
+                    .wrapping_sub(signal[i - 3].wrapping_mul(4))
+                    .wrapping_add(signal[i - 4]);
+                residual[i] = encode_signbit(e);
+                sum += u64::from(e.unsigned_abs());
+                i += 1;
+            }
+            sum
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn fill_fixed_residual_and_analyze_rice(
+    signal: &[i32],
+    order: usize,
+    residual: &mut [u32],
+) -> RicePlan {
+    let finest_order = finest_partition_order(residual.len(), order);
+    let finest_parts = 1usize << finest_order;
+    debug_assert!(finest_parts <= MAX_TARGET_PARTITIONS);
+    let finest_size = residual.len() >> finest_order;
+    let mut sums = [0_u64; MAX_TARGET_PARTITIONS];
+    let mut counts = [0_u64; MAX_TARGET_PARTITIONS];
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        residual[..order].fill(0);
+        for partition in 0..finest_parts {
+            let start = (partition * finest_size).max(order);
+            let end = (partition + 1) * finest_size;
+            // SAFETY: `order <= start <= end <= signal.len() == residual.len()`; NEON is baseline on AArch64.
+            sums[partition] =
+                unsafe { neon_fill_fixed_residual_range(signal, order, residual, start, end) };
+            counts[partition] = (end - start) as u64;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        fill_fixed_residual(signal, order, residual);
+        for partition in 0..finest_parts {
+            let start = (partition * finest_size).max(order);
+            let end = (partition + 1) * finest_size;
+            let mut sum = 0_u64;
+            for &folded in &residual[start..end] {
+                sum += u64::from((folded + 1) >> 1);
+            }
+            sums[partition] = sum;
+            counts[partition] = (end - start) as u64;
+        }
+    }
+
+    select_rice_plan_from_sums(&mut sums, &mut counts, finest_order)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn fill_fixed_residual(signal: &[i32], order: usize, residual: &mut [u32]) {
     residual[..order].fill(0);
     match order {
@@ -393,25 +807,12 @@ struct RicePlan {
     estimated_bits: usize,
 }
 
-fn analyze_rice(residual: &[u32], warmup: usize) -> RicePlan {
-    let finest_order = finest_partition_order(residual.len(), warmup);
-    let finest_parts = 1usize << finest_order;
-    debug_assert!(finest_parts <= MAX_TARGET_PARTITIONS);
-    let finest_size = residual.len() >> finest_order;
-    let mut sums = [0_u64; MAX_TARGET_PARTITIONS];
-    let mut counts = [0_u64; MAX_TARGET_PARTITIONS];
-
-    for partition in 0..finest_parts {
-        let start = (partition * finest_size).max(warmup);
-        let end = (partition + 1) * finest_size;
-        let mut sum = 0_u64;
-        for &folded in &residual[start..end] {
-            sum += u64::from((folded + 1) >> 1);
-        }
-        sums[partition] = sum;
-        counts[partition] = (end - start) as u64;
-    }
-
+#[inline]
+fn select_rice_plan_from_sums(
+    sums: &mut [u64; MAX_TARGET_PARTITIONS],
+    counts: &mut [u64; MAX_TARGET_PARTITIONS],
+    finest_order: usize,
+) -> RicePlan {
     let mut best_cost = u64::MAX;
     let mut best_order = 0;
     let mut best_parameters = [0_u8; MAX_TARGET_PARTITIONS];
@@ -636,34 +1037,24 @@ impl BitWriter {
             let symbol_bits = quotient + tail_bits;
             let available = (64 - used) as usize;
             let tail = u64::from(terminator | (folded & remainder_mask));
-            if symbol_bits <= available {
+            if symbol_bits < available {
                 word |= tail << (available - symbol_bits);
                 used += symbol_bits as u32;
-                if used == 64 {
-                    self.bytes.extend_from_slice(&word.to_be_bytes());
-                    word = 0;
-                    used = 0;
-                }
                 continue;
             }
 
             let remaining = symbol_bits - available;
-            if remaining <= 64 {
+            if remaining < 64 {
                 if remaining < tail_bits {
                     word |= tail >> remaining;
                 }
                 self.bytes.extend_from_slice(&word.to_be_bytes());
-                word = if remaining == 64 {
-                    tail
+                word = if remaining == 0 {
+                    0
                 } else {
                     tail << (64 - remaining)
                 };
                 used = remaining as u32;
-                if used == 64 {
-                    self.bytes.extend_from_slice(&word.to_be_bytes());
-                    word = 0;
-                    used = 0;
-                }
                 continue;
             }
 

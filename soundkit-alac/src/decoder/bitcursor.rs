@@ -62,6 +62,65 @@ impl<'a> BitCursor<'a> {
         Ok(value)
     }
 
+    /// Reads one ALAC Rice-coded unsigned symbol using a single 64-bit cache
+    /// window refill on the hot path.
+    #[inline(always)]
+    pub fn read_alac_rice(&mut self, m: u32, k: u8, bps: u8) -> Result<u32, NotEnoughData> {
+        debug_assert!(k != 0);
+        if k <= 31 && bps > 0 && bps <= 32 {
+            if self.cached_bits < 41 {
+                if self.bytes.len().saturating_sub(self.byte_pos) >= 8 {
+                    self.refill_fast_unchecked();
+                } else {
+                    return self.read_alac_rice_slow(m, k, bps);
+                }
+            }
+            let cache = self.cache;
+            let q = cache.leading_ones();
+            if q >= 9 {
+                let val = ((cache << 9) >> (64 - bps)) as u32;
+                let used = 9 + bps;
+                self.cache = cache << used;
+                self.cached_bits -= used;
+                return Ok(val);
+            }
+            let q_bits = (q + 1) as u8;
+            if k == 1 {
+                self.cache = cache << q_bits;
+                self.cached_bits -= q_bits;
+                return Ok(q);
+            }
+            let rem = ((cache << q_bits) >> (64 - k)) as u32;
+            let (r, used) = if rem > 1 {
+                (rem - 1, q_bits + k)
+            } else {
+                (0, q_bits + k - 1)
+            };
+            self.cache = cache << used;
+            self.cached_bits -= used;
+            return Ok(q * m + r);
+        }
+        self.read_alac_rice_slow(m, k, bps)
+    }
+
+    #[cold]
+    fn read_alac_rice_slow(&mut self, m: u32, k: u8, bps: u8) -> Result<u32, NotEnoughData> {
+        let k = k as usize;
+        let q = self.read_unary_ones_max9()?;
+        if q == 9 {
+            return self.read_u32(bps as usize);
+        }
+        if k == 1 {
+            return Ok(q);
+        }
+        let mut r = self.read_u32(k - 1)?;
+        if r > 0 {
+            let extra_bit = self.read_bit()? as u32;
+            r = (r << 1) + extra_bit - 1;
+        }
+        Ok(q * m + r)
+    }
+
     /// Reads ALAC's unary Rice quotient: at most nine one bits followed by a
     /// zero. The nine-bit fast path replaces up to ten separately checked bit
     /// reads with one cache inspection.
@@ -131,25 +190,45 @@ impl<'a> BitCursor<'a> {
         self.cached_bits -= bits;
     }
 
+    /// Fills `self.cache` to 57..=64 bits with a single unaligned 8-byte load.
+    /// Caller must guarantee `self.bytes.len() - self.byte_pos >= 8`.
+    #[inline(always)]
+    fn refill_fast_unchecked(&mut self) {
+        let free_bytes = (64 - self.cached_bits) >> 3;
+        if free_bytes == 0 {
+            return;
+        }
+        let raw = u64::from_be_bytes(
+            self.bytes[self.byte_pos..self.byte_pos + 8]
+                .try_into()
+                .expect("checked eight-byte ALAC cache fill"),
+        );
+        if free_bytes == 8 {
+            self.cache = raw;
+            self.byte_pos += 8;
+            self.cached_bits = 64;
+        } else {
+            let add_bits = free_bytes << 3;
+            let tail_zeros = 64 - self.cached_bits - add_bits;
+            self.cache |= (raw >> (64 - add_bits)) << tail_zeros;
+            self.byte_pos += free_bytes as usize;
+            self.cached_bits += add_bits;
+        }
+    }
+
     #[inline(always)]
     fn refill(&mut self, required: u8) -> Result<(), NotEnoughData> {
         if self.cached_bits >= required {
             return Ok(());
         }
+        if self.bytes.len().saturating_sub(self.byte_pos) >= 8 {
+            self.refill_fast_unchecked();
+            if self.cached_bits >= required {
+                return Ok(());
+            }
+        }
         if self.remaining_bits() < usize::from(required) {
             return Err(NotEnoughData);
-        }
-
-        if self.cached_bits == 0 && self.bytes.len() - self.byte_pos >= 8 {
-            let end = self.byte_pos + 8;
-            self.cache = u64::from_be_bytes(
-                self.bytes[self.byte_pos..end]
-                    .try_into()
-                    .expect("checked eight-byte ALAC cache fill"),
-            );
-            self.byte_pos = end;
-            self.cached_bits = 64;
-            return Ok(());
         }
 
         while self.cached_bits < required {

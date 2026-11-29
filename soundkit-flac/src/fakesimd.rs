@@ -206,7 +206,7 @@ pub type i16x32 = Simd<i16, 32>;
 #[allow(dead_code)] // not used currently.
 pub type i32x16 = Simd<i32, 16>;
 
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, dead_code)]
 pub type u32x16 = Simd<u32, 16>;
 
 #[allow(non_camel_case_types)]
@@ -269,6 +269,7 @@ impl<T, const N: usize> Mask<T, N>
 where
     T: SimdElement,
 {
+    #[allow(dead_code)]
     #[inline]
     pub fn select(self, true_values: Simd<T, N>, false_values: Simd<T, N>) -> Simd<T, N> {
         Simd(array::from_fn(|i| {

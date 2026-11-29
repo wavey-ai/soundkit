@@ -342,23 +342,44 @@ impl<'a> BitpackCursor<'a> {
     }
 
     /// Reads a huffman word using the codebook abstraction
+    #[inline]
     pub fn read_huffman(&mut self, tree: &VorbisHuffmanTree) -> Result<u32, ()> {
-        let mut iter = match self.peek_u8() {
-            Ok(data) => match tree.lookup_peeked_data(8, data as u32) {
-                PeekedDataLookupResult::Iter(advance, iter) => {
-                    r#try!(self.advance_dyn_u8(advance));
-                    iter
-                }
+        let byte_pos = self.bit_position >> 3;
+        let mut iter = if byte_pos + 2 <= self.inner.len() {
+            let raw = u16::from_le_bytes([self.inner[byte_pos], self.inner[byte_pos + 1]]);
+            let peeked = (raw >> (self.bit_position & 7)) as u8;
+            match tree.lookup_byte(peeked) {
                 PeekedDataLookupResult::PayloadFound(advance, payload) => {
-                    r#try!(self.advance_dyn_u8(advance));
+                    self.bit_position += advance as usize;
                     return Ok(payload);
                 }
-            },
-            Err(_) => tree.iter(),
+                PeekedDataLookupResult::Iter(advance, iter) => {
+                    self.bit_position += advance as usize;
+                    iter
+                }
+            }
+        } else if let Ok(data) = self.peek_u8() {
+            match tree.lookup_byte(data) {
+                PeekedDataLookupResult::PayloadFound(advance, payload) => {
+                    self.bit_position += advance as usize;
+                    return Ok(payload);
+                }
+                PeekedDataLookupResult::Iter(advance, iter) => {
+                    self.bit_position += advance as usize;
+                    iter
+                }
+            }
+        } else {
+            tree.iter()
         };
 
+        let total_bits = self.inner.len() * 8;
         loop {
-            let bit = r#try!(self.read_bit_flag());
+            if self.bit_position >= total_bits {
+                return Err(());
+            }
+            let bit = ((self.inner[self.bit_position >> 3] >> (self.bit_position & 7)) & 1) != 0;
+            self.bit_position += 1;
             if let Some(value) = iter.next(bit) {
                 return Ok(value);
             }
