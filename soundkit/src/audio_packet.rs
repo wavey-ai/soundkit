@@ -1,5 +1,5 @@
-use crate::audio_bytes::{f32le_to_i32, s16le_to_i32, s24le_to_i32, s32le_to_i32};
-use byteorder::{ByteOrder, LE};
+use crate::audio_bytes::{f32le_to_i32, s16le_to_i32, s24le_to_i32, s32be_to_i32, s32le_to_i32};
+use byteorder::{ByteOrder, BE, LE};
 use bytes::{Bytes, BytesMut};
 use frame_header::{EncodingFlag, Endianness, FrameHeader};
 
@@ -55,27 +55,47 @@ pub fn get_encoding_flag(header_bytes: &[u8]) -> Result<EncodingFlag, String> {
 /// Interleaved f32 samples of a v1 packet payload: 16-bit divided by 32768,
 /// 24-bit by 2^23, 32-bit integer by `i32::MAX`, float as stored.
 fn payload_to_f32(header: &FrameHeader, data: &[u8]) -> Result<Vec<f32>, String> {
-    let samples = match (header.bits_per_sample(), header.encoding()) {
-        (16, _) => data
+    let big_endian = *header.endianness() == Endianness::BigEndian;
+    let samples = match (header.bits_per_sample(), header.encoding(), big_endian) {
+        (16, _, false) => data
             .chunks_exact(2)
             .map(|bytes| f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32_768.0)
             .collect(),
-        (24, _) => data
+        (16, _, true) => data
+            .chunks_exact(2)
+            .map(|bytes| f32::from(i16::from_be_bytes([bytes[0], bytes[1]])) / 32_768.0)
+            .collect(),
+        (24, _, false) => data
             .chunks_exact(3)
             .map(|bytes| LE::read_i24(bytes) as f32 / (1 << 23) as f32)
             .collect(),
-        (32, EncodingFlag::PCMFloat) => data
+        (24, _, true) => data
+            .chunks_exact(3)
+            .map(|bytes| BE::read_i24(bytes) as f32 / (1 << 23) as f32)
+            .collect(),
+        (32, EncodingFlag::PCMFloat, false) => data
             .chunks_exact(4)
             .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .collect(),
-        (32, _) => data
+        (32, EncodingFlag::PCMFloat, true) => data
+            .chunks_exact(4)
+            .map(|bytes| f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect(),
+        (32, _, false) => data
             .chunks_exact(4)
             .map(|bytes| {
                 i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
                     / i32::MAX as f32
             })
             .collect(),
-        (bits, _) => return Err(format!("Unsupported bits per sample: {bits}")),
+        (32, _, true) => data
+            .chunks_exact(4)
+            .map(|bytes| {
+                i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
+                    / i32::MAX as f32
+            })
+            .collect(),
+        (bits, _, _) => return Err(format!("Unsupported bits per sample: {bits}")),
     };
     Ok(samples)
 }
@@ -97,22 +117,46 @@ pub fn encode_audio_packet<E: Encoder>(
         .get(header.size()..)
         .ok_or_else(|| "Packet is shorter than its header".to_string())?;
     // Room for an incompressible payload plus codec framing.
-    let output_capacity = buf.len() * 2 + 4_096;
+    let output_capacity = buf.len().saturating_mul(2).saturating_add(4_096);
     let mut bits_per_sample = header.bits_per_sample();
+    let big_endian = *header.endianness() == Endianness::BigEndian;
+    let mut output_endianness = Endianness::LittleEndian;
 
     let data = match encoding_format {
         EncodingFlag::FLAC => {
-            let src = match header.bits_per_sample() {
-                16 => s16le_to_i32(buf),
-                24 => s24le_to_i32(buf),
-                32 => {
+            let src = match (header.bits_per_sample(), big_endian) {
+                (16, false) => s16le_to_i32(buf),
+                (16, true) => buf
+                    .chunks_exact(2)
+                    .map(|b| i32::from(i16::from_be_bytes([b[0], b[1]])))
+                    .collect(),
+                (24, false) => s24le_to_i32(buf),
+                (24, true) => buf.chunks_exact(3).map(BE::read_i24).collect(),
+                (32, false) => {
                     if header.encoding() == &EncodingFlag::PCMSigned {
                         s32le_to_i32(buf)
                     } else {
                         f32le_to_i32(buf)
                     }
                 }
-                bits => return Err(format!("Unsupported bits per sample: {bits}")),
+                (32, true) => {
+                    if header.encoding() == &EncodingFlag::PCMSigned {
+                        s32be_to_i32(buf)
+                    } else {
+                        buf.chunks_exact(4)
+                            .map(|b| {
+                                let clamped =
+                                    f32::from_be_bytes([b[0], b[1], b[2], b[3]]).clamp(-1.0, 1.0);
+                                if clamped >= 0.0 {
+                                    (clamped * i32::MAX as f32) as i32
+                                } else {
+                                    (clamped * -(i32::MIN as f32)) as i32
+                                }
+                            })
+                            .collect()
+                    }
+                }
+                (bits, _) => return Err(format!("Unsupported bits per sample: {bits}")),
             };
             let mut data = vec![0u8; output_capacity];
             let num_bytes = encoder
@@ -125,33 +169,46 @@ pub fn encode_audio_packet<E: Encoder>(
             data
         }
         EncodingFlag::Opus | EncodingFlag::AAC => {
-            let src: Vec<i16> = match header.bits_per_sample() {
-                16 => buf
+            let src: Vec<i16> = match (header.bits_per_sample(), big_endian) {
+                (16, false) => buf
                     .chunks_exact(2)
                     .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
                     .collect(),
-                24 => buf
-                    .chunks_exact(3)
-                    .map(|bytes| (LE::read_i24(bytes) >> 8) as i16)
+                (16, true) => buf
+                    .chunks_exact(2)
+                    .map(|bytes| i16::from_be_bytes([bytes[0], bytes[1]]))
                     .collect(),
-                32 => buf
+                (24, false) => buf
+                    .chunks_exact(3)
+                    .map(|bytes| i16::from_le_bytes([bytes[1], bytes[2]]))
+                    .collect(),
+                (24, true) => buf
+                    .chunks_exact(3)
+                    .map(|bytes| i16::from_be_bytes([bytes[0], bytes[1]]))
+                    .collect(),
+                (32, be) => buf
                     .chunks_exact(4)
                     .map(|bytes| {
+                        let b = [bytes[0], bytes[1], bytes[2], bytes[3]];
                         let sample = if header.encoding() == &EncodingFlag::PCMSigned {
-                            // Scale the 32-bit signed integer to the i16 range.
-                            let s32_sample =
-                                i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            let s32_sample = if be {
+                                i32::from_be_bytes(b)
+                            } else {
+                                i32::from_le_bytes(b)
+                            };
                             (s32_sample as i64 * i16::MAX as i64 / i32::MAX as i64) as i32
                         } else {
-                            // Scale the 32-bit float to the i16 range.
-                            let float_sample =
-                                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            let float_sample = if be {
+                                f32::from_be_bytes(b)
+                            } else {
+                                f32::from_le_bytes(b)
+                            };
                             (float_sample * 32767.0) as i32
                         };
                         sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16
                     })
                     .collect(),
-                bits => return Err(format!("Unsupported bits per sample: {bits}")),
+                (bits, _) => return Err(format!("Unsupported bits per sample: {bits}")),
             };
             let mut data = vec![0u8; output_capacity];
             let num_bytes = encoder
@@ -167,7 +224,10 @@ pub fn encode_audio_packet<E: Encoder>(
             bits_per_sample = 32;
             crate::audio_pipeline::f32s_to_le_bytes(&payload_to_f32(&header, buf)?)
         }
-        EncodingFlag::PCMSigned => buf.to_vec(),
+        EncodingFlag::PCMSigned => {
+            output_endianness = *header.endianness();
+            buf.to_vec()
+        }
         other => return Err(format!("Unsupported target encoding: {other:?}")),
     };
 
@@ -177,7 +237,7 @@ pub fn encode_audio_packet<E: Encoder>(
         header.sample_rate(),
         header.channels(),
         bits_per_sample,
-        Endianness::LittleEndian,
+        output_endianness,
         header.id(),
         None,
     )?;
@@ -199,17 +259,29 @@ fn decode_packet_samples<D: Decoder>(
     decoder: &mut D,
 ) -> Result<Vec<f32>, String> {
     let channel_count = header.channels() as usize;
-    let capacity = header.sample_size() as usize * channel_count;
+    if channel_count == 0 {
+        return Err("Packet header declares zero channels".to_string());
+    }
+    let capacity = (header.sample_size() as usize)
+        .checked_mul(channel_count)
+        .ok_or_else(|| "Packet sample capacity overflows".to_string())?;
+    let big_endian = *header.endianness() == Endianness::BigEndian;
     match header.encoding() {
-        EncodingFlag::PCMSigned => match header.bits_per_sample() {
-            16 => Ok(data
+        EncodingFlag::PCMSigned => match (header.bits_per_sample(), big_endian) {
+            (16, false) => Ok(data
                 .chunks_exact(2)
                 .map(|bytes| {
                     f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / f32::from(i16::MAX)
                 })
                 .collect()),
-            24 | 32 => payload_to_f32(header, data),
-            bits => Err(format!("Unsupported bits per sample: {bits}")),
+            (16, true) => Ok(data
+                .chunks_exact(2)
+                .map(|bytes| {
+                    f32::from(i16::from_be_bytes([bytes[0], bytes[1]])) / f32::from(i16::MAX)
+                })
+                .collect()),
+            (24 | 32, _) => payload_to_f32(header, data),
+            (bits, _) => Err(format!("Unsupported bits per sample: {bits}")),
         },
         EncodingFlag::PCMFloat => payload_to_f32(header, data),
         EncodingFlag::Opus => {
@@ -217,7 +289,11 @@ fn decode_packet_samples<D: Decoder>(
             let decoded = decoder
                 .decode_i16(data, &mut dst, false)
                 .map_err(|e| format!("Opus decoding failed: {}", e))?;
-            Ok(dst[..decoded.min(dst.len())]
+            // Opus decoders return samples per channel; multiply by channel
+            // count and clamp to `dst.len()` so both per-channel and
+            // total-sample decoders produce the complete interleaved frame.
+            let sample_count = decoded.saturating_mul(channel_count).min(dst.len());
+            Ok(dst[..sample_count]
                 .iter()
                 .map(|&sample| f32::from(sample) / f32::from(i16::MAX))
                 .collect())
@@ -266,6 +342,9 @@ pub fn decode_audio_packet_scratch<D: Decoder>(
 pub fn decode_audio_packet<D: Decoder>(buffer: Vec<u8>, decoder: &mut D) -> Option<AudioList> {
     let header = FrameHeader::decode(&mut buffer.as_slice()).ok()?;
     let channel_count = header.channels() as usize;
+    if channel_count == 0 {
+        return None;
+    }
     let data = buffer.get(header.size()..)?;
     let samples = decode_packet_samples(&header, data, decoder).ok()?;
 
@@ -421,5 +500,78 @@ mod tests {
             &mut small
         )
         .is_err());
+    }
+
+    /// Stand-in Opus decoder returning samples per channel (as `soundkit-opus` does).
+    struct PerChannelOpusCodec {
+        channels: usize,
+    }
+
+    impl Decoder for PerChannelOpusCodec {
+        fn decode_i16(
+            &mut self,
+            input: &[u8],
+            output: &mut [i16],
+            _: bool,
+        ) -> Result<usize, String> {
+            let total = (input.len() / 2).min(output.len());
+            for (target, bytes) in output.iter_mut().zip(input.chunks_exact(2)).take(total) {
+                *target = i16::from_le_bytes([bytes[0], bytes[1]]);
+            }
+            Ok(total / self.channels)
+        }
+        fn decode_i32(&mut self, _: &[u8], _: &mut [i32], _: bool) -> Result<usize, String> {
+            Err("unused".into())
+        }
+        fn decode_f32(&mut self, _: &[u8], _: &mut [f32], _: bool) -> Result<usize, String> {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn opus_stereo_decode_uses_full_interleaved_frame_and_respects_endianness() {
+        let (samples, bytes) = pcm16(120);
+        let input = packet(EncodingFlag::PCMSigned, 16, 120, &bytes);
+        let encoded = encode_audio_packet(EncodingFlag::Opus, &mut RawCodec, &input).unwrap();
+        let decoded =
+            decode_audio_packet(encoded.to_vec(), &mut PerChannelOpusCodec { channels: 2 })
+                .unwrap();
+        assert_eq!(decoded.channels.len(), 2);
+        assert_eq!(decoded.channels[0].len(), 120);
+        assert_eq!(decoded.channels[1].len(), 120);
+        let expected_last_right = f32::from(*samples.last().unwrap()) / f32::from(i16::MAX);
+        assert_eq!(*decoded.channels[1].last().unwrap(), expected_last_right);
+
+        // Big-endian PCM16 roundtrip through PCMFloat and PCMSigned.
+        let be_bytes: Vec<u8> = [16_384i16, -16_384i16]
+            .iter()
+            .flat_map(|s| s.to_be_bytes())
+            .collect();
+        let be_header = FrameHeader::new(
+            EncodingFlag::PCMSigned,
+            1,
+            48_000,
+            2,
+            16,
+            Endianness::BigEndian,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut be_pkt = Vec::new();
+        be_header.encode(&mut be_pkt).unwrap();
+        be_pkt.extend_from_slice(&be_bytes);
+
+        let passthrough =
+            encode_audio_packet(EncodingFlag::PCMSigned, &mut RawCodec, &be_pkt).unwrap();
+        let passthrough_hdr = FrameHeader::decode(&mut &passthrough[..]).unwrap();
+        assert_eq!(*passthrough_hdr.endianness(), Endianness::BigEndian);
+        let decoded_be = decode_audio_packet(passthrough.to_vec(), &mut RawCodec).unwrap();
+        assert!((decoded_be.channels[0][0] - 16_384.0 / f32::from(i16::MAX)).abs() < 1e-6);
+        assert!((decoded_be.channels[1][0] + 16_384.0 / f32::from(i16::MAX)).abs() < 1e-6);
+
+        let as_float = encode_audio_packet(EncodingFlag::PCMFloat, &mut RawCodec, &be_pkt).unwrap();
+        let decoded_f32 = decode_audio_packet(as_float.to_vec(), &mut RawCodec).unwrap();
+        assert_eq!(decoded_f32.channels, vec![vec![0.5], vec![-0.5]]);
     }
 }

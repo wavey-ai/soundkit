@@ -86,15 +86,18 @@ impl OggPacketParser {
                 "Ogg input chunk exceeds the {MAX_INPUT_CHUNK_BYTES} byte streaming budget"
             ));
         }
-        let new_len = self
-            .buffer
-            .len()
+        let unread = self.buffer.len().saturating_sub(self.cursor);
+        let new_len = unread
             .checked_add(data.len())
             .ok_or_else(|| "Ogg input buffer size overflow".to_string())?;
         if new_len > MAX_BUFFER_BYTES {
             return Err(format!(
                 "Ogg input buffer exceeds the {MAX_BUFFER_BYTES} byte budget"
             ));
+        }
+        if self.cursor > 0 && self.buffer.len().saturating_add(data.len()) > MAX_BUFFER_BYTES {
+            self.buffer.drain(..self.cursor);
+            self.cursor = 0;
         }
         self.buffer.extend_from_slice(data);
         self.parse_available()?;
@@ -218,7 +221,6 @@ impl OggPacketParser {
                 if !header.bos() || header.sequence != 0 {
                     return Err("Ogg logical stream does not begin with BOS page zero".to_string());
                 }
-                self.serial = Some(header.serial);
             }
             Some(serial) if serial != header.serial => {
                 return Err("chained or multiplexed Ogg streams are unsupported".to_string())
@@ -239,15 +241,12 @@ impl OggPacketParser {
                 ));
             }
         }
-        self.next_sequence = Some(header.sequence.wrapping_add(1));
-        if header.granule_position != u64::MAX {
-            if self
+        if header.granule_position != u64::MAX
+            && self
                 .last_granule
                 .is_some_and(|previous| header.granule_position < previous)
-            {
-                return Err("Ogg granule position moved backwards".to_string());
-            }
-            self.last_granule = Some(header.granule_position);
+        {
+            return Err("Ogg granule position moved backwards".to_string());
         }
         if header.continued() == self.packet_buffer.is_empty() {
             return Err(if header.continued() {
@@ -255,6 +254,13 @@ impl OggPacketParser {
             } else {
                 "Ogg packet continuation is missing its continued flag".to_string()
             });
+        }
+        if self.serial.is_none() {
+            self.serial = Some(header.serial);
+        }
+        self.next_sequence = Some(header.sequence.wrapping_add(1));
+        if header.granule_position != u64::MAX {
+            self.last_granule = Some(header.granule_position);
         }
         Ok(())
     }
@@ -370,6 +376,16 @@ mod tests {
             .add(&page(0x04, 1, 7, 1, &[1], &[0xbb]))
             .unwrap_err()
             .contains("continued flag"));
+
+        // Invalid continued flag on BOS page must not partially initialize state.
+        let mut parser = OggPacketParser::new();
+        assert!(parser
+            .add(&page(0x03, 0, 7, 0, &[1], &[0xaa]))
+            .unwrap_err()
+            .contains("no preceding packet"));
+        assert!(parser.serial.is_none());
+        assert!(parser.next_sequence.is_none());
+        assert!(parser.last_granule.is_none());
     }
 
     #[test]

@@ -141,6 +141,7 @@ pub struct StreamEncoder {
     start_pts: u64,
     opus: OpusEncoder,
     opus_frame: Vec<i16>,
+    opus_packet_scratch: Vec<u8>,
     opus_stream: Vec<u8>,
     opus_entries: Vec<SoundKitIndexEntry>,
     opus_frames: u64,
@@ -156,6 +157,7 @@ pub struct StreamEncoder {
     /// every block.
     flac_frame: Vec<i32>,
     flac_start: usize,
+    flac_packet_scratch: Vec<u8>,
     flac_stream: Vec<u8>,
     flac_entries: Vec<SoundKitIndexEntry>,
     flac_frames: u64,
@@ -180,6 +182,7 @@ impl StreamEncoder {
             start_pts: options.start_pts,
             opus,
             opus_frame: Vec::with_capacity(options.frame_size as usize * options.channels as usize),
+            opus_packet_scratch: vec![0u8; 4096],
             opus_stream: Vec::new(),
             opus_entries: Vec::new(),
             opus_frames: 0,
@@ -191,6 +194,7 @@ impl StreamEncoder {
             flac_bits: 24,
             flac_frame: Vec::new(),
             flac_start: 0,
+            flac_packet_scratch: Vec::new(),
             flac_stream: Vec::new(),
             flac_entries: Vec::new(),
             flac_frames: 0,
@@ -207,12 +211,26 @@ impl StreamEncoder {
         if pcm.len() % channels != 0 {
             return Err("Opus PCM sample count must be divisible by channel count".to_string());
         }
+        let block_samples = self.opus_frame_size * channels;
         let mut packets = Vec::new();
-        for frame in pcm.chunks_exact(channels) {
-            self.opus_frame.extend_from_slice(frame);
-            if self.opus_frame.len() == self.opus_frame_size * channels {
+        let mut rest = pcm;
+
+        if !self.opus_frame.is_empty() {
+            let need = block_samples.saturating_sub(self.opus_frame.len());
+            let take = need.min(rest.len());
+            self.opus_frame.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.opus_frame.len() == block_samples {
                 self.emit_opus(&mut packets, false)?;
             }
+        }
+
+        let mut chunks = rest.chunks_exact(block_samples);
+        for chunk in chunks.by_ref() {
+            self.emit_opus_slice(chunk, self.opus_frame_size as u32, &mut packets)?;
+        }
+        if !chunks.remainder().is_empty() {
+            self.opus_frame.extend_from_slice(chunks.remainder());
         }
         Ok(packets)
     }
@@ -424,16 +442,31 @@ impl StreamEncoder {
             }
             self.opus_frame.resize(self.opus_frame_size * channels, 0);
         }
-        let mut output = vec![0u8; 4096];
-        let written = self.opus.encode_i16(&self.opus_frame, &mut output)?;
+        let frame = std::mem::take(&mut self.opus_frame);
+        let result = self.emit_opus_slice(&frame, frame_count, packets);
+        self.opus_frame = frame;
+        self.opus_frame.clear();
+        result
+    }
+
+    fn emit_opus_slice(
+        &mut self,
+        pcm: &[i16],
+        frame_count: u32,
+        packets: &mut Vec<StreamPacket>,
+    ) -> Result<(), String> {
+        let channels = self.opus_channels;
+        if self.opus_packet_scratch.len() < 4096 {
+            self.opus_packet_scratch.resize(4096, 0);
+        }
+        let written = self.opus.encode_i16(pcm, &mut self.opus_packet_scratch)?;
         if written == 0 {
             return Err("Opus emitted an empty packet".to_string());
         }
-        output.truncate(written);
         let start_frame = self.start_pts + self.opus_frames;
         let bytes = frame_soundkit_packet(
             EncodingFlag::Opus,
-            output,
+            &self.opus_packet_scratch[..written],
             frame_count,
             self.sample_rate,
             channels as u8,
@@ -454,7 +487,6 @@ impl StreamEncoder {
             frame_count,
         });
         self.opus_frames += u64::from(frame_count);
-        self.opus_frame.clear();
         Ok(())
     }
 
@@ -475,19 +507,19 @@ impl StreamEncoder {
             return Err("FLAC block is incomplete".to_string());
         }
         let block = &self.flac_frame[self.flac_start..self.flac_start + sample_count];
-        let mut output = Vec::with_capacity(sample_count.saturating_mul(4).saturating_add(64));
+        self.flac_packet_scratch.clear();
         self.flac
             .as_mut()
             .ok_or_else(|| "FLAC encoder is unavailable".to_string())?
-            .encode_i32_block_into(block, &mut output)
+            .encode_i32_block_into(block, &mut self.flac_packet_scratch)
             .map_err(|error| error.to_string())?;
-        if output.is_empty() {
+        if self.flac_packet_scratch.is_empty() {
             return Err("FLAC emitted an empty packet".to_string());
         }
         let start_frame = self.start_pts + self.flac_frames;
         let bytes = frame_soundkit_packet(
             EncodingFlag::FLAC,
-            output,
+            &self.flac_packet_scratch,
             frame_count as u32,
             self.flac_sample_rate,
             self.flac_channels,
@@ -528,7 +560,7 @@ impl StreamEncoder {
 #[allow(clippy::too_many_arguments)]
 fn frame_soundkit_packet(
     encoding: EncodingFlag,
-    payload: Vec<u8>,
+    payload: &[u8],
     frame_count: u32,
     sample_rate: u32,
     channels: u8,
@@ -564,10 +596,10 @@ fn frame_soundkit_packet(
         let crc_at = framed.len() - 4;
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&framed[..crc_at]);
-        hasher.update(&payload);
+        hasher.update(payload);
         framed[crc_at..].copy_from_slice(&hasher.finalize().to_be_bytes());
     }
-    framed.extend_from_slice(&payload);
+    framed.extend_from_slice(payload);
     Ok(framed)
 }
 
@@ -1249,7 +1281,7 @@ mod tests {
                         assert_eq!(
                             frame_soundkit_packet(
                                 args.0,
-                                payload.clone(),
+                                &payload,
                                 args.1,
                                 args.2,
                                 args.3,

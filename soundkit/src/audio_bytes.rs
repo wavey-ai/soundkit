@@ -15,11 +15,7 @@ pub fn i16le_to_f32(bytes: &[u8]) -> Vec<f32> {
 }
 
 pub fn i16_to_i16le(data: &[i16]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(data.len() * 2); // Each i16 is 2 bytes
-    for value in data {
-        bytes.extend(&value.to_le_bytes());
-    }
-    bytes
+    i16s_to_le_bytes(data)
 }
 
 pub fn i16le_to_i16(bytes: &[u8]) -> Vec<i16> {
@@ -28,140 +24,84 @@ pub fn i16le_to_i16(bytes: &[u8]) -> Vec<i16> {
         "Bytes length must be a multiple of 2"
     );
     bytes
-        .chunks(2)
-        .map(|chunk| i16::from_le_bytes(chunk.try_into().unwrap()))
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
         .collect()
 }
 
 pub fn s24le_to_i32(data: &[u8]) -> Vec<i32> {
-    let sample_count = data.len() / 3;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(3).for_each(|chunk| {
-        let unsigned_sample = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
-        let signed_sample = if unsigned_sample & 0x800000 != 0 {
-            (unsigned_sample | 0xFF000000) as i32
-        } else {
-            unsigned_sample as i32
-        };
-        result.push(signed_sample);
-    });
-    result
+    data.chunks_exact(3)
+        .map(|chunk| s24le_to_i32_sample([chunk[0], chunk[1], chunk[2]]))
+        .collect()
 }
 
 pub fn s24le_to_i16(data: &[u8]) -> Vec<i16> {
-    let sample_count = data.len() / 3;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(3).for_each(|chunk| {
-        let unsigned_sample = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]);
-        let signed_sample = if unsigned_sample & 0x800000 != 0 {
-            (unsigned_sample | 0xFF000000) as i32
-        } else {
-            unsigned_sample as i32
-        };
-        result.push((signed_sample >> 8) as i16);
-    });
-    result
+    // Shifting a sign-extended 24-bit little-endian sample right by 8 keeps
+    // the upper two bytes verbatim.
+    data.chunks_exact(3)
+        .map(|chunk| i16::from_le_bytes([chunk[1], chunk[2]]))
+        .collect()
 }
 
 pub fn s24be_to_i16(data: &[u8]) -> Vec<i16> {
-    let sample_count = data.len() / 3;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(3).for_each(|chunk| {
-        let unsigned_sample = u32::from_be_bytes([0, chunk[0], chunk[1], chunk[2]]);
-        let signed_sample = if unsigned_sample & 0x800000 != 0 {
-            (unsigned_sample | 0xFF000000) as i32
-        } else {
-            unsigned_sample as i32
-        };
-        result.push((signed_sample >> 8) as i16);
-    });
-    result
+    // Shifting a sign-extended 24-bit big-endian sample right by 8 keeps the
+    // upper two bytes verbatim.
+    data.chunks_exact(3)
+        .map(|chunk| i16::from_be_bytes([chunk[0], chunk[1]]))
+        .collect()
 }
 
 pub fn s32le_to_i32(data: &[u8]) -> Vec<i32> {
-    let sample_count = data.len() / 4;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample = i32::from_le_bytes(chunk.try_into().unwrap());
-        result.push(s32_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
 pub fn s32be_to_i32(data: &[u8]) -> Vec<i32> {
-    let sample_count: usize = data.len() / 4;
-    let mut result: Vec<i32> = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample: i32 = i32::from_be_bytes(chunk.try_into().unwrap());
-        result.push(s32_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
 pub fn s32le_to_s24(data: &[u8]) -> Vec<i32> {
-    let sample_count = data.len() / 4;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample = i32::from_le_bytes(chunk.try_into().unwrap());
-        let s24_sample = s32_sample & 0x00FFFFFF;
-        result.push(s24_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) >> 8)
+        .collect()
 }
 
 pub fn s32be_to_s24(data: &[u8]) -> Vec<i32> {
-    let sample_count: usize = data.len() / 4;
-    let mut result: Vec<i32> = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample: i32 = i32::from_be_bytes(chunk.try_into().unwrap());
-        let s24_sample: i32 = s32_sample & 0x00FFFFFF;
-        result.push(s24_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) >> 8)
+        .collect()
 }
 
 pub fn s32le_to_f32(data: &[u8]) -> Vec<f32> {
-    let sample_count = data.len() / 4;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample = i32::from_le_bytes(chunk.try_into().unwrap());
-        let f32_sample = (s32_sample as f32) / (2.0f32.powi(31) - 1.0);
-        result.push(f32_sample);
-    });
-    result
+    // `2.0f32.powi(31) - 1.0` rounds to `2_147_483_648.0f32` (an exact power
+    // of two), so multiplying by its reciprocal is bit-identical and avoids
+    // per-sample `powi` + division.
+    const SCALE: f32 = 1.0 / 2_147_483_648.0;
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32 * SCALE)
+        .collect()
 }
 
 pub fn s32be_to_f32(data: &[u8]) -> Vec<f32> {
-    let sample_count = data.len() / 4;
-    let mut result = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample = i32::from_be_bytes(chunk.try_into().unwrap());
-        let f32_sample = (s32_sample as f32) / (2.0f32.powi(31) - 1.0);
-        result.push(f32_sample);
-    });
-    result
+    const SCALE: f32 = 1.0 / 2_147_483_648.0;
+    data.chunks_exact(4)
+        .map(|chunk| i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32 * SCALE)
+        .collect()
 }
 
 pub fn s32le_to_i16(data: &[u8]) -> Vec<i16> {
-    let sample_count: usize = data.len() / 4;
-    let mut result: Vec<i16> = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample: i32 = i32::from_le_bytes(chunk.try_into().unwrap());
-        let i16_sample: i16 = (s32_sample >> 16) as i16;
-        result.push(i16_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| (i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) >> 16) as i16)
+        .collect()
 }
 
 pub fn s32be_to_i16(data: &[u8]) -> Vec<i16> {
-    let sample_count: usize = data.len() / 4;
-    let mut result: Vec<i16> = Vec::with_capacity(sample_count);
-    data.chunks_exact(4).for_each(|chunk| {
-        let s32_sample: i32 = i32::from_be_bytes(chunk.try_into().unwrap());
-        let i16_sample: i16 = (s32_sample >> 16) as i16;
-        result.push(i16_sample);
-    });
-    result
+    data.chunks_exact(4)
+        .map(|chunk| (i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) >> 16) as i16)
+        .collect()
 }
 
 pub fn f32le_to_i16(data: &[u8]) -> Vec<i16> {
@@ -249,27 +189,94 @@ pub fn s16le_to_i32(data: &[u8]) -> Vec<i32> {
 
 pub fn interleave_vecs_i16(channels: &[Vec<i16>]) -> Vec<u8> {
     let channel_count = channels.len();
+    if channel_count == 0 {
+        return Vec::new();
+    }
     let sample_count = channels[0].len();
-    let mut result = Vec::with_capacity(channel_count * sample_count * 2);
-
-    for i in 0..sample_count {
-        for channel in channels {
-            result.extend_from_slice(&channel[i].to_le_bytes());
+    assert!(
+        channels.iter().all(|ch| ch.len() == sample_count),
+        "All channels must have the same sample count"
+    );
+    let mut result = vec![0u8; channel_count * sample_count * 2];
+    match channel_count {
+        1 => {
+            for (target, &sample) in result.chunks_exact_mut(2).zip(&channels[0]) {
+                target.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        2 => {
+            for ((target, &left), &right) in result
+                .chunks_exact_mut(4)
+                .zip(&channels[0])
+                .zip(&channels[1])
+            {
+                target[..2].copy_from_slice(&left.to_le_bytes());
+                target[2..].copy_from_slice(&right.to_le_bytes());
+            }
+        }
+        _ => {
+            for (ch_idx, channel) in channels.iter().enumerate() {
+                let offset = ch_idx * 2;
+                for (target, &sample) in result.chunks_exact_mut(channel_count * 2).zip(channel) {
+                    target[offset..offset + 2].copy_from_slice(&sample.to_le_bytes());
+                }
+            }
         }
     }
-
     result
 }
 
 pub fn deinterleave_vecs_i16(input: &[u8], channel_count: usize) -> Vec<Vec<i16>> {
+    if channel_count == 2 {
+        let frames = input.len() / 4;
+        let mut left = vec![0i16; frames];
+        let mut right = vec![0i16; frames];
+        for ((frame, l), r) in input
+            .chunks_exact(4)
+            .zip(left.iter_mut())
+            .zip(right.iter_mut())
+        {
+            *l = i16::from_le_bytes([frame[0], frame[1]]);
+            *r = i16::from_le_bytes([frame[2], frame[3]]);
+        }
+        return vec![left, right];
+    }
     deinterleave_vecs(input, channel_count, i16::from_le_bytes)
 }
 
 pub fn deinterleave_vecs_s24(input: &[u8], channel_count: usize) -> Vec<Vec<i32>> {
+    if channel_count == 2 {
+        let frames = input.len() / 6;
+        let mut left = vec![0i32; frames];
+        let mut right = vec![0i32; frames];
+        for ((frame, l), r) in input
+            .chunks_exact(6)
+            .zip(left.iter_mut())
+            .zip(right.iter_mut())
+        {
+            *l = s24le_to_i32_sample([frame[0], frame[1], frame[2]]);
+            *r = s24le_to_i32_sample([frame[3], frame[4], frame[5]]);
+        }
+        return vec![left, right];
+    }
     deinterleave_vecs(input, channel_count, s24le_to_i32_sample)
 }
 
 pub fn deinterleave_vecs_f32(input: &[u8], channel_count: usize) -> Vec<Vec<f32>> {
+    if channel_count == 2 {
+        let frames = input.len() / 8;
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        for ((frame, l), r) in input
+            .chunks_exact(8)
+            .zip(left.iter_mut())
+            .zip(right.iter_mut())
+        {
+            *l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            *r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        }
+        return vec![left, right];
+    }
     deinterleave_vecs(input, channel_count, f32::from_le_bytes)
 }
 
@@ -585,5 +592,30 @@ mod tests {
             }
             assert_eq!(i32s_to_pcm_bytes(&input, bits), want, "{bits} bits");
         }
+    }
+
+    #[test]
+    fn s32_to_s24_and_s24_to_i16_preserve_sign_and_top_bits() {
+        let samples = [i32::MIN, -0x0123_4500, -256, -1, 0, 256, 0x0123_4500, i32::MAX];
+        let le: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let be: Vec<u8> = samples.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let expected: Vec<i32> = samples.iter().map(|&s| s >> 8).collect();
+        assert_eq!(s32le_to_s24(&le), expected);
+        assert_eq!(s32be_to_s24(&be), expected);
+
+        let s24_vals = [-8_388_608i32, -32_768, -256, -1, 0, 256, 32_767, 8_388_607];
+        let s24_le: Vec<u8> = s24_vals
+            .iter()
+            .flat_map(|s| s.to_le_bytes()[..3].to_vec())
+            .collect();
+        let s24_be: Vec<u8> = s24_vals
+            .iter()
+            .flat_map(|s| s.to_be_bytes()[1..].to_vec())
+            .collect();
+        let expected_i16: Vec<i16> = s24_vals.iter().map(|&s| (s >> 8) as i16).collect();
+        assert_eq!(s24le_to_i16(&s24_le), expected_i16);
+        assert_eq!(s24be_to_i16(&s24_be), expected_i16);
+        assert_eq!(s24le_to_i32(&s24_le), s24_vals);
+        assert!(interleave_vecs_i16(&[]).is_empty());
     }
 }
