@@ -393,7 +393,10 @@ impl DspChannel {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 fn overlap_windowed(
     first: &[f32],
     second: &[f32],
@@ -411,6 +414,61 @@ fn overlap_windowed(
     for index in 0..first.len() {
         output[index] = first[index] * first_window[index] + delay[index];
         delay[index] = second[index] * second_window[index];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn overlap_windowed(
+    first: &[f32],
+    second: &[f32],
+    first_window: &[f32],
+    second_window: &[f32],
+    delay: &mut [f32],
+    output: &mut [f32],
+) {
+    let len = first.len();
+    assert_eq!(second.len(), len);
+    assert_eq!(first_window.len(), len);
+    assert_eq!(second_window.len(), len);
+    assert_eq!(delay.len(), len);
+    assert_eq!(output.len(), len);
+    // SAFETY: Equal slice lengths verified above; NEON is baseline on AArch64.
+    unsafe { overlap_windowed_neon(first, second, first_window, second_window, delay, output) };
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn overlap_windowed_neon(
+    first: &[f32],
+    second: &[f32],
+    first_window: &[f32],
+    second_window: &[f32],
+    delay: &mut [f32],
+    output: &mut [f32],
+) {
+    use core::arch::aarch64::{vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+    let len = first.len();
+    let fp = first.as_ptr();
+    let sp = second.as_ptr();
+    let fwp = first_window.as_ptr();
+    let swp = second_window.as_ptr();
+    let dp = delay.as_mut_ptr();
+    let op = output.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let f = vld1q_f32(fp.add(i));
+        let fw = vld1q_f32(fwp.add(i));
+        let s = vld1q_f32(sp.add(i));
+        let sw = vld1q_f32(swp.add(i));
+        let d = vld1q_f32(dp.add(i));
+        vst1q_f32(op.add(i), vfmaq_f32(d, f, fw));
+        vst1q_f32(dp.add(i), vmulq_f32(s, sw));
+        i += 4;
+    }
+    while i < len {
+        output[i] = first[i].mul_add(first_window[i], delay[i]);
+        delay[i] = second[i] * second_window[i];
+        i += 1;
     }
 }
 
@@ -685,6 +743,15 @@ fn imdct_fast(
     // Pair the transform's low and mirrored high bins. This writes adjacent
     // output samples instead of four separate stride-two streams, matching
     // the symmetry used by native C IMDCT implementations.
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `quarter = half / 2`, `fft.len() == transform.twiddle.len() == half`,
+        // and each output slice has length `half`. NEON is baseline on AArch64.
+        unsafe {
+            post_imdct_scatter_neon(&transform.twiddle, fft, out0, out1, out2, out3, quarter, half);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for idx in 0..quarter {
         let mirror = half - 1 - idx;
         let low = unsafe { *transform.twiddle.get_unchecked(idx) * fft.get_unchecked(idx).conj() };
@@ -708,6 +775,80 @@ fn imdct_fast(
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn reverse4_neon(v: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{vextq_f32, vrev64q_f32};
+    let r = vrev64q_f32(v);
+    vextq_f32::<2>(r, r)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn post_imdct_scatter_neon(
+    twiddles: &[Complex],
+    fft: &[Complex],
+    out0: &mut [f32],
+    out1: &mut [f32],
+    out2: &mut [f32],
+    out3: &mut [f32],
+    quarter: usize,
+    half: usize,
+) {
+    use core::arch::aarch64::{
+        float32x4x2_t, vfmaq_f32, vfmsq_f32, vld2q_f32, vmulq_f32, vnegq_f32, vst2q_f32,
+    };
+    let tp = twiddles.as_ptr().cast::<f32>();
+    let fp = fft.as_ptr().cast::<f32>();
+    let o0 = out0.as_mut_ptr();
+    let o1 = out1.as_mut_ptr();
+    let o2 = out2.as_mut_ptr();
+    let o3 = out3.as_mut_ptr();
+    let mut k = 0usize;
+    while k + 4 <= quarter {
+        let mirror_start = half - 4 - k;
+        let lt = vld2q_f32(tp.add(2 * k));
+        let lf = vld2q_f32(fp.add(2 * k));
+        let ht = vld2q_f32(tp.add(2 * mirror_start));
+        let hf = vld2q_f32(fp.add(2 * mirror_start));
+
+        let low_re = vfmaq_f32(vmulq_f32(lt.0, lf.0), lt.1, lf.1);
+        let low_im = vfmsq_f32(vmulq_f32(lt.1, lf.0), lt.0, lf.1);
+        let h_re_rev = vfmaq_f32(vmulq_f32(ht.0, hf.0), ht.1, hf.1);
+        let h_im_rev = vfmsq_f32(vmulq_f32(ht.1, hf.0), ht.0, hf.1);
+
+        let high_re = reverse4_neon(h_re_rev);
+        let high_im = reverse4_neon(h_im_rev);
+        let low_re_rev = reverse4_neon(low_re);
+        let low_im_rev = reverse4_neon(low_im);
+
+        let fwd = 2 * k;
+        let rev = half - 8 - fwd;
+        vst2q_f32(o0.add(rev), float32x4x2_t(vnegq_f32(h_re_rev), vnegq_f32(low_im_rev)));
+        vst2q_f32(o1.add(fwd), float32x4x2_t(low_im, high_re));
+        vst2q_f32(o2.add(rev), float32x4x2_t(h_im_rev, low_re_rev));
+        vst2q_f32(o3.add(fwd), float32x4x2_t(low_re, high_im));
+        k += 4;
+    }
+    while k < quarter {
+        let mirror = half - 1 - k;
+        let low = *twiddles.get_unchecked(k) * fft.get_unchecked(k).conj();
+        let high = *twiddles.get_unchecked(mirror) * fft.get_unchecked(mirror).conj();
+        let forward = k * 2;
+        let reverse = half - 2 - forward;
+        *out0.get_unchecked_mut(reverse) = -high.re;
+        *out0.get_unchecked_mut(reverse + 1) = -low.im;
+        *out1.get_unchecked_mut(forward) = low.im;
+        *out1.get_unchecked_mut(forward + 1) = high.re;
+        *out2.get_unchecked_mut(reverse) = high.im;
+        *out2.get_unchecked_mut(reverse + 1) = low.re;
+        *out3.get_unchecked_mut(forward) = low.re;
+        *out3.get_unchecked_mut(forward + 1) = high.im;
+        k += 1;
+    }
+}
+
 fn fft_scratch_len(len: usize) -> usize {
     ForwardFft::new(len).scratch_len()
 }
@@ -719,16 +860,60 @@ fn prepare_imdct_fft(input: &[f32], twiddles: &[Complex], fft: &mut [Complex]) {
         unsafe { prepare_imdct_fft_avx2(input, twiddles, fft) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(twiddles.len(), fft.len());
+        assert_eq!(input.len(), fft.len() * 2);
+        // SAFETY: Lengths validated above; NEON is baseline on AArch64.
+        unsafe { prepare_imdct_fft_neon(input, twiddles, fft) };
+        return;
+    }
 
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = input.len();
+        for idx in 0..fft.len() {
+            let even = input[idx * 2];
+            let odd = -input[n - 1 - idx * 2];
+            let twiddle = twiddles[idx];
+            fft[idx] = Complex::new(
+                odd * twiddle.im - even * twiddle.re,
+                odd * twiddle.re + even * twiddle.im,
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn prepare_imdct_fft_neon(input: &[f32], twiddles: &[Complex], fft: &mut [Complex]) {
+    use core::arch::aarch64::{
+        float32x4x2_t, vfmaq_f32, vfmsq_f32, vld2q_f32, vmulq_f32, vnegq_f32, vst2q_f32,
+    };
     let n = input.len();
-    for idx in 0..fft.len() {
+    let half = fft.len();
+    let inp = input.as_ptr();
+    let tp = twiddles.as_ptr().cast::<f32>();
+    let fp = fft.as_mut_ptr().cast::<f32>();
+    let mut idx = 0usize;
+    while idx + 4 <= half {
+        let even = vld2q_f32(inp.add(2 * idx)).0;
+        let odd = vnegq_f32(reverse4_neon(vld2q_f32(inp.add(n - 8 - 2 * idx)).1));
+        let tw = vld2q_f32(tp.add(2 * idx));
+        let re = vfmsq_f32(vmulq_f32(odd, tw.1), even, tw.0);
+        let im = vfmaq_f32(vmulq_f32(odd, tw.0), even, tw.1);
+        vst2q_f32(fp.add(2 * idx), float32x4x2_t(re, im));
+        idx += 4;
+    }
+    while idx < half {
         let even = input[idx * 2];
         let odd = -input[n - 1 - idx * 2];
         let twiddle = twiddles[idx];
         fft[idx] = Complex::new(
-            odd * twiddle.im - even * twiddle.re,
-            odd * twiddle.re + even * twiddle.im,
+            (-even).mul_add(twiddle.re, odd * twiddle.im),
+            even.mul_add(twiddle.im, odd * twiddle.re),
         );
+        idx += 1;
     }
 }
 

@@ -69,6 +69,8 @@ impl Samples for InterleavedPcm16 {
         let mut bytes = vec![0; frame_count * channel_count * 2];
         if channel_count == 2 {
             convert_stereo_pcm16(&floats[0], &floats[1], &mut bytes);
+        } else if channel_count == 1 {
+            convert_mono_pcm16(&floats[0], &mut bytes);
         } else {
             for frame in 0..frame_count {
                 for (channel_index, channel) in floats.iter().enumerate() {
@@ -88,6 +90,20 @@ impl Samples for InterleavedPcm16 {
 }
 
 #[inline]
+fn convert_mono_pcm16(samples: &[f32], bytes: &mut [u8]) {
+    debug_assert_eq!(bytes.len(), samples.len() * 2);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always available on AArch64 and the helper bounds every
+    // eight-sample load and store.
+    let converted = unsafe { convert_mono_pcm16_neon(samples, bytes) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let converted = 0usize;
+    for frame in converted..samples.len() {
+        write_pcm16(bytes, frame * 2, samples[frame]);
+    }
+}
+
+#[inline]
 fn convert_stereo_pcm16(left: &[f32], right: &[f32], bytes: &mut [u8]) {
     debug_assert_eq!(left.len(), right.len());
     debug_assert_eq!(bytes.len(), left.len() * 4);
@@ -99,7 +115,11 @@ fn convert_stereo_pcm16(left: &[f32], right: &[f32], bytes: &mut [u8]) {
     } else {
         0
     };
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always available on AArch64 and the helper bounds every
+    // four-frame load and store.
+    let converted = unsafe { convert_stereo_pcm16_neon(left, right, bytes) };
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let converted = 0usize;
     for frame in converted..left.len() {
         write_pcm16(bytes, frame * 4, left[frame]);
@@ -164,6 +184,65 @@ unsafe fn convert_stereo_pcm16_avx2(left: &[f32], right: &[f32], bytes: &mut [u8
             );
         }
         frame += 8;
+    }
+    frame_count
+}
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn convert_mono_pcm16_neon(samples: &[f32], bytes: &mut [u8]) -> usize {
+    let count = samples.len() & !7;
+    let scale = vdupq_n_f32(32768.0);
+    let minimum = vdupq_n_f32(-32768.0);
+    let maximum = vdupq_n_f32(32767.0);
+    let src = samples.as_ptr();
+    let dst = bytes.as_mut_ptr();
+    let mut i = 0usize;
+    while i < count {
+        unsafe {
+            let s0 = vminq_f32(maximum, vmaxq_f32(minimum, vmulq_f32(vld1q_f32(src.add(i)), scale)));
+            let s1 = vminq_f32(
+                maximum,
+                vmaxq_f32(minimum, vmulq_f32(vld1q_f32(src.add(i + 4)), scale)),
+            );
+            let i0 = vqmovn_s32(vcvtq_s32_f32(s0));
+            let i1 = vqmovn_s32(vcvtq_s32_f32(s1));
+            vst1q_s16(dst.add(i * 2).cast::<i16>(), vcombine_s16(i0, i1));
+        }
+        i += 8;
+    }
+    count
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn convert_stereo_pcm16_neon(left: &[f32], right: &[f32], bytes: &mut [u8]) -> usize {
+    let frame_count = left.len() & !3;
+    let scale = vdupq_n_f32(32768.0);
+    let minimum = vdupq_n_f32(-32768.0);
+    let maximum = vdupq_n_f32(32767.0);
+    let l_ptr = left.as_ptr();
+    let r_ptr = right.as_ptr();
+    let dst = bytes.as_mut_ptr();
+    let mut frame = 0usize;
+    while frame < frame_count {
+        unsafe {
+            let l = vminq_f32(
+                maximum,
+                vmaxq_f32(minimum, vmulq_f32(vld1q_f32(l_ptr.add(frame)), scale)),
+            );
+            let r = vminq_f32(
+                maximum,
+                vmaxq_f32(minimum, vmulq_f32(vld1q_f32(r_ptr.add(frame)), scale)),
+            );
+            let l16 = vqmovn_s32(vcvtq_s32_f32(l));
+            let r16 = vqmovn_s32(vcvtq_s32_f32(r));
+            vst2_s16(dst.add(frame * 4).cast::<i16>(), int16x4x2_t(l16, r16));
+        }
+        frame += 4;
     }
     frame_count
 }

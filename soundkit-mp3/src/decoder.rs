@@ -743,17 +743,66 @@ fn antialias(grbuf: &mut [f32], nbands: i32) {
         return;
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut grbuf = grbuf;
-    #[cfg(not(target_arch = "x86_64"))]
-    for _ in 0..nbands {
-        for i in 0..8 {
-            let u = grbuf[18 + i];
-            let d = grbuf[17 - i];
-            grbuf[18 + i] = u * L3_ANTIALIAS_G_AA[0][i] - d * L3_ANTIALIAS_G_AA[1][i];
-            grbuf[17 - i] = u * L3_ANTIALIAS_G_AA[1][i] + d * L3_ANTIALIAS_G_AA[0][i];
+    #[cfg(target_arch = "aarch64")]
+    {
+        if nbands > 0 {
+            let count = nbands as usize;
+            assert!(grbuf.len() >= count * 18 + 8);
+            // SAFETY: Slice bounds validated above; NEON is baseline on AArch64.
+            unsafe { antialias_neon(grbuf, count) };
         }
-        grbuf = &mut grbuf[18..];
+        return;
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut grbuf = grbuf;
+        for _ in 0..nbands {
+            for i in 0..8 {
+                let u = grbuf[18 + i];
+                let d = grbuf[17 - i];
+                grbuf[18 + i] = u * L3_ANTIALIAS_G_AA[0][i] - d * L3_ANTIALIAS_G_AA[1][i];
+                grbuf[17 - i] = u * L3_ANTIALIAS_G_AA[1][i] + d * L3_ANTIALIAS_G_AA[0][i];
+            }
+            grbuf = &mut grbuf[18..];
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn antialias_neon(grbuf: &mut [f32], nbands: usize) {
+    use core::arch::aarch64::{
+        vextq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vrev64q_f32, vst1q_f32,
+    };
+    let samples = grbuf.as_mut_ptr();
+    let aa0 = L3_ANTIALIAS_G_AA[0].as_ptr();
+    let aa1 = L3_ANTIALIAS_G_AA[1].as_ptr();
+    let c0_lo = vld1q_f32(aa0);
+    let c1_lo = vld1q_f32(aa1);
+    let c0_hi = vld1q_f32(aa0.add(4));
+    let c1_hi = vld1q_f32(aa1.add(4));
+    for band in 0..nbands {
+        let base = band * 18;
+        // Group 0: upper [18..22], lower reversed from [14..18]
+        let u0 = vld1q_f32(samples.add(base + 18));
+        let d0_raw = vrev64q_f32(vld1q_f32(samples.add(base + 14)));
+        let d0 = vextq_f32::<2>(d0_raw, d0_raw);
+        let nu0 = vfmsq_f32(vmulq_f32(u0, c0_lo), d0, c1_lo);
+        let nd0 = vfmaq_f32(vmulq_f32(u0, c1_lo), d0, c0_lo);
+        let nd0_r = vrev64q_f32(nd0);
+        vst1q_f32(samples.add(base + 18), nu0);
+        vst1q_f32(samples.add(base + 14), vextq_f32::<2>(nd0_r, nd0_r));
+
+        // Group 1: upper [22..26], lower reversed from [10..14]
+        let u1 = vld1q_f32(samples.add(base + 22));
+        let d1_raw = vrev64q_f32(vld1q_f32(samples.add(base + 10)));
+        let d1 = vextq_f32::<2>(d1_raw, d1_raw);
+        let nu1 = vfmsq_f32(vmulq_f32(u1, c0_hi), d1, c1_hi);
+        let nd1 = vfmaq_f32(vmulq_f32(u1, c1_hi), d1, c0_hi);
+        let nd1_r = vrev64q_f32(nd1);
+        vst1q_f32(samples.add(base + 22), nu1);
+        vst1q_f32(samples.add(base + 10), vextq_f32::<2>(nd1_r, nd1_r));
     }
 }
 
@@ -1380,11 +1429,112 @@ fn synthesize_slot(xl: &[f32], dstl: &mut [f32], nch: usize, lins: &mut [f32; 10
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // SAFETY: `synthesize_granule` supplies complete channel and history
+        // windows (`xl.len() >= 576 * nch`, `dstl.len() >= 64 * nch`); NEON is
+        // baseline on AArch64.
+        synthesize_neon(xl, dstl, nch, lins);
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     synthesize_scalar(xl, dstl, nch, lins);
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn synthesize_neon(xl: &[f32], dstl: &mut [f32], nch: usize, lins: &mut [f32; 1088]) {
+    use core::arch::aarch64::{
+        vdupq_n_f32, vfmaq_f32, vfmsq_f32, vget_high_f32, vget_low_f32, vgetq_lane_f32, vld1q_f32,
+        vmulq_f32, vst1_f32,
+    };
+
+    const ZLIN: usize = 15 * 64;
+    const SCALE: f32 = 1.0 / 32768.0;
+    let xr = 576 * (nch - 1);
+    let dstr_off = nch - 1;
+    let xl = xl.as_ptr();
+    let dst = dstl.as_mut_ptr();
+    let history = lins.as_mut_ptr();
+    let weights = MP3D_SYNTH_G_WIN.as_ptr();
+    let scale = vdupq_n_f32(SCALE);
+    let mut weight = 0usize;
+
+    for i in (0..=14).rev() {
+        let source = 18 * (31 - i);
+        *history.add(ZLIN + 4 * i) = *xl.add(source);
+        *history.add(ZLIN + 4 * i + 1) = *xl.add(xr + source);
+        *history.add(ZLIN + 4 * i + 2) = *xl.add(source + 1);
+        *history.add(ZLIN + 4 * i + 3) = *xl.add(xr + source + 1);
+        let source = 1 + 18 * (1 + i);
+        *history.add(ZLIN + 4 * (i + 16)) = *xl.add(source);
+        *history.add(ZLIN + 4 * (i + 16) + 1) = *xl.add(xr + source);
+        let source = 18 * (1 + i);
+        *history.add(ZLIN + 4 * i - 64 + 2) = *xl.add(source);
+        *history.add(ZLIN + 4 * i - 64 + 3) = *xl.add(xr + source);
+
+        let base = history.add(ZLIN + 4 * i);
+        // Phase 0
+        let w0 = vdupq_n_f32(*weights.add(weight));
+        let w1 = vdupq_n_f32(*weights.add(weight + 1));
+        let vz = vld1q_f32(base);
+        let vy = vld1q_f32(base.sub(15 * 64));
+        let mut a = vfmsq_f32(vmulq_f32(vz, w0), vy, w1);
+        let mut b = vfmaq_f32(vmulq_f32(vz, w1), vy, w0);
+
+        // Phase 1
+        let w0 = vdupq_n_f32(*weights.add(weight + 2));
+        let w1 = vdupq_n_f32(*weights.add(weight + 3));
+        let vz = vld1q_f32(base.sub(64));
+        let vy = vld1q_f32(base.sub(14 * 64));
+        a = vfmsq_f32(vfmaq_f32(a, vy, w1), vz, w0);
+        b = vfmaq_f32(vfmaq_f32(b, vz, w1), vy, w0);
+
+        // Phases 2..8 in even/odd pairs
+        let mut phase = 2usize;
+        let mut w_off = weight + 4;
+        while phase < 8 {
+            let w0 = vdupq_n_f32(*weights.add(w_off));
+            let w1 = vdupq_n_f32(*weights.add(w_off + 1));
+            let vz = vld1q_f32(base.sub(phase * 64));
+            let vy = vld1q_f32(base.sub((15 - phase) * 64));
+            a = vfmsq_f32(vfmaq_f32(a, vz, w0), vy, w1);
+            b = vfmaq_f32(vfmaq_f32(b, vz, w1), vy, w0);
+
+            let w0 = vdupq_n_f32(*weights.add(w_off + 2));
+            let w1 = vdupq_n_f32(*weights.add(w_off + 3));
+            let vz = vld1q_f32(base.sub((phase + 1) * 64));
+            let vy = vld1q_f32(base.sub((14 - phase) * 64));
+            a = vfmsq_f32(vfmaq_f32(a, vy, w1), vz, w0);
+            b = vfmaq_f32(vfmaq_f32(b, vz, w1), vy, w0);
+
+            phase += 2;
+            w_off += 4;
+        }
+        weight += 16;
+
+        a = vmulq_f32(a, scale);
+        b = vmulq_f32(b, scale);
+
+        if nch == 2 {
+            vst1_f32(dst.add((15 - i) * 2), vget_low_f32(a));
+            vst1_f32(dst.add((17 + i) * 2), vget_low_f32(b));
+            vst1_f32(dst.add((47 - i) * 2), vget_high_f32(a));
+            vst1_f32(dst.add((49 + i) * 2), vget_high_f32(b));
+        } else {
+            *dst.add(dstr_off + (15 - i) * nch) = vgetq_lane_f32::<1>(a);
+            *dst.add(dstr_off + (17 + i) * nch) = vgetq_lane_f32::<1>(b);
+            *dst.add((15 - i) * nch) = vgetq_lane_f32::<0>(a);
+            *dst.add((17 + i) * nch) = vgetq_lane_f32::<0>(b);
+            *dst.add(dstr_off + (47 - i) * nch) = vgetq_lane_f32::<3>(a);
+            *dst.add(dstr_off + (49 + i) * nch) = vgetq_lane_f32::<3>(b);
+            *dst.add((47 - i) * nch) = vgetq_lane_f32::<2>(a);
+            *dst.add((49 + i) * nch) = vgetq_lane_f32::<2>(b);
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn synthesize_scalar(xl: &[f32], dstl: &mut [f32], nch: usize, lins: &mut [f32; 1088]) {
     const ZLIN: usize = 15 * 64;
     let xr = 576 * (nch - 1);

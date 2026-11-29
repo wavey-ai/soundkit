@@ -94,7 +94,7 @@ the container layout can require enough metadata/media to be buffered first.
 | --- | --- | --- | --- | --- |
 | Raw PCM (`linear16`, `linear32`, `s16le`, `f32le`, `L16`) | `soundkit::raw_pcm` | Explicit | Yes | Caller supplies sample rate, channels, sample format. |
 | WAV / RIFF PCM | `soundkit::wav` | Auto | Yes | Emits complete PCM frame runs after the `data` chunk starts. |
-| MP3 | `soundkit-mp3` | Auto | Yes | SoundKit-owned Layer III decoder; bounded Rust core with runtime AVX2/SSE2 synthesis on x86-64. |
+| MP3 | `soundkit-mp3` | Auto | Yes | SoundKit-owned Layer III decoder; bounded Rust core with runtime AVX2/SSE2 on x86-64 and NEON FMA synthesis/antialias on AArch64. |
 | AAC ADTS | `soundkit-aac` / owned AAC-LC + FDK fallback | Auto | Yes | Supported mono/stereo AAC-LC uses SoundKit's owned decoder by default; unsupported profiles and tools route to FDK on native builds. |
 | AAC-LC in M4A/MP4/MOV or Matroska | `soundkit-aac` + owned Rust demuxers | Streaming or seekable index | Limited | Browser AAC-LC uses the production owned decoder. Native builds retain FDK fallback for HE-AAC/SBR/PS and unsupported profiles. |
 | MP2 in MPEG-TS | `soundkit-decoder` / Rust TS demux + Wavey Symphonia fork | Complete-file | EOF | Pure Rust; collected TS fixture measures 50.36 dB against FFmpeg. |
@@ -128,7 +128,7 @@ SoundKit LL-HLS. Other import formats remain decode-only.
 
 | Format / area | Current decode path | Pure Rust decode? | Notes |
 | --- | --- | --- | --- |
-| MP3 | `soundkit-mp3` owned decoder | Yes | No decoder package or FFI boundary. On the 60-file multi-album music corpus, SoundKit used 2.17% less time/sample than optimized minimp3 C and measured 145.567 dB differential SNR. |
+| MP3 | `soundkit-mp3` owned decoder | Yes | No decoder package or FFI boundary. On the 60-file multi-album music corpus, SoundKit used 2.17% less time/sample than optimized minimp3 C (145.567 dB differential SNR); AArch64 NEON FMA synthesis/antialias adds a 1.46x speedup on Apple Silicon. |
 | AAC ADTS | `soundkit-aac` / owned AAC-LC + optional FDK fallback | Yes for supported AAC-LC | The production API selects the owned decoder for mono/stereo AAC-LC; native FDK handles unsupported AAC. |
 | AAC-LC raw access units | `soundkit-aac` + `soundkit-wasm` | Controlled production profile | `soundkit-aac-lc` is the internal owned engine behind the production facade. Pure Rust decoding supports 1,024-sample mono/stereo AAC-LC. Other profiles return explicit fallback errors. See [`AAC_LC_PRODUCTION_STATUS.md`](AAC_LC_PRODUCTION_STATUS.md). |
 | AAC in MP4/MOV/Matroska | `soundkit-aac` facade + owned demuxers | AAC-LC only in Rust-only builds | AAC-LC uses the owned access-unit decoder. HE-AAC/SBR/PS requires native FDK or a platform fallback. |
@@ -136,9 +136,9 @@ SoundKit LL-HLS. Other import formats remain decode-only.
 | G.729 | `g729-sys` | No | Uses a native codec binding. |
 | GSM 06.10 / WAV-49 | `gsm-sys` / `libgsm` | No | Uses the native libgsm codec. |
 | Opus / Ogg Opus / WebM Opus | `soundkit-opus` Rust core | Partial | The in-tree codec handles 48 kHz CELT (rejecting SILK, hybrid, FEC, and mode transitions). On Apple Silicon `arm64`, SoundKit HQ CELT encodes 1.36–1.77x faster and same-packet cross-decodes 1.24–1.56x faster than C `libopus 1.6.1` (`-O3 -mcpu=native`) with full RFC 6716 interop; see [`soundkit-opus/README.md`](soundkit-opus/README.md). |
-| FLAC | `wavey-flac` | Yes | SoundKit uses the standalone Wavey-owned pure-Rust codec for both encoding and decoding. |
-| Vorbis | `soundkit-vorbis` owned decoder | Yes | No external codec package or FFI boundary. SoundKit beat libvorbis C by 8.65% in elapsed time per sample. |
-| ALAC | `soundkit-alac` owned decoder | Yes | No external codec package or FFI boundary. Across the 20-file real-music corpus, SoundKit used 13.51% less elapsed time than FFmpeg C at 16-bit and 11.58% less at 24-bit; all PCM was byte-exact. |
+| FLAC | `soundkit-flac` / `wavey-flac` | Yes | Pure-Rust packet and stream FLAC codec. On Apple Silicon `arm64`, 5 ms stereo S24 packet encoding runs **2.68–3.29x faster than C `libFLAC 1.5.0`** (`-O3 -mcpu=native`) at identical compression ratio, and register-window Rice decode runs up to **2.49x faster**; see [`soundkit-flac/README.md`](soundkit-flac/README.md). |
+| Vorbis | `soundkit-vorbis` owned decoder | Yes | No external codec package or FFI boundary. SoundKit beat libvorbis C by 8.65% on x86-64, and AArch64 NEON IMDCT/overlap-add/PCM16 + arena Huffman beats C `libvorbis 1.3.7` by 6.3% (1.44x faster than baseline) on Apple Silicon. |
+| ALAC | `soundkit-alac` owned decoder | Yes | No external codec package or FFI boundary. Across the 20-file real-music corpus, SoundKit used 13.51% less elapsed time than FFmpeg C at 16-bit and 11.58% less at 24-bit; AArch64 NEON sliding-register LPC + 64-bit Rice decode adds a 1.34x Apple Silicon speedup with 100% byte-exact lossless PCM. |
 | H.264, HEVC, VP9, AV1, ProRes | `soundkit-video` | Yes | Rust produces bounded planar frames on native and WASM targets. |
 | DNxHD and DNxHR | `soundkit-dnx` | Yes | Rust supports progressive DNxHD and current DNxHR delivery profiles. |
 

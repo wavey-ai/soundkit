@@ -19,122 +19,73 @@ the `VorbisHuffmanIter` struct which provides you with
 facilities to load a value bit by bit.
 */
 
-struct HuffTree {
+const NONE_NODE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct HuffNode {
     // True iff every sub-tree in this tree
     // either has two direct children or none
     even_childs: bool,
     payload: Option<u32>,
-    l: Option<Box<HuffTree>>,
-    r: Option<Box<HuffTree>>,
+    l: u32,
+    r: u32,
 }
 
-/*
-use std::fmt;
-impl fmt::Debug for HuffTree {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        fn fmt_rec(s :&HuffTree, f: &mut fmt::Formatter, depth :u32) -> fmt::Result {
-            macro_rules! depth_print {
-            ($f:ident, $depth:ident) => {
-                for _ in 0..$depth {
-                    r#try!(write!($f, "| "));
-                }
-            }}
-            if s.l.is_some() || s.r.is_some() {
-                r#try!(writeln!(f, "ec: {:?}, pl: {:?}, LIS {:?} RIS {:?}",
-                    s.even_childs, s.payload, s.l.is_some(), s.r.is_some()));
-            } else {
-                r#try!(writeln!(f, "ec: {:?}, pl: {:?}", s.even_childs, s.payload));
-            }
-            if let Some(ref v) = s.l {
-                depth_print!(f, depth);
-                r#try!(write!(f, "LEFT "));
-                r#try!(fmt_rec(&*v, f, depth + 1));
-            }
-            if let Some(ref v) = s.r {
-                depth_print!(f, depth);
-                r#try!(write!(f, "RIGT "));
-                r#try!(fmt_rec(&*v, f, depth + 1));
-            }
-            return Ok(());
+impl HuffNode {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            even_childs: true,
+            payload: None,
+            l: NONE_NODE,
+            r: NONE_NODE,
         }
-        r#try!(fmt_rec(self, f, 1));
-        return Ok(());
     }
-} // */
+}
 
-impl HuffTree {
-    /// Returns whether the addition was successful
-    pub fn insert_rec(&mut self, payload: u32, depth: u8) -> bool {
-        //print!("INSERT payload {:?} depth {:?} ", payload, depth);
-        if self.payload.is_some() {
-            //println!(" => OCCUPIED AS LEAF");
+fn insert_arena(nodes: &mut Vec<HuffNode>, idx: usize, payload: u32, depth: u8) -> bool {
+    if nodes[idx].payload.is_some() {
+        return false;
+    }
+    if depth == 0 {
+        if nodes[idx].l != NONE_NODE || nodes[idx].r != NONE_NODE {
             return false;
         }
-        if depth == 0 {
-            if !(self.l.is_none() && self.r.is_none()) {
-                //println!(" => INNER NODE");
-                return false;
-            }
-            self.payload = Some(payload);
-            //println!(" => ADDED");
+        nodes[idx].payload = Some(payload);
+        return true;
+    }
+    if nodes[idx].even_childs {
+        if nodes[idx].l != NONE_NODE {
+            return false;
+        }
+        let new_idx = nodes.len();
+        nodes.push(HuffNode::empty());
+        insert_arena(nodes, new_idx, payload, depth - 1);
+        nodes[idx].l = new_idx as u32;
+        nodes[idx].even_childs = false;
+        true
+    } else {
+        let left_idx = nodes[idx].l as usize;
+        if !nodes[left_idx].even_childs && insert_arena(nodes, left_idx, payload, depth - 1) {
+            let right_even = if nodes[idx].r != NONE_NODE {
+                nodes[nodes[idx].r as usize].even_childs
+            } else {
+                false
+            };
+            nodes[idx].even_childs = nodes[left_idx].even_childs && right_even;
             return true;
         }
-        if self.even_childs {
-            //println!(" => HAS EVEN CHILDS");
-            match &mut self.l {
-                &mut Some(_) => return false,
-                &mut None => {
-                    let mut new_node = HuffTree {
-                        even_childs: true,
-                        payload: None,
-                        l: None,
-                        r: None,
-                    };
-                    new_node.insert_rec(payload, depth - 1);
-                    self.l = Some(Box::new(new_node));
-                    self.even_childs = false;
-                    return true;
-                }
-            }
+        let right_idx = if nodes[idx].r != NONE_NODE {
+            nodes[idx].r as usize
         } else {
-            //println!(" => HAS NOT EVEN CHILDS");
-            // First try left branch
-            let left = self.l.as_mut().unwrap();
-            if !left.even_childs {
-                if left.insert_rec(payload, depth - 1) {
-                    self.even_childs = left.even_childs
-                        && if let &mut Some(ref mut right) = &mut self.r.as_mut() {
-                            right.even_childs
-                        } else {
-                            false
-                        };
-                    return true;
-                }
-            }
-            // Left sub tree was either full or leaf
-            // Therefore, put it in the right branch now
-            // As left has even_childs == true, right causes
-            // us to have even_childs == false.
-            return match self.r {
-                Some(ref mut right) => {
-                    let success = right.insert_rec(payload, depth - 1);
-                    self.even_childs = left.even_childs && right.even_childs;
-                    success
-                }
-                None => {
-                    let mut new_node = HuffTree {
-                        even_childs: true,
-                        payload: None,
-                        l: None,
-                        r: None,
-                    };
-                    let success = new_node.insert_rec(payload, depth - 1);
-                    self.even_childs = left.even_childs && new_node.even_childs;
-                    self.r = Some(Box::new(new_node));
-                    success
-                }
-            };
-        }
+            let new_idx = nodes.len();
+            nodes.push(HuffNode::empty());
+            nodes[idx].r = new_idx as u32;
+            new_idx
+        };
+        let success = insert_arena(nodes, right_idx, payload, depth - 1);
+        nodes[idx].even_childs = nodes[left_idx].even_childs && nodes[right_idx].even_childs;
+        success
     }
 }
 
@@ -198,14 +149,14 @@ impl VorbisHuffmanTree {
     pub fn load_from_array(
         codebook_codeword_lengths: &[u8],
     ) -> Result<VorbisHuffmanTree, HuffmanError> {
-        // First step: generate a simple tree representing the
-        // Huffman tree
-        let mut simple_tree = HuffTree {
-            even_childs: true,
-            payload: None,
-            l: None,
-            r: None,
-        };
+        // First step: generate a flat arena tree representing the Huffman tree
+        // without per-node heap allocations.
+        let non_zero = codebook_codeword_lengths
+            .iter()
+            .filter(|&&len| len != 0)
+            .count();
+        let mut nodes = Vec::with_capacity(non_zero.saturating_mul(2).max(1));
+        nodes.push(HuffNode::empty());
         let mut cnt: usize = 0;
         let mut last_valid_idx = None;
         for (i, &codeword_length) in codebook_codeword_lengths.iter().enumerate() {
@@ -214,11 +165,10 @@ impl VorbisHuffmanTree {
             }
             cnt += 1;
             last_valid_idx = Some(i);
-            if !simple_tree.insert_rec(i as u32, codeword_length) {
+            if !insert_arena(&mut nodes, 0, i as u32, codeword_length) {
                 r#try!(Err(HuffmanError::Overspecified)) /* Overspecified, can't be put into tree */
             }
         }
-        //println!("The tree:\n{:?}", simple_tree);
 
         // Single entry codebook special handling
         if cnt == 1 {
@@ -236,96 +186,80 @@ impl VorbisHuffmanTree {
             }
         }
 
-        if !simple_tree.even_childs {
+        if !nodes[0].even_childs {
             r#try!(Err(HuffmanError::Underpopulated)); /* Underpopulated */
         }
 
-        // Second step: generate the actual desc_prog
-        // by pre_order traversal of the tree.
-        //
-        // The general advantage of this approach over one with only the simple tree
-        // is better cache locality and less memory requirements (at least after the
-        // setup with the simple tree).
-        let mut desc_prog = Vec::with_capacity(cnt);
-        fn traverse(tree: &HuffTree, desc_prog: &mut Vec<u32>) -> u32 {
+        // Second step: generate the actual desc_prog by pre_order traversal.
+        let mut desc_prog = Vec::with_capacity(cnt.saturating_mul(4));
+        fn traverse(nodes: &[HuffNode], idx: usize, desc_prog: &mut Vec<u32>) -> u32 {
+            let tree = &nodes[idx];
             let cur_pos = desc_prog.len() as u32;
-            let has_children = tree.l.is_some() || tree.r.is_some();
+            let has_children = tree.l != NONE_NODE || tree.r != NONE_NODE;
 
             let entry = ((has_children as u32) << 31) | tree.payload.unwrap_or(0);
-            //println!("push node (w_children : {:?}) at {:?} : {:?}", has_children, cur_pos, entry);
             desc_prog.push(entry);
 
             if has_children {
                 desc_prog.push(0);
                 desc_prog.push(0);
-                desc_prog[cur_pos as usize + 1] = traverse(tree.l.as_ref().unwrap(), desc_prog);
-                /*println!("left child of node {:?}: at {:?}", cur_pos,
-                desc_prog[cur_pos as usize + 1]);// */
-                desc_prog[cur_pos as usize + 2] = traverse(tree.r.as_ref().unwrap(), desc_prog);
-                /*println!("right child of node {:?}: at {:?}", cur_pos,
-                desc_prog[cur_pos as usize + 2]);// */
+                desc_prog[cur_pos as usize + 1] = traverse(nodes, tree.l as usize, desc_prog);
+                desc_prog[cur_pos as usize + 2] = traverse(nodes, tree.r as usize, desc_prog);
             }
-            return cur_pos;
+            cur_pos
         }
-        assert_eq!(traverse(&simple_tree, &mut desc_prog), 0);
+        assert_eq!(traverse(&nodes, 0, &mut desc_prog), 0);
 
-        // Third step: generate unrolled entries array
-        // Also by pre_order traversal.
-        //
-        // This gives us a speedup over desc_prog as reading the unrolled
-        // entries should involve less branching and less lookups overall.
+        // Third step: generate unrolled 8-bit lookup table.
         let mut unrolled_entries = [UnrolledLookupEntry::Inconclusive; 256];
         fn uroll_traverse(
-            tree: &HuffTree,
+            nodes: &[HuffNode],
+            idx: usize,
             unrolled_entries: &mut [UnrolledLookupEntry; 256],
             prefix: u32,
             prefix_idx: u8,
             desc_prog: &[u32],
             desc_prog_idx: u32,
         ) {
-            let has_children = tree.l.is_some() || tree.r.is_some();
+            let tree = &nodes[idx];
+            let has_children = tree.l != NONE_NODE || tree.r != NONE_NODE;
 
             if has_children {
-                // There are children.
-                // We'd like to recurse deeper. Can we?
                 if prefix_idx == 8 {
-                    // No we can't.
-                    // The tree is too deep.
                     unrolled_entries[prefix as usize] =
                         UnrolledLookupEntry::InconclusiveWithHint(desc_prog_idx);
                 } else {
-                    // Recurse deeper.
                     uroll_traverse(
-                        tree.l.as_ref().unwrap(),
+                        nodes,
+                        tree.l as usize,
                         unrolled_entries,
-                        prefix + (0 << prefix_idx),
+                        prefix,
                         prefix_idx + 1,
                         desc_prog,
                         desc_prog[desc_prog_idx as usize + 1],
                     );
                     uroll_traverse(
-                        tree.r.as_ref().unwrap(),
+                        nodes,
+                        tree.r as usize,
                         unrolled_entries,
-                        prefix + (1 << prefix_idx),
+                        prefix | (1 << prefix_idx),
                         prefix_idx + 1,
                         desc_prog,
                         desc_prog[desc_prog_idx as usize + 2],
                     );
                 }
             } else {
-                // No children, fill the entries in the range according to
-                // the prefix we have.
                 let payload = tree.payload.unwrap();
-                let it = 1 << prefix_idx;
+                let it = 1usize << prefix_idx;
                 let mut i = prefix as usize;
-                for _ in 1..(1u16 << (8 - prefix_idx)) {
+                for _ in 0..(1u16 << (8 - prefix_idx)) {
                     unrolled_entries[i] = UnrolledLookupEntry::HasEntry(prefix_idx, payload);
                     i += it;
                 }
             }
         }
         if cnt > 0 {
-            uroll_traverse(&simple_tree, &mut unrolled_entries, 0, 0, &desc_prog, 0);
+            uroll_traverse(&nodes, 0, &mut unrolled_entries, 0, 0, &desc_prog, 0);
         }
 
         // Now we are done, return the result
@@ -336,11 +270,36 @@ impl VorbisHuffmanTree {
     }
 
     /// Returns an iterator over this tree.
+    #[inline(always)]
     pub fn iter<'l>(&'l self) -> VorbisHuffmanIter<'l> {
-        return VorbisHuffmanIter {
+        VorbisHuffmanIter {
             desc_prog: &self.desc_prog,
             pos: 0,
-        };
+        }
+    }
+
+    /// Fast-path lookup for a full 8-bit peek.
+    #[inline(always)]
+    pub fn lookup_byte<'l>(&'l self, peeked_byte: u8) -> PeekedDataLookupResult<'l> {
+        use self::PeekedDataLookupResult::*;
+        use self::UnrolledLookupEntry::*;
+        match self.unrolled_entries[peeked_byte as usize] {
+            HasEntry(cnt_to_remove, payload) => PayloadFound(cnt_to_remove, payload),
+            InconclusiveWithHint(hint) => Iter(
+                8,
+                VorbisHuffmanIter {
+                    desc_prog: &self.desc_prog,
+                    pos: hint,
+                },
+            ),
+            Inconclusive => Iter(
+                0,
+                VorbisHuffmanIter {
+                    desc_prog: &self.desc_prog,
+                    pos: 0,
+                },
+            ),
+        }
     }
 
     /// Resolves a given number of peeked bits.
@@ -349,6 +308,7 @@ impl VorbisHuffmanTree {
     /// tree element, or whether only an iterator that's progressed by
     /// a given amount can be returned. Also, info is returned about how
     /// far the reader can be advanced.
+    #[inline(always)]
     pub fn lookup_peeked_data<'l>(
         &'l self,
         bit_count: u8,
@@ -385,7 +345,7 @@ impl VorbisHuffmanTree {
 
 /// Iterator on the Huffman tree
 pub struct VorbisHuffmanIter<'a> {
-    desc_prog: &'a Vec<u32>,
+    desc_prog: &'a [u32],
     pos: u32,
 }
 
@@ -404,24 +364,15 @@ impl<'a> VorbisHuffmanIter<'a> {
     /// Panics if the vorbis huffman treee is empty. It has to be found out
     /// what to do if the huffman tree is empty, whether to reject the stream,
     /// or whether to do sth else. Finding this out is a TODO.
+    #[inline(always)]
     pub fn next(&mut self, bit: bool) -> Option<u32> {
-        // Assertion test for the paranoid and testing, comment out if you are:
-        /*let cur_entry = self.desc_prog[self.pos as usize];
-        assert!((cur_entry & (1u32 << 31)) != 0);*/
-
-        //print!("With bit {:?}, pos {:?} becomes pos ", bit, self.pos);
         self.pos = self.desc_prog[self.pos as usize + 1 + bit as usize];
-        //print!("{:?}", self.pos);
         let child = self.desc_prog[self.pos as usize];
         if (child & (1u32 << 31)) != 0 {
-            //println!(" => None");
-            // child has children
-            return None;
+            None
         } else {
-            //println!(" => Some({:?})", child);
-            // child has no children, it's a leaf
             self.pos = 0;
-            return Some(child);
+            Some(child)
         }
     }
 }

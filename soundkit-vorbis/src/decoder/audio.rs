@@ -23,7 +23,6 @@ use super::samples::Samples;
 use std::cmp::min;
 use std::error;
 use std::fmt;
-use std::iter;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AudioReadError {
@@ -69,7 +68,7 @@ impl fmt::Display for AudioReadError {
 
 enum DecodedFloor<'a> {
     TypeZero(Vec<f32>, u64, &'a FloorTypeZero),
-    TypeOne(Vec<u32>, &'a FloorTypeOne),
+    TypeOne([u32; 65], &'a FloorTypeOne),
     Unused,
 }
 
@@ -226,18 +225,19 @@ fn floor_one_decode(
     rdr: &mut BitpackCursor,
     codebooks: &[Codebook],
     fl: &FloorTypeOne,
-) -> Result<Vec<u32>, FloorSpecialCase> {
+) -> Result<[u32; 65], FloorSpecialCase> {
     // TODO perhaps it means invalid audio packet if reading the nonzero
     // flag doesn't succeed bc end of packet. Perhaps it does not.
     if !r#try!(rdr.read_bit_flag()) {
         r#try!(Err(()));
     }
-    let mut floor1_y = Vec::new();
+    let mut floor1_y = [0u32; 65];
     let v = &[256, 128, 86, 64];
     let range = v[(fl.floor1_multiplier - 1) as usize];
     let b = ilog(range - 1);
-    floor1_y.push(r#try!(rdr.read_dyn_u8(b)) as u32);
-    floor1_y.push(r#try!(rdr.read_dyn_u8(b)) as u32);
+    floor1_y[0] = r#try!(rdr.read_dyn_u8(b)) as u32;
+    floor1_y[1] = r#try!(rdr.read_dyn_u8(b)) as u32;
+    let mut pos = 2usize;
 
     for class in &fl.floor1_partition_class {
         let uclass = *class as usize;
@@ -254,15 +254,15 @@ fn floor_one_decode(
             cval >>= cbits;
             if book >= 0 {
                 let tree = &codebooks[book as usize].codebook_huffman_tree;
-                floor1_y.push(r#try!(rdr.read_huffman(tree)));
-            } else {
-                floor1_y.push(0);
+                floor1_y[pos] = r#try!(rdr.read_huffman(tree));
             }
+            pos += 1;
         }
     }
-    return Ok(floor1_y);
+    Ok(floor1_y)
 }
 
+#[cfg(test)]
 fn extr_neighbor<F>(v: &[u32], max_idx: usize, compare: F, relation: &str) -> (usize, u32)
 where
     F: Fn(u32, u32) -> std::cmp::Ordering,
@@ -302,10 +302,12 @@ where
     (min_idx + offset, max_neighbor)
 }
 
+#[cfg(test)]
 fn low_neighbor(v: &[u32], x: usize) -> (usize, u32) {
     extr_neighbor(v, x, |a, b| a.cmp(&b), "smaller")
 }
 
+#[cfg(test)]
 fn high_neighbor(v: &[u32], x: usize) -> (usize, u32) {
     extr_neighbor(v, x, |a, b| b.cmp(&a), "bigger")
 }
@@ -407,53 +409,56 @@ fn test_render_point() {
     assert_eq!(render_point(70, 20, 128, 67, 90), 36);
 }
 
-fn floor_one_curve_compute_amplitude(floor1_y: &[u32], fl: &FloorTypeOne) -> (Vec<u32>, Vec<bool>) {
+fn floor_one_curve_compute_amplitude(floor1_y: &[u32; 65], fl: &FloorTypeOne) -> ([u32; 65], [bool; 65]) {
     let v = &[256, 128, 86, 64];
     let range = v[(fl.floor1_multiplier - 1) as usize] as i32;
-    let mut floor1_step2_flag = Vec::new();
-    floor1_step2_flag.push(true);
-    floor1_step2_flag.push(true);
-    let mut floor1_final_y = Vec::new();
-    floor1_final_y.push(floor1_y[0]);
-    floor1_final_y.push(floor1_y[1]);
+    let count = fl.floor1_x_list.len();
+    let mut floor1_step2_flag = [false; 65];
+    floor1_step2_flag[0] = true;
+    floor1_step2_flag[1] = true;
+    let mut floor1_final_y = [0u32; 65];
+    floor1_final_y[0] = floor1_y[0];
+    floor1_final_y[1] = floor1_y[1];
 
-    for (i, el) in fl.floor1_x_list.iter().enumerate().skip(2) {
-        let cur_low_neighbor = low_neighbor(&fl.floor1_x_list, i);
-        let cur_high_neighbor = high_neighbor(&fl.floor1_x_list, i);
+    for (offset, &(low_idx, high_idx)) in fl.floor1_neighbors.iter().enumerate() {
+        let i = offset + 2;
+        let low_idx = low_idx as usize;
+        let high_idx = high_idx as usize;
         let predicted = render_point(
-            cur_low_neighbor.1,
-            floor1_final_y[cur_low_neighbor.0],
-            cur_high_neighbor.1,
-            floor1_final_y[cur_high_neighbor.0],
-            *el,
+            fl.floor1_x_list[low_idx],
+            floor1_final_y[low_idx],
+            fl.floor1_x_list[high_idx],
+            floor1_final_y[high_idx],
+            fl.floor1_x_list[i],
         ) as i32;
         let val = floor1_y[i] as i32;
         let highroom = range - predicted;
         let lowroom = predicted;
         let room = min(highroom, lowroom) * 2;
         if val > 0 {
-            floor1_step2_flag[cur_low_neighbor.0] = true;
-            floor1_step2_flag[cur_high_neighbor.0] = true;
-            floor1_step2_flag.push(true);
-            floor1_final_y.push(if val >= room {
+            floor1_step2_flag[low_idx] = true;
+            floor1_step2_flag[high_idx] = true;
+            floor1_step2_flag[i] = true;
+            floor1_final_y[i] = if val >= room {
                 if highroom > lowroom {
                     predicted + val - lowroom
                 } else {
                     predicted - val + highroom - 1
                 }
             } else {
-                predicted + (if val % 2 == 1 { -val - 1 } else { val } >> 1)
-            } as u32);
+                predicted + (if val & 1 == 1 { -val - 1 } else { val } >> 1)
+            } as u32;
         } else {
-            floor1_final_y.push(predicted as u32);
-            floor1_step2_flag.push(false);
+            floor1_final_y[i] = predicted as u32;
+            floor1_step2_flag[i] = false;
         }
     }
     // Clamp all entries of floor1_final_y to range
-    for el in &mut floor1_final_y {
-        *el = min(range as u32 - 1, *el);
+    let max_y = range as u32 - 1;
+    for el in &mut floor1_final_y[..count] {
+        *el = min(max_y, *el);
     }
-    return (floor1_final_y, floor1_step2_flag);
+    (floor1_final_y, floor1_step2_flag)
 }
 
 static FLOOR1_INVERSE_DB_TABLE: &[f32] = &[
@@ -715,8 +720,12 @@ static FLOOR1_INVERSE_DB_TABLE: &[f32] = &[
     1.,
 ];
 
-fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, v: &mut Vec<u32>) {
-    // TODO find out whether the type choices in this method are okay
+fn render_line_mul_db(x0: u32, y0: u32, x1: u32, y1: u32, dst: &mut [f32]) {
+    let n = dst.len() as u32;
+    if x0 >= n {
+        return;
+    }
+    let x_end = min(x1, n);
     let dy = y1 as i32 - y0 as i32;
     let adx = x1 as i32 - x0 as i32;
     let ady = dy.abs();
@@ -725,8 +734,8 @@ fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, v: &mut Vec<u32>) {
     let mut err = 0;
     let sy = base + (if dy < 0 { -1 } else { 1 });
     let ady = ady - base.abs() * adx;
-    v.push(y as u32);
-    for _ in (x0 + 1)..x1 {
+    dst[x0 as usize] *= FLOOR1_INVERSE_DB_TABLE[y as usize];
+    for x in (x0 + 1)..x_end {
         err += ady;
         if err >= adx {
             err -= adx;
@@ -734,43 +743,39 @@ fn render_line(x0: u32, y0: u32, x1: u32, y1: u32, v: &mut Vec<u32>) {
         } else {
             y += base;
         }
-        v.push(y as u32);
+        dst[x as usize] *= FLOOR1_INVERSE_DB_TABLE[y as usize];
     }
 }
 
-fn floor_one_curve_synthesis(
-    floor1_final_y: Vec<u32>,
-    floor1_step2_flag: Vec<bool>,
+fn floor_one_curve_mul_in_place(
+    floor1_final_y: &[u32; 65],
+    floor1_step2_flag: &[bool; 65],
     fl: &FloorTypeOne,
-    n: u16,
-) -> Vec<f32> {
+    spectrum: &mut [f32],
+) {
+    let n = spectrum.len() as u32;
     let floor1_final_y_s = |i: usize| floor1_final_y[fl.floor1_x_list_sorted[i].0];
     let floor1_x_list_s = |i: usize| fl.floor1_x_list_sorted[i].1;
     let floor1_step2_flag_s = |i: usize| floor1_step2_flag[fl.floor1_x_list_sorted[i].0];
-    let mut hx = 0;
-    let mut lx = 0;
-    let mut hy = 0;
-    let mut floor = Vec::with_capacity(n as usize);
+    let mut hx = 0u32;
+    let mut lx = 0u32;
+    let mut hy = 0u32;
     let mut ly = floor1_final_y_s(0) * fl.floor1_multiplier as u32;
     for i in 1..fl.floor1_x_list.len() {
         if floor1_step2_flag_s(i) {
             hy = floor1_final_y_s(i) * fl.floor1_multiplier as u32;
             hx = floor1_x_list_s(i);
-            render_line(lx, ly, hx, hy, &mut floor);
+            render_line_mul_db(lx, ly, hx, hy, spectrum);
             lx = hx;
             ly = hy;
         }
     }
-    if hx < n as u32 {
-        render_line(hx, hy, n as u32, hy, &mut floor);
-    } else if hx > n as u32 {
-        floor.truncate(n as usize);
+    if hx < n {
+        let fill = FLOOR1_INVERSE_DB_TABLE[hy as usize];
+        for v in &mut spectrum[hx as usize..] {
+            *v *= fill;
+        }
     }
-
-    floor
-        .into_iter()
-        .map(|idx| FLOOR1_INVERSE_DB_TABLE[idx as usize])
-        .collect()
 }
 
 fn floor_decode<'a>(
@@ -863,8 +868,16 @@ fn residue_packet_decode_inner(
     let partitions_to_read = n_to_read / resid.residue_partition_size as usize;
     let residue_classbok_ht = &cur_codebook.codebook_huffman_tree;
 
-    // Allocate and zero all vectors that will be returned
-    let mut vectors = vec![0.; ch * actual_size];
+    // Allocate and zero all vectors that will be returned.
+    // For single-channel submaps, reserve full IMDCT length `2 * actual_size`
+    // so downstream IMDCT zero-padding reuses this allocation without reallocating.
+    let mut vectors = if ch == 1 {
+        let mut v = Vec::with_capacity(actual_size * 2);
+        v.resize(actual_size, 0.0);
+        v
+    } else {
+        vec![0.; ch * actual_size]
+    };
 
     if n_to_read == 0 {
         // No residue to decode
@@ -888,7 +901,16 @@ fn residue_packet_decode_inner(
             };
         }
         let cl_stride: usize = partitions_to_read + classwords_per_codeword;
-        let mut classifications = vec![0; ch as usize * cl_stride];
+        let cl_len = ch * cl_stride;
+        let mut classifications_stack = [0u8; 1024];
+        let mut classifications_heap = Vec::new();
+        let classifications: &mut [u8] = if cl_len <= classifications_stack.len() {
+            &mut classifications_stack[..cl_len]
+        } else {
+            classifications_heap.resize(cl_len, 0u8);
+            &mut classifications_heap
+        };
+        let n_class = resid.residue_classifications as u32;
         for pass in 0..8 {
             let mut partition_count = 0;
             while partition_count < partitions_to_read {
@@ -900,8 +922,8 @@ fn residue_packet_decode_inner(
                         let mut temp = eno!(rdr.read_huffman(residue_classbok_ht));
                         for i in (0..classwords_per_codeword).rev() {
                             classifications[j * cl_stride + i + partition_count] =
-                                temp % resid.residue_classifications as u32;
-                            temp = temp / resid.residue_classifications as u32;
+                                (temp % n_class) as u8;
+                            temp /= n_class;
                         }
                     }
                 }
@@ -1254,14 +1276,23 @@ pub fn read_audio_packet_generic<S: Samples>(
         };
         // The vectors Vec<f32> now contains the do_not_decode_flag.len()
         // many decoded residue vectors, each vector occupying n/2 scalars.
-        let mut ch = 0;
-        for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
-            if mapping_mux_j as usize == i {
-                // TODO get rid of this copy somehow...
-                let vec_at_ch = &vectors[resid_vec_len * ch..resid_vec_len * (ch + 1)];
-                residue_vectors[j].clear();
-                residue_vectors[j].extend_from_slice(vec_at_ch);
-                ch += 1;
+        if submap_channels == 1 {
+            for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
+                if mapping_mux_j as usize == i {
+                    residue_vectors[j] = vectors;
+                    break;
+                }
+            }
+        } else {
+            let mut ch = 0;
+            for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
+                if mapping_mux_j as usize == i {
+                    let vec_at_ch = &vectors[resid_vec_len * ch..resid_vec_len * (ch + 1)];
+                    let mut chan_vec = Vec::with_capacity(n as usize);
+                    chan_vec.extend_from_slice(vec_at_ch);
+                    residue_vectors[j] = chan_vec;
+                    ch += 1;
+                }
             }
         }
     }
@@ -1288,47 +1319,39 @@ pub fn read_audio_packet_generic<S: Samples>(
 
     record_residue_post_inverse!(residue_vectors);
 
-    // Dot product
-    let mut audio_spectri = Vec::with_capacity(ident.audio_channels as usize);
-    for (residue_vector, chan_decoded_floor) in
-        residue_vectors.iter().zip(decoded_floor_infos.iter())
+    // Dot product (in-place into `residue_vectors` to avoid allocating a second spectrum buffer)
+    let mut audio_spectri = residue_vectors;
+    for (spectrum, chan_decoded_floor) in
+        audio_spectri.iter_mut().zip(decoded_floor_infos.iter())
     {
-        let mut floor_decoded: Vec<f32> = match chan_decoded_floor {
+        debug_assert_eq!(spectrum.len(), (n / 2) as usize);
+        match chan_decoded_floor {
             &DecodedFloor::TypeZero(ref coefficients, amplitude, ref fl) => {
-                floor_zero_compute_curve(coefficients, amplitude, fl, mode.mode_blockflag, n / 2)
+                let floor_decoded = floor_zero_compute_curve(
+                    coefficients,
+                    amplitude,
+                    fl,
+                    mode.mode_blockflag,
+                    n / 2,
+                );
+                mul_slices_in_place(spectrum, &floor_decoded);
             }
             &DecodedFloor::TypeOne(ref floor_y, ref fl) => {
                 let (floor1_final_y, floor1_step2_flag) =
                     floor_one_curve_compute_amplitude(floor_y, fl);
-                floor_one_curve_synthesis(floor1_final_y, floor1_step2_flag, fl, n / 2)
+                floor_one_curve_mul_in_place(&floor1_final_y, &floor1_step2_flag, fl, spectrum);
             }
             &DecodedFloor::Unused => {
-                // Generate zero'd floor of length n/2
-                vec![0.; (n / 2) as usize]
+                spectrum.fill(0.0);
             }
-        };
-
-        // The only legal length is n/2.
-        // The implementation should ensure this,
-        // but its good for debugging to have this
-        // confirmed.
-        debug_assert_eq!(residue_vector.len(), (n / 2) as usize);
-        debug_assert_eq!(floor_decoded.len(), (n / 2) as usize);
-
-        // Now do the multiplication
-        for (fl_sc, r_sc) in floor_decoded.iter_mut().zip(residue_vector.iter()) {
-            *fl_sc *= *r_sc;
         }
-        audio_spectri.push(floor_decoded);
     }
 
     record_pre_mdct!(audio_spectri);
 
     // Inverse MDCT
     for ref mut spectrum in audio_spectri.iter_mut() {
-        let size = (n / 2) as usize;
-        let ext = iter::repeat(0.).take(size);
-        spectrum.extend(ext);
+        spectrum.resize(n as usize, 0.0);
         let cached_bd = &ident.cached_bs_derived[mode.mode_blockflag as usize];
         super::fast_imdct::inverse_mdct(cached_bd, &mut spectrum[..]);
         //inverse_mdct_slow(&mut spectrum[..]);
@@ -1381,29 +1404,16 @@ pub fn read_audio_packet_generic<S: Samples>(
             let right_win_start = right_win_start as usize;
             let right_win_end = right_win_end as usize;
 
-            // Then do the actual overlap_add
-            // Set up iterators for all the variables
-            let range = {
-                let start = left_win_start;
-                let end = left_win_start + plen;
-                start..end
-            };
-
-            let prev = prev_chan.iter();
-
-            let (lhs, rhs) = {
-                if win_slope.len() < plen {
-                    // According to fuzzing, code can trigger this case,
-                    // so let's error gracefully instead of panicing.
-                    r#try!(Err(AudioReadError::AudioBadFormat));
-                }
-                let win_slope = &win_slope[0..plen];
-                (win_slope.iter(), win_slope.iter().rev())
-            };
-
-            for (((v, lhs), prev), rhs) in chan[range].iter_mut().zip(lhs).zip(prev).zip(rhs) {
-                *v = (*v * lhs) + (prev * rhs);
+            if win_slope.len() < plen {
+                // According to fuzzing, code can trigger this case,
+                // so let's error gracefully instead of panicing.
+                r#try!(Err(AudioReadError::AudioBadFormat));
             }
+            overlap_add_window(
+                &mut chan[left_win_start..left_win_start + plen],
+                &prev_chan,
+                &win_slope[0..plen],
+            );
 
             // and populate the future previous half
             let future_prev_half = chan[right_win_start..right_win_end].into();
@@ -1455,6 +1465,95 @@ Pass your info to this function to get your raw packet data decoded.
 Panics if the passed PreviousWindowRight struct doesn't match the info
 from the ident header.
 */
+#[inline]
+fn mul_slices_in_place(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slices have equal length.
+        unsafe { mul_slices_in_place_neon(dst, src) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d *= *s;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mul_slices_in_place_neon(dst: &mut [f32], src: &[f32]) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let d0 = vld1q_f32(d_ptr.add(i));
+            let s0 = vld1q_f32(s_ptr.add(i));
+            let d1 = vld1q_f32(d_ptr.add(i + 4));
+            let s1 = vld1q_f32(s_ptr.add(i + 4));
+            vst1q_f32(d_ptr.add(i), vmulq_f32(d0, s0));
+            vst1q_f32(d_ptr.add(i + 4), vmulq_f32(d1, s1));
+        }
+        i += 8;
+    }
+    while i < len {
+        dst[i] *= src[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn overlap_add_window(dst: &mut [f32], prev: &[f32], win_slope: &[f32]) {
+    debug_assert_eq!(dst.len(), prev.len());
+    debug_assert_eq!(dst.len(), win_slope.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and all three slices have length `plen`.
+        unsafe { overlap_add_window_neon(dst, prev, win_slope) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (((v, &lhs), &p), &rhs) in dst
+        .iter_mut()
+        .zip(win_slope.iter())
+        .zip(prev.iter())
+        .zip(win_slope.iter().rev())
+    {
+        *v = (*v * lhs) + (p * rhs);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn overlap_add_window_neon(dst: &mut [f32], prev: &[f32], win_slope: &[f32]) {
+    use std::arch::aarch64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let p_ptr = prev.as_ptr();
+    let w_ptr = win_slope.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= len {
+        unsafe {
+            let v = vld1q_f32(d_ptr.add(i));
+            let lhs = vld1q_f32(w_ptr.add(i));
+            let p = vld1q_f32(p_ptr.add(i));
+            let rhs_fwd = vld1q_f32(w_ptr.add(len - 4 - i));
+            let swapped = vrev64q_f32(rhs_fwd);
+            let rhs = vextq_f32(swapped, swapped, 2);
+            let out = vfmaq_f32(vmulq_f32(v, lhs), p, rhs);
+            vst1q_f32(d_ptr.add(i), out);
+        }
+        i += 4;
+    }
+    while i < len {
+        dst[i] = dst[i] * win_slope[i] + prev[i] * win_slope[len - 1 - i];
+        i += 1;
+    }
+}
+
 pub fn read_audio_packet(
     ident: &IdentHeader,
     setup: &SetupHeader,

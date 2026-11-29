@@ -307,11 +307,28 @@ fn decode_audio_element<'a, S: Sample>(
             )?;
         }
 
-        for i in 0..num_samples {
-            for j in 0..element_channels as usize {
-                let sample = mix_buf[j][i];
-                let idx = i * this.config.num_channels as usize + channel_index as usize + j;
-                out[idx] = S::from_decoder(sample, this.config.bit_depth);
+        let bit_depth = this.config.bit_depth;
+        if this.config.num_channels == 1 && element_channels == 1 && channel_index == 0 {
+            for (dst, &sample) in out[..num_samples].iter_mut().zip(mix_buf[0].iter()) {
+                *dst = S::from_decoder(sample, bit_depth);
+            }
+        } else if this.config.num_channels == 2 && element_channels == 2 && channel_index == 0 {
+            let left = &mix_buf[0][..num_samples];
+            let right = &mix_buf[1][..num_samples];
+            let out_pairs = &mut out[..num_samples * 2];
+            for i in 0..num_samples {
+                out_pairs[i * 2] = S::from_decoder(left[i], bit_depth);
+                out_pairs[i * 2 + 1] = S::from_decoder(right[i], bit_depth);
+            }
+        } else {
+            let stride = this.config.num_channels as usize;
+            let base = channel_index as usize;
+            for i in 0..num_samples {
+                for j in 0..element_channels as usize {
+                    let sample = mix_buf[j][i];
+                    let idx = i * stride + base + j;
+                    out[idx] = S::from_decoder(sample, bit_depth);
+                }
             }
         }
     } else {
@@ -340,55 +357,14 @@ fn decode_audio_element<'a, S: Sample>(
     Ok(num_samples as u32)
 }
 
-#[inline]
+#[inline(always)]
 fn decode_rice_symbol<'a>(
     reader: &mut BitCursor<'a>,
     m: u32,
     k: u8,
     bps: u8,
 ) -> Result<u32, InvalidData> {
-    // Rice coding encodes a symbol S as the product of a quotient Q and a
-    // modulus M added to a remainder R. Q is encoded in unary (Q 1s followed
-    // by a 0) and R in binary in K bits.
-    //
-    // S = Q × M + R where M = 2^K
-
-    // K cannot be zero as a modulus is 2^K - 1 is used instead of 2^K.
-    debug_assert!(k != 0);
-
-    let k = k as usize;
-
-    // First we need to try to read Q which is encoded in unary and is at most
-    // 9. If it is greater than 8 the entire symbol is simply encoded in binary
-    // after Q.
-    let q = reader.read_unary_ones_max9()?;
-
-    if q == 9 {
-        return Ok(reader.read_u32(bps as usize)?);
-    }
-
-    // A modulus of 2^K - 1 is used instead of 2^K. Therefore if K = 1 then
-    // M = 1 and there is no remainder (here K cannot be 0 as it comes from
-    // log_2 which cannot be 0). This is presumably an optimisation that aims
-    // to store small numbers more efficiently.
-    if k == 1 {
-        return Ok(q);
-    }
-
-    // Next we read the remainder which is at most K bits. If it is zero it is
-    // stored as K - 1 zeros. Otherwise it is stored in K bits as R + 1. This
-    // saves one bit in cases where the remainder is zero.
-    let mut r = reader.read_u32(k - 1)?;
-    if r > 0 {
-        let extra_bit = reader.read_bit()? as u32;
-        r = (r << 1) + extra_bit - 1;
-    }
-
-    // Due to the issue mentioned in rice_decompress we use a parameter for m
-    // rather than calculating it here (e.g. let mut s = (q << k) - q);
-    let s = q * m + r;
-
-    Ok(s)
+    Ok(reader.read_alac_rice(m, k, bps)?)
 }
 
 fn rice_decompress<'a>(
@@ -503,59 +479,331 @@ fn lpc_predict(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_quant: u32) 
         buf[i] = sign_extend(buf[i] + buf[i - 1], bps);
     }
 
+    if buf.len() <= lpc_order + 1 {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if lpc_order >= 4 {
+        // SAFETY: NEON is always available on AArch64 and `buf.len() > lpc_order + 1`.
+        unsafe { lpc_predict_neon(buf, bps, lpc_coefs, lpc_quant) };
+        return;
+    }
+
+    let round = 1i32 << (lpc_quant - 1);
+
     for i in (lpc_order + 1)..buf.len() {
         // The (lpc_order - 1)'th predicted sample is used as the mean signal value for this
         // prediction.
         let mean = buf[i - lpc_order - 1];
 
         // The previous lpc_order samples are used to predict this sample.
-        let buf = &mut buf[i - lpc_order..i + 1];
+        let window = &mut buf[i - lpc_order..i + 1];
 
         // Predict the next sample using linear predictive coding.
-        let mut predicted = 0;
-        for (x, coef) in buf.iter().zip(lpc_coefs.iter()) {
-            predicted += (x - mean) * (*coef as i32);
+        let mut predicted = 0i32;
+        for (x, coef) in window[..lpc_order].iter().zip(lpc_coefs.iter()) {
+            predicted = predicted.wrapping_add(x.wrapping_sub(mean).wrapping_mul(*coef as i32));
         }
 
         // Round up to and then truncate by lpc_quant bits.
-        // 1 << (lpc_quant - 1) sets the (lpc_quant - 1)'th bit.
-        let predicted = (predicted + (1 << (lpc_quant - 1))) >> lpc_quant;
+        let predicted = predicted.wrapping_add(round) >> lpc_quant;
 
         // Store the sample for output and to be used in the next prediction.
-        let prediction_error = buf[lpc_order];
-        let sample = predicted + mean + prediction_error;
-        buf[lpc_order] = sign_extend(sample, bps);
+        let prediction_error = window[lpc_order];
+        let sample = predicted.wrapping_add(mean).wrapping_add(prediction_error);
+        window[lpc_order] = sign_extend(sample, bps);
 
-        if prediction_error > 0 {
-            // Splitting positive and negative errors once per sample removes
-            // the error-sign multiplications from this coefficient hot loop.
-            let mut remaining_error = prediction_error;
-            for j in 0..lpc_order {
-                let delta = buf[j].wrapping_sub(mean);
-                let sign = sign_only(delta);
-                lpc_coefs[j] = lpc_coefs[j].wrapping_add(sign as i16);
-                let magnitude = delta.wrapping_mul(sign);
-                remaining_error = remaining_error
-                    .wrapping_sub((magnitude >> lpc_quant).wrapping_mul(j as i32 + 1));
-                if remaining_error <= 0 {
-                    break;
-                }
+        adapt_lpc_coefs(&window[..lpc_order], mean, prediction_error, lpc_coefs, lpc_quant);
+    }
+}
+
+#[inline(always)]
+fn adapt_lpc_coefs(
+    window: &[i32],
+    mean: i32,
+    prediction_error: i32,
+    lpc_coefs: &mut [i16],
+    lpc_quant: u32,
+) {
+    let lpc_order = lpc_coefs.len();
+    if prediction_error > 0 {
+        // Splitting positive and negative errors once per sample removes
+        // the error-sign multiplications from this coefficient hot loop.
+        let mut remaining_error = prediction_error;
+        for j in 0..lpc_order {
+            let delta = window[j].wrapping_sub(mean);
+            let sign = sign_only(delta);
+            lpc_coefs[j] = lpc_coefs[j].wrapping_add(sign as i16);
+            let magnitude = delta.wrapping_mul(sign);
+            remaining_error = remaining_error
+                .wrapping_sub((magnitude >> lpc_quant).wrapping_mul(j as i32 + 1));
+            if remaining_error <= 0 {
+                break;
             }
-        } else if prediction_error < 0 {
-            let mut remaining_error = prediction_error.wrapping_neg();
-            for j in 0..lpc_order {
-                let delta = buf[j].wrapping_sub(mean);
-                let sign = sign_only(delta);
-                lpc_coefs[j] = lpc_coefs[j].wrapping_sub(sign as i16);
-                let magnitude = delta.wrapping_mul(sign);
-                // Arithmetic right shift rounds negative values down, so a
-                // negative prediction error uses ceil(magnitude / 2^quant).
-                let correction = (magnitude.wrapping_neg() >> lpc_quant).wrapping_neg();
-                remaining_error =
-                    remaining_error.wrapping_sub(correction.wrapping_mul(j as i32 + 1));
-                if remaining_error <= 0 {
-                    break;
-                }
+        }
+    } else if prediction_error < 0 {
+        let mut remaining_error = prediction_error.wrapping_neg();
+        for j in 0..lpc_order {
+            let delta = window[j].wrapping_sub(mean);
+            let sign = sign_only(delta);
+            lpc_coefs[j] = lpc_coefs[j].wrapping_sub(sign as i16);
+            let magnitude = delta.wrapping_mul(sign);
+            // Arithmetic right shift rounds negative values down, so a
+            // negative prediction error uses ceil(magnitude / 2^quant).
+            let correction = (magnitude.wrapping_neg() >> lpc_quant).wrapping_neg();
+            remaining_error = remaining_error.wrapping_sub(correction.wrapping_mul(j as i32 + 1));
+            if remaining_error <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_quant: u32) {
+    use std::arch::aarch64::*;
+    let lpc_order = lpc_coefs.len();
+    let len = buf.len();
+    let round = 1i32 << (lpc_quant - 1);
+    let buf_ptr = buf.as_mut_ptr();
+
+    if lpc_order == 4 {
+        let mut mean = unsafe { *buf_ptr };
+        let mut prev4 = unsafe { vld1q_s32(buf_ptr.add(1)) };
+        let mut c0123 = [lpc_coefs[0], lpc_coefs[1], lpc_coefs[2], lpc_coefs[3]];
+        for i in 5..len {
+            let (predicted, deltas) = unsafe {
+                let v_mean = vdupq_n_s32(mean);
+                let deltas = vsubq_s32(prev4, v_mean);
+                let c = vmovl_s16(vld1_s16(c0123.as_ptr()));
+                (vaddvq_s32(vmulq_s32(deltas, c)), deltas)
+            };
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = unsafe { *buf_ptr.add(i) };
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            unsafe {
+                *buf_ptr.add(i) = sample;
+            }
+            if prediction_error != 0 {
+                let ds = [
+                    vgetq_lane_s32(deltas, 0),
+                    vgetq_lane_s32(deltas, 1),
+                    vgetq_lane_s32(deltas, 2),
+                    vgetq_lane_s32(deltas, 3),
+                ];
+                adapt_lpc_coefs_deltas(&ds, prediction_error, &mut c0123, lpc_quant);
+            }
+            mean = vgetq_lane_s32(prev4, 0);
+            prev4 = vextq_s32(prev4, vdupq_n_s32(sample), 1);
+        }
+        lpc_coefs.copy_from_slice(&c0123);
+        return;
+    }
+
+    if lpc_order == 6 {
+        let mut mean = unsafe { *buf_ptr };
+        let mut prev0 = unsafe { vld1q_s32(buf_ptr.add(1)) };
+        let mut s4 = unsafe { *buf_ptr.add(5) };
+        let mut s5 = unsafe { *buf_ptr.add(6) };
+        let mut c = [
+            lpc_coefs[0],
+            lpc_coefs[1],
+            lpc_coefs[2],
+            lpc_coefs[3],
+            lpc_coefs[4],
+            lpc_coefs[5],
+        ];
+        for i in 7..len {
+            let d4 = s4.wrapping_sub(mean);
+            let d5 = s5.wrapping_sub(mean);
+            let (predicted, deltas0) = unsafe {
+                let v_mean = vdupq_n_s32(mean);
+                let deltas0 = vsubq_s32(prev0, v_mean);
+                let cv0 = vmovl_s16(vld1_s16(c.as_ptr()));
+                let p0 = vaddvq_s32(vmulq_s32(deltas0, cv0));
+                (
+                    p0.wrapping_add(d4.wrapping_mul(c[4] as i32))
+                        .wrapping_add(d5.wrapping_mul(c[5] as i32)),
+                    deltas0,
+                )
+            };
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = unsafe { *buf_ptr.add(i) };
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            unsafe {
+                *buf_ptr.add(i) = sample;
+            }
+            if prediction_error != 0 {
+                let ds = [
+                    vgetq_lane_s32(deltas0, 0),
+                    vgetq_lane_s32(deltas0, 1),
+                    vgetq_lane_s32(deltas0, 2),
+                    vgetq_lane_s32(deltas0, 3),
+                    d4,
+                    d5,
+                ];
+                adapt_lpc_coefs_deltas(&ds, prediction_error, &mut c, lpc_quant);
+            }
+            mean = vgetq_lane_s32(prev0, 0);
+            prev0 = vextq_s32(prev0, vdupq_n_s32(s4), 1);
+            s4 = s5;
+            s5 = sample;
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
+    if lpc_order == 8 {
+        let mut mean = unsafe { *buf_ptr };
+        let mut prev0 = unsafe { vld1q_s32(buf_ptr.add(1)) };
+        let mut prev1 = unsafe { vld1q_s32(buf_ptr.add(5)) };
+        let mut c = [0i16; 8];
+        c.copy_from_slice(lpc_coefs);
+        for i in 9..len {
+            let predicted = unsafe {
+                let v_mean = vdupq_n_s32(mean);
+                let c01 = vld1q_s16(c.as_ptr());
+                let c0 = vmovl_s16(vget_low_s16(c01));
+                let c1 = vmovl_high_s16(c01);
+                let acc = vmulq_s32(vsubq_s32(prev0, v_mean), c0);
+                vaddvq_s32(vmlaq_s32(acc, vsubq_s32(prev1, v_mean), c1))
+            };
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = unsafe { *buf_ptr.add(i) };
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            unsafe {
+                *buf_ptr.add(i) = sample;
+            }
+            if prediction_error != 0 {
+                let window = unsafe { std::slice::from_raw_parts(buf_ptr.add(i - 8), 8) };
+                adapt_lpc_coefs(window, mean, prediction_error, &mut c, lpc_quant);
+            }
+            mean = vgetq_lane_s32(prev0, 0);
+            prev0 = vextq_s32(prev0, prev1, 1);
+            prev1 = vextq_s32(prev1, vdupq_n_s32(sample), 1);
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
+    if lpc_order == 12 {
+        let mut mean = unsafe { *buf_ptr };
+        let mut prev0 = unsafe { vld1q_s32(buf_ptr.add(1)) };
+        let mut prev1 = unsafe { vld1q_s32(buf_ptr.add(5)) };
+        let mut prev2 = unsafe { vld1q_s32(buf_ptr.add(9)) };
+        let mut c = [0i16; 12];
+        c.copy_from_slice(lpc_coefs);
+        for i in 13..len {
+            let predicted = unsafe {
+                let v_mean = vdupq_n_s32(mean);
+                let c01 = vld1q_s16(c.as_ptr());
+                let c0 = vmovl_s16(vget_low_s16(c01));
+                let c1 = vmovl_high_s16(c01);
+                let c2 = vmovl_s16(vld1_s16(c.as_ptr().add(8)));
+                let acc = vmulq_s32(vsubq_s32(prev0, v_mean), c0);
+                let acc = vmlaq_s32(acc, vsubq_s32(prev1, v_mean), c1);
+                vaddvq_s32(vmlaq_s32(acc, vsubq_s32(prev2, v_mean), c2))
+            };
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = unsafe { *buf_ptr.add(i) };
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            unsafe {
+                *buf_ptr.add(i) = sample;
+            }
+            if prediction_error != 0 {
+                let window = unsafe { std::slice::from_raw_parts(buf_ptr.add(i - 12), 12) };
+                adapt_lpc_coefs(window, mean, prediction_error, &mut c, lpc_quant);
+            }
+            mean = vgetq_lane_s32(prev0, 0);
+            prev0 = vextq_s32(prev0, prev1, 1);
+            prev1 = vextq_s32(prev1, prev2, 1);
+            prev2 = vextq_s32(prev2, vdupq_n_s32(sample), 1);
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
+    let chunks4 = lpc_order & !3;
+    for i in (lpc_order + 1)..len {
+        let mean = unsafe { *buf_ptr.add(i - lpc_order - 1) };
+        let base_ptr = unsafe { buf_ptr.add(i - lpc_order) };
+        let coef_ptr = lpc_coefs.as_ptr();
+        let mut predicted = unsafe {
+            let v_mean = vdupq_n_s32(mean);
+            let mut acc = vdupq_n_s32(0);
+            let mut j = 0usize;
+            while j < chunks4 {
+                let x = vld1q_s32(base_ptr.add(j));
+                let c = vmovl_s16(vld1_s16(coef_ptr.add(j)));
+                acc = vmlaq_s32(acc, vsubq_s32(x, v_mean), c);
+                j += 4;
+            }
+            vaddvq_s32(acc)
+        };
+        for j in chunks4..lpc_order {
+            let x = unsafe { *base_ptr.add(j) };
+            let c = unsafe { *coef_ptr.add(j) as i32 };
+            predicted = predicted.wrapping_add(x.wrapping_sub(mean).wrapping_mul(c));
+        }
+        let predicted = predicted.wrapping_add(round) >> lpc_quant;
+        let prediction_error = unsafe { *buf_ptr.add(i) };
+        let sample = predicted.wrapping_add(mean).wrapping_add(prediction_error);
+        unsafe {
+            *buf_ptr.add(i) = sign_extend(sample, bps);
+        }
+        if prediction_error != 0 {
+            let window = unsafe { std::slice::from_raw_parts(base_ptr, lpc_order) };
+            adapt_lpc_coefs(window, mean, prediction_error, lpc_coefs, lpc_quant);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn adapt_lpc_coefs_deltas(
+    deltas: &[i32],
+    prediction_error: i32,
+    lpc_coefs: &mut [i16],
+    lpc_quant: u32,
+) {
+    if prediction_error > 0 {
+        let mut remaining_error = prediction_error;
+        for j in 0..lpc_coefs.len() {
+            let delta = deltas[j];
+            let sign = sign_only(delta);
+            lpc_coefs[j] = lpc_coefs[j].wrapping_add(sign as i16);
+            let magnitude = delta.wrapping_mul(sign);
+            remaining_error = remaining_error
+                .wrapping_sub((magnitude >> lpc_quant).wrapping_mul(j as i32 + 1));
+            if remaining_error <= 0 {
+                break;
+            }
+        }
+    } else {
+        let mut remaining_error = prediction_error.wrapping_neg();
+        for j in 0..lpc_coefs.len() {
+            let delta = deltas[j];
+            let sign = sign_only(delta);
+            lpc_coefs[j] = lpc_coefs[j].wrapping_sub(sign as i16);
+            let magnitude = delta.wrapping_mul(sign);
+            let correction = (magnitude.wrapping_neg() >> lpc_quant).wrapping_neg();
+            remaining_error = remaining_error.wrapping_sub(correction.wrapping_mul(j as i32 + 1));
+            if remaining_error <= 0 {
+                break;
             }
         }
     }
@@ -573,16 +821,60 @@ fn unmix_stereo(buf: &mut [&mut [i32]; 2], mix_bits: u8, mix_res: i8) {
     let mix_res = mix_res as i32;
     let num_samples = min(buf[0].len(), buf[1].len());
 
-    for i in 0..num_samples {
-        let u = buf[0][i];
-        let v = buf[1][i];
+    let [buf0, buf1] = buf;
+    #[cfg(target_arch = "aarch64")]
+    let mut i = if mix_bits < 32 {
+        // SAFETY: NEON is always available on AArch64 and both slices have at
+        // least `num_samples` elements.
+        unsafe { unmix_stereo_neon(buf0, buf1, num_samples, mix_bits, mix_res) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
 
-        let r = u - ((v * mix_res) >> mix_bits);
-        let l = r + v;
+    while i < num_samples {
+        let u = buf0[i];
+        let v = buf1[i];
 
-        buf[0][i] = l;
-        buf[1][i] = r;
+        let r = u.wrapping_sub(v.wrapping_mul(mix_res) >> mix_bits);
+        let l = r.wrapping_add(v);
+
+        buf0[i] = l;
+        buf1[i] = r;
+        i += 1;
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn unmix_stereo_neon(
+    buf0: &mut [i32],
+    buf1: &mut [i32],
+    num_samples: usize,
+    mix_bits: u8,
+    mix_res: i32,
+) -> usize {
+    use std::arch::aarch64::*;
+    let count = num_samples & !3;
+    let v_res = vdupq_n_s32(mix_res);
+    let v_shift = vdupq_n_s32(-(mix_bits as i32));
+    let p0 = buf0.as_mut_ptr();
+    let p1 = buf1.as_mut_ptr();
+    let mut i = 0usize;
+    while i < count {
+        unsafe {
+            let u = vld1q_s32(p0.add(i));
+            let v = vld1q_s32(p1.add(i));
+            let prod = vmulq_s32(v, v_res);
+            let r = vsubq_s32(u, vshlq_s32(prod, v_shift));
+            let l = vaddq_s32(r, v);
+            vst1q_s32(p0.add(i), l);
+            vst1q_s32(p1.add(i), r);
+        }
+        i += 4;
+    }
+    count
 }
 
 #[allow(clippy::needless_range_loop)]

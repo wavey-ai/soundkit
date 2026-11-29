@@ -95,3 +95,17 @@ for the direct libFLAC encode and FFmpeg decode harnesses in `scripts/`.
 See [`BENCHMARK_WESTSIDE_2026-08-24.md`](BENCHMARK_WESTSIDE_2026-08-24.md) for
 the Apple M1, GCP x86-64, diverse-corpus, Node/Wasm, and Emscripten libFLAC
 results.
+
+### Apple Silicon (`arm64` / AArch64 NEON) packet benchmark
+
+With AArch64 NEON stereo decorrelation, 4-wide fixed-predictor order selection,
+fused fixed-residual + Rice partition analysis, and a 64-bit register-window
+Rice decoder (`flac_frame_cost`, 5 ms stereo S24 frames, 100% lossless
+bit-exact, identical compression ratio vs C `libFLAC 1.5.0` `-O3 -mcpu=native`):
+
+| Workload | `soundkit-flac` encode | C `libFLAC 1.5.0` encode | Encode vs C | `soundkit-flac` decode (vs scalar baseline) |
+| --- | ---: | ---: | ---: | ---: |
+| 48 kHz Balanced (L2, 240 ch-samples) | `0.924 µs` | `3.042 µs` | **3.29x faster** | `0.863 µs` (**1.87x faster** than `1.615 µs`) |
+| 96 kHz Balanced (L2, 480 ch-samples) | `1.682 µs` | `5.500 µs` | **3.27x faster** | `1.278 µs` (**2.49x faster** than `3.182 µs`) |
+| 48 kHz Realtime (L0, 240 ch-samples) | `0.745 µs` | `2.000 µs` | **2.68x faster** | `0.993 µs` (**1.58x faster** than `1.564 µs`) |
+| 96 kHz Realtime (L0, 480 ch-samples) | `1.323 µs` | `3.667 µs` | **2.77x faster** | `1.374 µs` (**2.27x faster** than `3.114 µs`) |
