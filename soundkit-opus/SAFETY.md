@@ -54,12 +54,17 @@ compare every output bit against scalar butterflies and check invalid-length
 rejection.
 
 The AArch64 NEON MDCT, PVQ search (`pvq_search_full_neon`,
-`pvq_search_pulses_neon`), 8-lane exact pitch correlation (`pitch_xcorr_8_exact`),
-16-lag pitch correlation (`pitch_xcorr_4`), signed 24-bit input conversion
+`pvq_search_pulses_neon`, including register-resident `n = 4, 8, 16` paths),
+8-lane exact pitch correlation (`pitch_xcorr_8_exact`), 16-lag pitch
+correlation (`pitch_xcorr_4`), stereo theta band energy
+(`stereo_itheta_energy_neon`), stereo FIR preemphasis
+(`preemphasis_stereo_f32_neon`), signed 24-bit input conversion
 (`convert_i24_to_f32_neon`), and round-half-to-even PCM conversion
 (`round_f32_to_i32_even`) wrappers validate all slice bounds, strides, and NEON
-support before entering `unsafe` kernels. Direct unit tests verify bit-exact
-output against checked scalar references and boundary/error rejection.
+support before entering `unsafe` kernels. Standard HQ CELT uses single-rounding
+FMA FFT/MDCT kernels while Opus Custom (`exact_math`) retains exact non-FMA
+scalar operation order. Direct unit tests verify output against checked scalar
+references and boundary/error rejection.
 
 The stereo i24 CELT deemphasis wrapper checks output-length multiplication,
 equal channel lengths, two filter-state values, and output capacity before it

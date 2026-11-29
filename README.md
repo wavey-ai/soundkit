@@ -135,7 +135,7 @@ SoundKit LL-HLS. Other import formats remain decode-only.
 | AMR-NB | OpenCORE AMR-NB | No | Requires the native `opencore-amrnb` library via `pkg-config`. |
 | G.729 | `g729-sys` | No | Uses a native codec binding. |
 | GSM 06.10 / WAV-49 | `gsm-sys` / `libgsm` | No | Uses the native libgsm codec. |
-| Opus / Ogg Opus / WebM Opus | `soundkit-opus` Rust core | Partial | The in-tree decoder handles 48 kHz CELT. It rejects SILK, hybrid, FEC, and mode transitions. |
+| Opus / Ogg Opus / WebM Opus | `soundkit-opus` Rust core | Partial | The in-tree codec handles 48 kHz CELT (rejecting SILK, hybrid, FEC, and mode transitions). On Apple Silicon `arm64`, SoundKit HQ CELT encodes 1.36–1.77x faster and same-packet cross-decodes 1.24–1.56x faster than C `libopus 1.6.1` (`-O3 -mcpu=native`) with full RFC 6716 interop; see [`soundkit-opus/README.md`](soundkit-opus/README.md). |
 | FLAC | `wavey-flac` | Yes | SoundKit uses the standalone Wavey-owned pure-Rust codec for both encoding and decoding. |
 | Vorbis | `soundkit-vorbis` owned decoder | Yes | No external codec package or FFI boundary. SoundKit beat libvorbis C by 8.65% in elapsed time per sample. |
 | ALAC | `soundkit-alac` owned decoder | Yes | No external codec package or FFI boundary. Across the 20-file real-music corpus, SoundKit used 13.51% less elapsed time than FFmpeg C at 16-bit and 11.58% less at 24-bit; all PCM was byte-exact. |

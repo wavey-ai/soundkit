@@ -98,6 +98,10 @@ impl KissFftState {
         self.scale
     }
 
+    pub(crate) fn trunk_order(&self) -> bool {
+        self.trunk_order
+    }
+
     pub(crate) fn bitrev(&self) -> &[usize] {
         self.bitrev.as_slice()
     }
@@ -344,7 +348,11 @@ fn kf_bfly4(
     #[cfg(target_arch = "aarch64")]
     if m > 1
         && simd_stage(fout, st, stage, 4, m, n, mm, |block, packed| {
-            crate::kernels::fft_radix4_neon(block, packed, m)
+            if st.trunk_order {
+                crate::kernels::fft_radix4_neon(block, packed, m)
+            } else {
+                crate::kernels::fft_radix4_fma_neon(block, packed, m)
+            }
         })
     {
         return;
@@ -420,7 +428,11 @@ fn kf_bfly3(
     }
     #[cfg(target_arch = "aarch64")]
     if simd_stage(fout, st, stage, 3, m, n, mm, |block, packed| {
-        crate::kernels::fft_radix3_neon(block, packed, epi3.i, m)
+        if st.trunk_order {
+            crate::kernels::fft_radix3_neon(block, packed, epi3.i, m)
+        } else {
+            crate::kernels::fft_radix3_fma_neon(block, packed, epi3.i, m)
+        }
     }) {
         return;
     }
@@ -540,7 +552,7 @@ fn kf_bfly5(
     }
     #[cfg(target_arch = "aarch64")]
     if simd_stage(fout, st, stage, 5, m, n, mm, |block, packed| {
-        crate::kernels::fft_radix5_neon(block, packed, ya, yb, m)
+        crate::kernels::fft_radix5_fma_neon(block, packed, ya, yb, m)
     }) {
         return;
     }

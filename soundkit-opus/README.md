@@ -22,6 +22,36 @@ decoder or hidden compatibility fallback exists in any feature graph.
 
 ## Results
 
+### Native Apple Silicon (AArch64) vs C `libopus 1.6.1`
+
+Measured with `raw_celt_bench` (`RUSTFLAGS="-C target-cpu=native"`) and `tools/raw_celt_bench.c` (`cc -O3 -DNDEBUG -mcpu=native` linked against Homebrew `opus 1.6.1`) on 48 kHz stereo 4-second fixtures (minimum of 3 alternating rounds, 15–25 repeats per round), plus apples-to-apples same-packet cross-decoding via `raw_celt_decode_dump` / `tools/raw_celt_decode_dump.c`:
+
+| Operating point | Rust enc | C `libopus 1.6.1` enc | Enc vs C | Rust dec | C `libopus 1.6.1` dec | Dec vs C | Rust SNR | C SNR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 ms 256 kb/s VBR (i24) | 30.00 ms | 43.31 ms | **1.44x (-30.7%)** | 12.55 ms | 14.01 ms | **1.12x (-10.4%)** | 36.82 dB | 36.77 dB |
+| 20 ms 320 kb/s VBR (i24) | 29.26 ms | 46.08 ms | **1.57x (-36.5%)** | 12.26 ms | 16.70 ms | **1.36x (-26.6%)** | 38.88 dB | 38.98 dB |
+| 20 ms 192 kb/s CBR (i24) | 23.89 ms | 35.19 ms | **1.47x (-32.1%)** | 7.92 ms | 11.79 ms | **1.49x (-32.9%)** | 33.28 dB | 33.25 dB |
+| 20 ms 256 kb/s VBR (i16) | 23.05 ms | 40.79 ms | **1.77x (-43.5%)** | 8.11 ms | 12.01 ms | **1.48x (-32.4%)** | 36.81 dB | 36.76 dB |
+| 20 ms 256 kb/s RLD (i24) | 17.18 ms | 30.17 ms | **1.76x (-43.1%)** | 6.79 ms | 10.59 ms | **1.56x (-35.9%)** | 36.82 dB | 36.68 dB |
+| 10 ms 256 kb/s VBR (i24) | 15.47 ms | 24.51 ms | **1.58x (-36.9%)** | 5.60 ms | 7.96 ms | **1.42x (-29.6%)** | 35.19 dB | 35.41 dB |
+| 5 ms 256 kb/s VBR (i24) | 17.06 ms | 26.88 ms | **1.58x (-36.5%)** | 4.80 ms | 7.08 ms | **1.47x (-32.2%)** | 34.86 dB | 34.82 dB |
+| 2.5 ms 256 kb/s VBR (i24) | 32.59 ms | 44.41 ms | **1.36x (-26.6%)** | 6.58 ms | 9.66 ms | **1.47x (-31.9%)** | 32.71 dB | 32.52 dB |
+| 20 ms 256 kb/s RLD tone (i24) | 16.77 ms | 22.61 ms | **1.35x (-25.8%)** | 4.75 ms | 6.13 ms | **1.29x (-22.6%)** | 46.43 dB | 44.72 dB |
+
+On identical packet streams (same-packet i24 cross-decode, 25 repeats × 4 s):
+
+| Operating point | Rust-produced packets (Rust vs C dec) | C-produced packets (Rust vs C dec) |
+| --- | ---: | ---: |
+| 20 ms 256 kb/s VBR | **1.33x** (`4.54 ms` vs `6.04 ms`, `-24.9%`) | **1.38x** (`4.47 ms` vs `6.18 ms`, `-27.7%`) |
+| 20 ms 320 kb/s VBR | **1.35x** (`5.35 ms` vs `7.20 ms`, `-25.7%`) | **1.43x** (`5.36 ms` vs `7.68 ms`, `-30.3%`) |
+| 10 ms 256 kb/s VBR | **1.29x** (`7.50 ms` vs `9.68 ms`, `-22.5%`) | **1.28x** (`8.19 ms` vs `10.48 ms`, `-21.8%`) |
+| 5 ms 256 kb/s VBR | **1.24x** (`5.32 ms` vs `6.59 ms`, `-19.3%`) | **1.31x** (`4.90 ms` vs `6.40 ms`, `-23.4%`) |
+| 2.5 ms 256 kb/s VBR | **1.56x** (`8.42 ms` vs `13.11 ms`, `-35.8%`) | **1.47x** (`19.96 ms` vs `29.43 ms`, `-32.2%`) |
+
+Standard HQ CELT uses single-rounding AArch64 NEON FMA FFT/MDCT kernels, an 8.5 KB L1-resident ragged CWRS table with branchless `csel` decode, register-resident NEON PVQ pulse search, O(1) `bits_to_pulses` and reciprocal-multiply entropy coding, and 4-frame NEON stereo i24 deemphasis while keeping full RFC 6716 packet interoperability with C `libopus` (Opus Custom 1 ms retains exact non-FMA scalar order for byte-for-byte libopus parity).
+
+### Prior x86-64, WASM, and Perceptual Quality Reports
+
 On the isolated Emerald Rapids host, the authored encoder used 1.19-2.36%
 less time than trunk libopus across the 5 ms native matrix.
 
