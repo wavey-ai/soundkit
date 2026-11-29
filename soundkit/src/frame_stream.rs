@@ -64,14 +64,19 @@ impl SoundKitFrameStream {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SoundKitFrame>, String> {
-        if !chunk.is_empty() {
-            self.buffer.extend_from_slice(chunk);
-        }
-        if self.buffer.len() > self.options.max_buffered_bytes {
+        let new_len = self
+            .buffer
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| "SoundKit frame buffer size overflow".to_string())?;
+        if new_len > self.options.max_buffered_bytes {
             return Err(format!(
                 "SoundKit frame buffer exceeded {} bytes",
                 self.options.max_buffered_bytes
             ));
+        }
+        if !chunk.is_empty() {
+            self.buffer.extend_from_slice(chunk);
         }
 
         // Frames are read at an offset and the consumed prefix is removed
@@ -100,8 +105,8 @@ impl SoundKitFrameStream {
                 return Ok(());
             }
 
-            let encoded_header = available[..header_size].to_vec();
-            let header = FrameHeaderV2::decode(&mut &encoded_header[..])
+            let header_slice = &available[..header_size];
+            let header = FrameHeaderV2::decode(&mut &header_slice[..])
                 .map_err(|error| format!("decode SoundKit v2 header failed: {error}"))?;
             let payload_size = header.payload_size() as usize;
             if payload_size > self.options.max_payload_bytes {
@@ -118,6 +123,7 @@ impl SoundKitFrameStream {
                 return Ok(());
             }
 
+            let encoded_header = header_slice.to_vec();
             let mut payload = available[header_size..frame_size].to_vec();
             if self.options.verify_packet_crc32
                 && header.packet_crc32_value().is_some()
@@ -271,14 +277,19 @@ mod tests {
 
     impl ReferenceStream {
         fn push(&mut self, chunk: &[u8]) -> Result<Vec<SoundKitFrame>, String> {
-            if !chunk.is_empty() {
-                self.buffer.extend_from_slice(chunk);
-            }
-            if self.buffer.len() > self.options.max_buffered_bytes {
+            let new_len = self
+                .buffer
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| "SoundKit frame buffer size overflow".to_string())?;
+            if new_len > self.options.max_buffered_bytes {
                 return Err(format!(
                     "SoundKit frame buffer exceeded {} bytes",
                     self.options.max_buffered_bytes
                 ));
+            }
+            if !chunk.is_empty() {
+                self.buffer.extend_from_slice(chunk);
             }
             let mut frames = Vec::new();
             loop {

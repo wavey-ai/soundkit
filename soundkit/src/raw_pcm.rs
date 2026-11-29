@@ -153,12 +153,11 @@ impl RawPcmStreamProcessor {
                 "raw PCM input chunk exceeds the {MAX_INPUT_CHUNK_BYTES} byte streaming budget"
             ));
         }
-        self.buffer.extend_from_slice(chunk);
-
         let bytes_per_frame = self.format.bytes_per_frame();
         if bytes_per_frame == 0 {
             return Err("Raw PCM bytes per frame must be > 0".to_string());
         }
+        self.buffer.extend_from_slice(chunk);
 
         let complete_len = (self.buffer.len() / bytes_per_frame) * bytes_per_frame;
         if complete_len == 0 {

@@ -23,6 +23,7 @@ const MAX_WAV_FMT_BYTES: usize = 4096;
 pub struct WavStreamProcessor {
     state: StreamWavState,
     buffer: Vec<u8>,
+    buffer_start: usize,
     bits_per_sample: usize,
     channel_count: usize,
     sampling_rate: usize,
@@ -51,6 +52,7 @@ impl WavStreamProcessor {
         Self {
             state: StreamWavState::Initial,
             buffer: Vec::new(),
+            buffer_start: 0,
             bits_per_sample: 0,
             channel_count: 0,
             sampling_rate: 0,
@@ -88,7 +90,35 @@ impl WavStreamProcessor {
     }
 
     pub fn buffered_len(&self) -> usize {
-        self.buffer.len()
+        self.buffer.len().saturating_sub(self.buffer_start)
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.buffer[self.buffer_start..]
+    }
+
+    fn cursor_offset(&self) -> u64 {
+        self.received - self.buffered_len() as u64
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.buffer_start += count;
+        if self.buffer_start >= self.buffer.len() {
+            self.buffer.clear();
+            self.buffer_start = 0;
+        }
+    }
+
+    fn compact_before_append(&mut self) {
+        if self.buffer_start == 0 {
+            return;
+        }
+        let unread = self.buffered_len();
+        if unread > 0 {
+            self.buffer.copy_within(self.buffer_start.., 0);
+        }
+        self.buffer.truncate(unread);
+        self.buffer_start = 0;
     }
 
     /// Exact PCM frame count advertised by the data chunk once its header has
@@ -110,29 +140,33 @@ impl WavStreamProcessor {
             ));
         }
         let count = self.riff_end.map_or(chunk.len(), |end| {
-            chunk.len().min(end.saturating_sub(self.received) as usize)
+            let remaining = usize::try_from(end.saturating_sub(self.received)).unwrap_or(usize::MAX);
+            chunk.len().min(remaining)
         });
-        self.buffer.extend_from_slice(&chunk[..count]);
-        self.received += count as u64;
+        if count > 0 {
+            self.compact_before_append();
+            self.buffer.extend_from_slice(&chunk[..count]);
+            self.received += count as u64;
+        }
 
         loop {
             let state = std::mem::replace(&mut self.state, StreamWavState::Finished);
             match state {
                 StreamWavState::Initial => {
-                    if self.buffer.len() < 12 {
+                    if self.buffered_len() < 12 {
                         self.state = StreamWavState::Initial;
                         return Ok(None);
                     }
 
-                    self.rf64 = &self.buffer[..4] == b"RF64";
-                    if (!self.rf64 && &self.buffer[..4] != b"RIFF")
-                        || &self.buffer[8..12] != b"WAVE"
-                    {
+                    let header: [u8; 12] = self.unread()[..12].try_into().unwrap();
+                    let rf64 = &header[..4] == b"RF64";
+                    if (!rf64 && &header[..4] != b"RIFF") || &header[8..12] != b"WAVE" {
                         return Err("Not a WAV file".to_string());
                     }
+                    self.rf64 = rf64;
 
                     if !self.rf64 {
-                        let size = u32::from_le_bytes(self.buffer[4..8].try_into().unwrap());
+                        let size = u32::from_le_bytes(header[4..8].try_into().unwrap());
                         if size < 4 {
                             return Err("Invalid RIFF length".to_string());
                         }
@@ -142,11 +176,11 @@ impl WavStreamProcessor {
                             self.set_riff_end(u64::from(size) + 8)?;
                         }
                     }
-                    self.buffer.drain(..12);
+                    self.consume(12);
                     self.state = StreamWavState::ChunkHeader;
                 }
                 StreamWavState::ChunkHeader => {
-                    let offset = self.received - self.buffer.len() as u64;
+                    let offset = self.cursor_offset();
                     if self.riff_end == Some(offset) {
                         self.state = StreamWavState::Finished;
                         return Ok(None);
@@ -157,19 +191,20 @@ impl WavStreamProcessor {
                     {
                         return Err("Truncated WAV chunk header".to_string());
                     }
-                    if self.buffer.len() < 8 {
+                    if self.buffered_len() < 8 {
                         self.state = StreamWavState::ChunkHeader;
                         return Ok(None);
                     }
-                    let kind: [u8; 4] = self.buffer[..4]
+                    let header = &self.unread()[..8];
+                    let kind: [u8; 4] = header[..4]
                         .try_into()
                         .map_err(|_| "WAV chunk header is truncated".to_string())?;
                     let size = u32::from_le_bytes(
-                        self.buffer[4..8]
+                        header[4..8]
                             .try_into()
                             .map_err(|_| "WAV chunk size is truncated".to_string())?,
                     ) as usize;
-                    self.buffer.drain(..8);
+                    self.consume(8);
                     let payload_size = if self.rf64 && &kind == b"data" && size == u32::MAX as usize
                     {
                         self.rf64_data_size.ok_or("RF64 data requires ds64")?
@@ -248,11 +283,11 @@ impl WavStreamProcessor {
                     mut padding,
                     mut payload,
                 } => {
-                    let consumed = remaining.min(self.buffer.len());
+                    let consumed = remaining.min(self.buffered_len());
                     if &kind == b"fmt " || &kind == b"ds64" {
-                        payload.extend_from_slice(&self.buffer[..consumed]);
+                        payload.extend_from_slice(&self.unread()[..consumed]);
                     }
-                    self.buffer.drain(..consumed);
+                    self.consume(consumed);
                     remaining -= consumed;
                     if remaining > 0 {
                         self.state = StreamWavState::ChunkPayload {
@@ -264,7 +299,9 @@ impl WavStreamProcessor {
                         return Ok(None);
                     }
                     if padding {
-                        if self.buffer.is_empty() {
+                        if self.riff_end == Some(self.cursor_offset()) {
+                            padding = false;
+                        } else if self.buffered_len() == 0 {
                             self.state = StreamWavState::ChunkPayload {
                                 kind,
                                 remaining: 0,
@@ -272,9 +309,10 @@ impl WavStreamProcessor {
                                 payload,
                             };
                             return Ok(None);
+                        } else {
+                            self.consume(1);
+                            padding = false;
                         }
-                        self.buffer.drain(..1);
-                        padding = false;
                     }
                     if &kind == b"fmt " {
                         self.install_fmt(&payload)?;
@@ -291,19 +329,26 @@ impl WavStreamProcessor {
                         return Err("WAV fmt has zero bytes per frame".to_string());
                     }
 
-                    let available = remaining.min(self.buffer.len() as u64) as usize;
+                    let buffered = self.buffered_len();
+                    let available = remaining.min(buffered as u64) as usize;
                     let len = (available / bytes_per_frame) * bytes_per_frame;
                     if len == 0 {
-                        if (self.buffer.len() as u64) >= remaining && remaining > 0 {
+                        if (buffered as u64) >= remaining && remaining > 0 {
                             return Err("WAV data chunk is not frame-aligned".to_string());
                         }
                         self.state = StreamWavState::ReadingData { remaining };
                         return Ok(None); // Wait for more data.
                     }
-                    // The block keeps the buffer's allocation; only the
-                    // partial frame after it is copied.
-                    let rest = self.buffer.split_off(len);
-                    let data_chunk = std::mem::replace(&mut self.buffer, rest);
+                    let data_chunk = if self.buffer_start == 0 {
+                        // The block keeps the buffer's allocation; only the
+                        // partial frame after it is copied.
+                        let rest = self.buffer.split_off(len);
+                        std::mem::replace(&mut self.buffer, rest)
+                    } else {
+                        let out = self.unread()[..len].to_vec();
+                        self.consume(len);
+                        out
+                    };
                     remaining -= len as u64;
                     self.data_chunk_collected += len as u64;
                     self.state = if remaining == 0 {
@@ -329,11 +374,15 @@ impl WavStreamProcessor {
                 }
 
                 StreamWavState::DataPadding => {
-                    if self.buffer.is_empty() {
+                    if self.riff_end == Some(self.cursor_offset()) {
+                        self.state = StreamWavState::ChunkHeader;
+                        continue;
+                    }
+                    if self.buffered_len() == 0 {
                         self.state = StreamWavState::DataPadding;
                         return Ok(None);
                     }
-                    self.buffer.drain(..1);
+                    self.consume(1);
                     self.state = StreamWavState::ChunkHeader;
                 }
                 StreamWavState::Finished => {
@@ -353,7 +402,7 @@ impl WavStreamProcessor {
         if self.data_to_end {
             // The end of the stream ends the data; a partial frame remains
             // only when the stream is cut.
-            if !self.buffer.is_empty() {
+            if self.buffered_len() != 0 {
                 return Err("WAV data chunk is not frame-aligned".to_string());
             }
             self.state = StreamWavState::Finished;
@@ -369,12 +418,18 @@ impl WavStreamProcessor {
     }
 
     fn set_riff_end(&mut self, end: u64) -> Result<(), String> {
-        let consumed = self.received - self.buffer.len() as u64;
+        let consumed = self.cursor_offset();
         if end < consumed {
             return Err("Invalid RIFF length".to_string());
         }
         if self.received > end {
-            self.buffer.truncate((end - consumed) as usize);
+            let keep = usize::try_from(end - consumed)
+                .map_err(|_| "Invalid RIFF length".to_string())?;
+            self.buffer.truncate(self.buffer_start + keep);
+            if self.buffer_start >= self.buffer.len() {
+                self.buffer.clear();
+                self.buffer_start = 0;
+            }
             self.received = end;
         }
         self.riff_end = Some(end);
@@ -402,36 +457,40 @@ impl WavStreamProcessor {
             }
             format = u16::from_le_bytes([payload[24], payload[25]]);
         }
-        self.channel_count = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-        self.sampling_rate =
+        let channel_count = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+        let sampling_rate =
             u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-        self.bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]) as usize;
+        let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]) as usize;
         if !matches!(
-            (format, self.bits_per_sample),
+            (format, bits_per_sample),
             (1, 8 | 16 | 24 | 32) | (3, 32 | 64)
         ) {
             return Err("Unsupported WAV sample representation".to_string());
         }
-        self.audio_format = match format {
+        let audio_format = match format {
             1 => EncodingFlag::PCMSigned,
             3 => EncodingFlag::PCMFloat,
             other => return Err(format!("unsupported WAV format tag {other}")),
         };
-        if self.channel_count == 0 || self.sampling_rate == 0 || self.bits_per_sample == 0 {
+        if channel_count == 0 || sampling_rate == 0 || bits_per_sample == 0 {
             return Err("WAV fmt contains invalid audio geometry".to_string());
         }
-        if !self.bits_per_sample.is_multiple_of(8) {
+        if !bits_per_sample.is_multiple_of(8) {
             return Err("WAV sample width must be byte-aligned".to_string());
         }
         let block_align = u16::from_le_bytes([payload[12], payload[13]]) as usize;
         let byte_rate = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as u64;
-        if self.channel_count > u8::MAX as usize
-            || self.bits_per_sample > u8::MAX as usize
-            || block_align != self.channel_count * (self.bits_per_sample / 8)
-            || byte_rate != self.sampling_rate as u64 * block_align as u64
+        if channel_count > u8::MAX as usize
+            || bits_per_sample > u8::MAX as usize
+            || block_align != channel_count * (bits_per_sample / 8)
+            || byte_rate != sampling_rate as u64 * block_align as u64
         {
             return Err("Invalid WAV frame geometry".to_string());
         }
+        self.channel_count = channel_count;
+        self.sampling_rate = sampling_rate;
+        self.bits_per_sample = bits_per_sample;
+        self.audio_format = audio_format;
         self.endianness = Endianness::LittleEndian;
         Ok(())
     }
@@ -439,6 +498,12 @@ impl WavStreamProcessor {
     fn install_ds64(&mut self, payload: &[u8]) -> Result<(), String> {
         if !self.rf64 {
             return Err("ds64 chunk requires an RF64 header".to_string());
+        }
+        if self.rf64_data_size.is_some() {
+            return Err("Multiple RF64 ds64 chunks are unsupported".to_string());
+        }
+        if self.data_seen {
+            return Err("RF64 ds64 chunk appears after data".to_string());
         }
         if payload.len() < 28 {
             return Err("RF64 ds64 chunk is truncated".to_string());
@@ -464,6 +529,9 @@ impl WavStreamProcessor {
             return Err("RF64 ds64 table is truncated".to_string());
         }
         let riff_size = u64::from_le_bytes(payload[..8].try_into().unwrap());
+        if riff_size < 4 {
+            return Err("Invalid RF64 RIFF length".to_string());
+        }
         self.set_riff_end(riff_size.checked_add(8).ok_or("RF64 size overflows")?)?;
         self.rf64_data_size = Some(data_size);
         Ok(())
@@ -674,45 +742,36 @@ impl WavStreamEncoder {
     }
 
     pub fn push(&mut self, pcm_data: &PcmData) -> Result<Vec<u8>, String> {
+        let mut output = Vec::new();
+        self.push_into(pcm_data, &mut output)?;
+        Ok(output)
+    }
+
+    fn push_into(&mut self, pcm_data: &PcmData, output: &mut Vec<u8>) -> Result<(), String> {
         match pcm_data {
             PcmData::I16(channels) => {
                 let frames = validate_planar_channels(channels, self.channel_count)?;
                 self.require_format(WavSampleFormat::I16)?;
                 self.reserve_chunk(frames * self.channel_count, frames)?;
-                let mut output = Vec::with_capacity(frames * self.channel_count * 2);
-                for frame in 0..frames {
-                    for channel in channels {
-                        output.extend_from_slice(&channel[frame].to_le_bytes());
-                    }
-                }
+                interleave_vecs_into(channels, frames, i16::to_le_bytes, output);
                 self.frames_written += frames as u64;
-                Ok(output)
+                Ok(())
             }
             PcmData::I32(channels) => {
                 let frames = validate_planar_channels(channels, self.channel_count)?;
                 self.require_format(WavSampleFormat::I32)?;
                 self.reserve_chunk(frames * self.channel_count, frames)?;
-                let mut output = Vec::with_capacity(frames * self.channel_count * 4);
-                for frame in 0..frames {
-                    for channel in channels {
-                        output.extend_from_slice(&channel[frame].to_le_bytes());
-                    }
-                }
+                interleave_vecs_into(channels, frames, i32::to_le_bytes, output);
                 self.frames_written += frames as u64;
-                Ok(output)
+                Ok(())
             }
             PcmData::F32(channels) => {
                 let frames = validate_planar_channels(channels, self.channel_count)?;
                 self.require_format(WavSampleFormat::F32)?;
                 self.reserve_chunk(frames * self.channel_count, frames)?;
-                let mut output = Vec::with_capacity(frames * self.channel_count * 4);
-                for frame in 0..frames {
-                    for channel in channels {
-                        output.extend_from_slice(&channel[frame].to_le_bytes());
-                    }
-                }
+                interleave_vecs_into(channels, frames, f32::to_le_bytes, output);
                 self.frames_written += frames as u64;
-                Ok(output)
+                Ok(())
             }
         }
     }
@@ -905,6 +964,47 @@ fn wav_header(
     Ok(output)
 }
 
+fn interleave_vecs_into<T: Copy, const W: usize>(
+    channels: &[Vec<T>],
+    frames: usize,
+    bytes: impl Fn(T) -> [u8; W],
+    output: &mut Vec<u8>,
+) {
+    let channel_count = channels.len();
+    let total_bytes = frames * channel_count * W;
+    if total_bytes == 0 {
+        return;
+    }
+    let start = output.len();
+    output.resize(start + total_bytes, 0);
+    let dst = &mut output[start..];
+    match channel_count {
+        1 => {
+            for (target, &sample) in dst.chunks_exact_mut(W).zip(&channels[0]) {
+                target.copy_from_slice(&bytes(sample));
+            }
+        }
+        2 => {
+            for ((target, &left), &right) in dst
+                .chunks_exact_mut(2 * W)
+                .zip(&channels[0])
+                .zip(&channels[1])
+            {
+                target[..W].copy_from_slice(&bytes(left));
+                target[W..].copy_from_slice(&bytes(right));
+            }
+        }
+        _ => {
+            for (channel, plane) in channels.iter().enumerate() {
+                let offset = channel * W;
+                for (target, &sample) in dst.chunks_exact_mut(channel_count * W).zip(plane) {
+                    target[offset..offset + W].copy_from_slice(&bytes(sample));
+                }
+            }
+        }
+    }
+}
+
 /// Convenience wrapper for callers that already own complete planar PCM.
 /// Streaming callers should use `WavStreamEncoder` directly.
 pub fn generate_wav_buffer(pcm_data: &PcmData, sampling_rate: u32) -> Result<Vec<u8>, String> {
@@ -927,8 +1027,16 @@ pub fn generate_wav_buffer(pcm_data: &PcmData, sampling_rate: u32) -> Result<Vec
     };
     let mut encoder =
         WavStreamEncoder::new(format, sampling_rate, channel_count, frame_count as u64)?;
-    let mut output = encoder.header().to_vec();
-    output.extend_from_slice(&encoder.push(pcm_data)?);
+    let data_bytes = usize::try_from(encoder.data_bytes())
+        .map_err(|_| "WAV buffer size exceeds this address space".to_string())?;
+    let total_bytes = encoder
+        .header()
+        .len()
+        .checked_add(data_bytes)
+        .ok_or_else(|| "WAV buffer size overflows".to_string())?;
+    let mut output = Vec::with_capacity(total_bytes);
+    output.extend_from_slice(encoder.header());
+    encoder.push_into(pcm_data, &mut output)?;
     encoder.finish()?;
     Ok(output)
 }
@@ -1051,6 +1159,44 @@ mod tests {
         assert_eq!(out.channel_count(), 1);
         assert_eq!(out.sampling_rate(), 48_000);
         assert_eq!(out.data(), &vec![1, 2, 3]);
+        proc.finish().unwrap();
+    }
+
+    #[test]
+    fn wav_install_fmt_is_atomic_on_error_and_ds64_validates_strictly() {
+        // Build a WAV with an invalid block_align in fmt.
+        let mut bad_fmt = Vec::new();
+        bad_fmt.extend_from_slice(b"RIFF");
+        bad_fmt.extend_from_slice(&36u32.to_le_bytes());
+        bad_fmt.extend_from_slice(b"WAVEfmt ");
+        bad_fmt.extend_from_slice(&16u32.to_le_bytes());
+        bad_fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bad_fmt.extend_from_slice(&2u16.to_le_bytes()); // 2 ch
+        bad_fmt.extend_from_slice(&48_000u32.to_le_bytes());
+        bad_fmt.extend_from_slice(&192_000u32.to_le_bytes());
+        bad_fmt.extend_from_slice(&99u16.to_le_bytes()); // invalid block_align
+        bad_fmt.extend_from_slice(&16u16.to_le_bytes());
+        bad_fmt.extend_from_slice(b"data");
+        bad_fmt.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut proc = WavStreamProcessor::new();
+        assert!(proc.add(&bad_fmt).is_err());
+        assert_eq!(proc.channel_count(), 0);
+        assert_eq!(proc.sampling_rate(), 0);
+        assert_eq!(proc.bits_per_sample(), 0);
+
+        // RF64 ds64 with riff_size < 4 must be rejected.
+        let mut bad_ds64 = Vec::new();
+        bad_ds64.extend_from_slice(b"RF64");
+        bad_ds64.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_ds64.extend_from_slice(b"WAVEds64");
+        bad_ds64.extend_from_slice(&28u32.to_le_bytes());
+        bad_ds64.extend_from_slice(&2u64.to_le_bytes()); // riff_size < 4
+        bad_ds64.extend_from_slice(&0u64.to_le_bytes());
+        bad_ds64.extend_from_slice(&0u64.to_le_bytes());
+        bad_ds64.extend_from_slice(&0u32.to_le_bytes());
+        let mut proc = WavStreamProcessor::new();
+        assert!(proc.add(&bad_ds64).is_err());
     }
 
     #[test]

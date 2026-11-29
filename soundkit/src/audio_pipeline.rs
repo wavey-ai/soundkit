@@ -65,42 +65,95 @@ pub fn deserialize_audio(
     }
 }
 
+fn s24be_to_i32_sample(sample_bytes: [u8; 3]) -> i32 {
+    let sample = i32::from_be_bytes([0, sample_bytes[0], sample_bytes[1], sample_bytes[2]]);
+    (sample << 8) >> 8
+}
+
+fn deinterleave_to_f32<const W: usize>(
+    data: &[u8],
+    channel_count: usize,
+    decode: impl Fn([u8; W]) -> f32,
+) -> Vec<Vec<f32>> {
+    let frame_bytes = channel_count * W;
+    let frames = data.len() / frame_bytes;
+    match channel_count {
+        1 => vec![data
+            .chunks_exact(W)
+            .map(|chunk| decode(chunk.try_into().unwrap()))
+            .collect()],
+        2 => {
+            let mut left = vec![0.0f32; frames];
+            let mut right = vec![0.0f32; frames];
+            for ((frame, l), r) in data
+                .chunks_exact(2 * W)
+                .zip(left.iter_mut())
+                .zip(right.iter_mut())
+            {
+                *l = decode(frame[..W].try_into().unwrap());
+                *r = decode(frame[W..2 * W].try_into().unwrap());
+            }
+            vec![left, right]
+        }
+        _ => (0..channel_count)
+            .map(|channel| {
+                let offset = channel * W;
+                data.chunks_exact(frame_bytes)
+                    .map(|frame| decode(frame[offset..offset + W].try_into().unwrap()))
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
 pub fn audio_to_f32_channels(audio: &AudioData) -> Result<Vec<Vec<f32>>, String> {
     let channel_count = audio.channel_count() as usize;
     if channel_count == 0 {
         return Err("Channel count must be > 0".to_string());
     }
 
-    if audio.bits_per_sample() == 32 && audio.audio_format() != EncodingFlag::PCMFloat {
-        let interleaved = s32le_to_i32(audio.data());
-        let mut channels =
-            vec![Vec::with_capacity(interleaved.len() / channel_count); channel_count];
-        for (index, sample) in interleaved.into_iter().enumerate() {
-            channels[index % channel_count].push(sample);
+    let data = audio.data();
+    let big_endian = audio.endianness() == Endianness::BigEndian;
+    match (audio.bits_per_sample(), audio.audio_format(), big_endian) {
+        (16, _, false) => Ok(deinterleave_to_f32::<2>(data, channel_count, |b| {
+            i16::from_le_bytes(b) as f32 / 32768.0
+        })),
+        (16, _, true) => Ok(deinterleave_to_f32::<2>(data, channel_count, |b| {
+            i16::from_be_bytes(b) as f32 / 32768.0
+        })),
+        (24, _, false) => {
+            const SCALE: f32 = 1.0 / 8_388_608.0;
+            Ok(deinterleave_to_f32::<3>(data, channel_count, |b| {
+                s24le_to_i32_sample(b) as f32 * SCALE
+            }))
         }
-        return Ok(channels.into_iter().map(vec_i32_to_f32).collect());
-    }
-
-    let pcm_data = deserialize_audio(audio.data(), audio.bits_per_sample(), audio.channel_count())
-        .map_err(|error| format!("deserialize_audio failed: {error}"))?;
-
-    match pcm_data {
-        PcmData::I16(data) => Ok(data.into_iter().map(vec_i16_to_f32).collect()),
-        // Scaled by the width the samples actually carry, not by the width
-        // of the container they arrived in. A 24-bit source deserializes to
-        // i32 — the values are 24-bit, the box is 32 — and dividing by the
-        // box's full scale makes every sample 1/256 of itself. That is
-        // silent enough to look like a decode failure and quiet enough to
-        // be mistaken for a quiet master.
-        PcmData::I32(data) => {
-            let bits = u32::from(audio.bits_per_sample()).clamp(2, 32);
-            let scale = 1.0f32 / (1u64 << (bits - 1)) as f32;
-            Ok(data
-                .into_iter()
-                .map(|channel| channel.into_iter().map(|sample| sample as f32 * scale).collect())
-                .collect())
+        (24, _, true) => {
+            const SCALE: f32 = 1.0 / 8_388_608.0;
+            Ok(deinterleave_to_f32::<3>(data, channel_count, |b| {
+                s24be_to_i32_sample(b) as f32 * SCALE
+            }))
         }
-        PcmData::F32(data) => Ok(data),
+        (32, EncodingFlag::PCMFloat, false) => {
+            Ok(deinterleave_to_f32::<4>(data, channel_count, f32::from_le_bytes))
+        }
+        (32, EncodingFlag::PCMFloat, true) => {
+            Ok(deinterleave_to_f32::<4>(data, channel_count, f32::from_be_bytes))
+        }
+        (32, _, false) => {
+            const MAX_I32: f32 = 2147483647.0;
+            Ok(deinterleave_to_f32::<4>(data, channel_count, |b| {
+                i32::from_le_bytes(b) as f32 / MAX_I32
+            }))
+        }
+        (32, _, true) => {
+            const MAX_I32: f32 = 2147483647.0;
+            Ok(deinterleave_to_f32::<4>(data, channel_count, |b| {
+                i32::from_be_bytes(b) as f32 / MAX_I32
+            }))
+        }
+        (bits, _, _) => Err(format!(
+            "deserialize_audio failed: unsupported bits_per_sample {bits}"
+        )),
     }
 }
 
@@ -137,6 +190,34 @@ pub fn mixdown_to_mono_f32(channels: &[Vec<f32>]) -> Result<Vec<f32>, String> {
     Ok(mono)
 }
 
+fn extract_stereo_f32<const W: usize>(
+    data: &[u8],
+    channels: usize,
+    decode: impl Fn([u8; W]) -> f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let frame_bytes = channels * W;
+    let frames = data.len() / frame_bytes;
+    if channels == 1 {
+        let left: Vec<f32> = data
+            .chunks_exact(W)
+            .map(|chunk| decode(chunk.try_into().unwrap()))
+            .collect();
+        let right = left.clone();
+        return (left, right);
+    }
+    let mut left = vec![0.0f32; frames];
+    let mut right = vec![0.0f32; frames];
+    for ((frame, l), r) in data
+        .chunks_exact(frame_bytes)
+        .zip(left.iter_mut())
+        .zip(right.iter_mut())
+    {
+        *l = decode(frame[..W].try_into().unwrap());
+        *r = decode(frame[W..2 * W].try_into().unwrap());
+    }
+    (left, right)
+}
+
 fn audio_to_stereo_f32(audio: &AudioData) -> Result<(Vec<f32>, Vec<f32>), String> {
     let channels = audio.channel_count() as usize;
     let sample_bytes = match audio.bits_per_sample() {
@@ -151,84 +232,41 @@ fn audio_to_stereo_f32(audio: &AudioData) -> Result<(Vec<f32>, Vec<f32>), String
     let frame_bytes = sample_bytes
         .checked_mul(channels)
         .ok_or_else(|| "decoded PCM frame size overflowed".to_owned())?;
-    if audio.data().is_empty() || !audio.data().len().is_multiple_of(frame_bytes) {
+    let data = audio.data();
+    if data.is_empty() || !data.len().is_multiple_of(frame_bytes) {
         return Err("decoded audio contained an incomplete PCM frame".to_owned());
     }
-    let frames = audio.data().len() / frame_bytes;
-    let mut left = Vec::with_capacity(frames);
-    let mut right = Vec::with_capacity(frames);
-    for frame in audio.data().chunks_exact(frame_bytes) {
-        let left_sample = pcm_sample_to_f32(
-            &frame[..sample_bytes],
-            audio.bits_per_sample(),
-            audio.audio_format(),
-            audio.endianness(),
-        )?;
-        let right_sample = if channels > 1 {
-            pcm_sample_to_f32(
-                &frame[sample_bytes..sample_bytes * 2],
-                audio.bits_per_sample(),
-                audio.audio_format(),
-                audio.endianness(),
-            )?
-        } else {
-            left_sample
-        };
-        left.push(finite_pcm(left_sample));
-        right.push(finite_pcm(right_sample));
-    }
-    Ok((left, right))
-}
-
-fn pcm_sample_to_f32(
-    bytes: &[u8],
-    bits_per_sample: u8,
-    encoding: EncodingFlag,
-    endianness: Endianness,
-) -> Result<f32, String> {
-    let big_endian = endianness == Endianness::BigEndian;
-    match (bits_per_sample, encoding) {
-        (16, _) => {
-            let bytes = [bytes[0], bytes[1]];
-            let sample = if big_endian {
-                i16::from_be_bytes(bytes)
-            } else {
-                i16::from_le_bytes(bytes)
-            };
-            Ok(sample as f32 / 32_768.0)
+    let big_endian = audio.endianness() == Endianness::BigEndian;
+    // Integer PCM scaled by its full-scale power of two is always finite and
+    // within [-1.0, 1.0], so only floating-point samples require `finite_pcm`.
+    let pair = match (audio.bits_per_sample(), audio.audio_format(), big_endian) {
+        (16, _, false) => extract_stereo_f32::<2>(data, channels, |b| {
+            i16::from_le_bytes(b) as f32 / 32_768.0
+        }),
+        (16, _, true) => extract_stereo_f32::<2>(data, channels, |b| {
+            i16::from_be_bytes(b) as f32 / 32_768.0
+        }),
+        (24, _, false) => extract_stereo_f32::<3>(data, channels, |b| {
+            s24le_to_i32_sample(b) as f32 / 8_388_608.0
+        }),
+        (24, _, true) => extract_stereo_f32::<3>(data, channels, |b| {
+            s24be_to_i32_sample(b) as f32 / 8_388_608.0
+        }),
+        (32, EncodingFlag::PCMFloat, false) => {
+            extract_stereo_f32::<4>(data, channels, |b| finite_pcm(f32::from_le_bytes(b)))
         }
-        (24, _) => {
-            let unsigned = if big_endian {
-                u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
-            } else {
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
-            };
-            let signed = if unsigned & 0x80_0000 != 0 {
-                (unsigned | 0xff00_0000) as i32
-            } else {
-                unsigned as i32
-            };
-            Ok(signed as f32 / 8_388_608.0)
+        (32, EncodingFlag::PCMFloat, true) => {
+            extract_stereo_f32::<4>(data, channels, |b| finite_pcm(f32::from_be_bytes(b)))
         }
-        (32, EncodingFlag::PCMFloat) => {
-            let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
-            Ok(if big_endian {
-                f32::from_be_bytes(bytes)
-            } else {
-                f32::from_le_bytes(bytes)
-            })
-        }
-        (32, _) => {
-            let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
-            let sample = if big_endian {
-                i32::from_be_bytes(bytes)
-            } else {
-                i32::from_le_bytes(bytes)
-            };
-            Ok(sample as f32 / 2_147_483_648.0)
-        }
-        _ => Err("unsupported PCM sample format".to_owned()),
-    }
+        (32, _, false) => extract_stereo_f32::<4>(data, channels, |b| {
+            i32::from_le_bytes(b) as f32 / 2_147_483_648.0
+        }),
+        (32, _, true) => extract_stereo_f32::<4>(data, channels, |b| {
+            i32::from_be_bytes(b) as f32 / 2_147_483_648.0
+        }),
+        _ => return Err("unsupported PCM sample format".to_owned()),
+    };
+    Ok(pair)
 }
 
 /// One bounded block of the library's canonical 48 kHz stereo PCM.
@@ -474,8 +512,8 @@ pub fn downsample_audio(audio: &AudioData, sampling_rate: usize) -> Result<Vec<V
 
     let data = audio_to_f32_channels(audio)?;
 
-    if data.is_empty() {
-        return Ok(Vec::new());
+    if data.is_empty() || data[0].is_empty() {
+        return Ok(data);
     }
 
     let params = SincInterpolationParameters {
@@ -493,10 +531,11 @@ pub fn downsample_audio(audio: &AudioData, sampling_rate: usize) -> Result<Vec<V
         data[0].len(),
         data.len(),
     )
-    .unwrap();
+    .map_err(|error| format!("Failed to create resampler: {error}"))?;
 
-    let out = resampler.process(&data, None).unwrap();
-    Ok(out)
+    resampler
+        .process(&data, None)
+        .map_err(|error| format!("Failed to resample audio: {error}"))
 }
 
 /// Splits interleaved PCM bytes into frames of `frame_size` sample frames.
@@ -569,13 +608,14 @@ pub struct AudioEncoder<E: Encoder> {
     encoder: E,
     encoding_flag: EncodingFlag,
     wav_reader: WavStreamProcessor,
+    wav_started: bool,
     frame_size: usize,
     packets: Vec<Vec<u8>>,
     splitter: Option<(PcmFrameSplitter, AudioFormat)>,
 }
 
 /// The format of the PCM a WAV stream carries.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AudioFormat {
     bits_per_sample: u8,
     channel_count: u8,
@@ -590,6 +630,7 @@ impl<E: Encoder> AudioEncoder<E> {
             encoder,
             encoding_flag,
             wav_reader: WavStreamProcessor::new(),
+            wav_started: false,
             frame_size,
             packets: Vec::new(),
             splitter: None,
@@ -597,27 +638,58 @@ impl<E: Encoder> AudioEncoder<E> {
     }
 
     pub fn add(&mut self, data: &[u8]) -> Result<(), String> {
-        match self.wav_reader.add(data) {
-            Ok(Some(audio_data)) => self.encode(audio_data, false),
-            Ok(None) => Ok(()),
-            Err(err) => Err(err),
+        if !data.is_empty() {
+            self.wav_started = true;
         }
+        if let Some(audio_data) = self.wav_reader.add(data)? {
+            self.encode(audio_data, false)?;
+            while let Some(audio_data) = self.wav_reader.add(&[])? {
+                self.encode(audio_data, false)?;
+            }
+        }
+        Ok(())
     }
 
     /// Encodes the held partial frame, returns every packet of the stream
     /// with the offset table, and resets the encoder.
     pub fn flush(&mut self) -> Result<Vec<u8>, String> {
-        let result = self.finish_pending();
+        let wav_result = if self.wav_started {
+            let mut drain_result = Ok(());
+            while let Ok(Some(audio_data)) = self.wav_reader.add(&[]) {
+                if let Err(err) = self.encode(audio_data, false) {
+                    drain_result = Err(err);
+                    break;
+                }
+            }
+            drain_result.and_then(|()| self.wav_reader.finish())
+        } else {
+            Ok(())
+        };
+        let result = wav_result.and_then(|()| self.finish_pending());
         let packets = std::mem::take(&mut self.packets);
         self.reset();
         result?;
 
-        let mut final_encoded_data =
-            Vec::with_capacity(4 + packets.len() * 4 + packets.iter().map(Vec::len).sum::<usize>());
-        final_encoded_data.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+        let packet_count = u32::try_from(packets.len())
+            .map_err(|_| "Encoded packet count exceeds u32".to_string())?;
+        let payload_bytes = packets
+            .iter()
+            .try_fold(0usize, |acc, packet| acc.checked_add(packet.len()))
+            .ok_or_else(|| "Encoded packet stream size overflows".to_string())?;
+        let header_bytes = 4usize
+            .checked_add(packets.len().checked_mul(4).ok_or_else(|| "Offset table size overflows".to_string())?)
+            .ok_or_else(|| "Encoded packet header size overflows".to_string())?;
+        let total_bytes = header_bytes
+            .checked_add(payload_bytes)
+            .ok_or_else(|| "Encoded stream size overflows".to_string())?;
+
+        let mut final_encoded_data = Vec::with_capacity(total_bytes);
+        final_encoded_data.extend_from_slice(&packet_count.to_le_bytes());
         let mut offset = 0usize;
         for packet in &packets {
-            final_encoded_data.extend_from_slice(&(offset as u32).to_le_bytes());
+            let offset_u32 = u32::try_from(offset)
+                .map_err(|_| "Encoded packet offset exceeds u32".to_string())?;
+            final_encoded_data.extend_from_slice(&offset_u32.to_le_bytes());
             offset += packet.len();
         }
         for packet in &packets {
@@ -637,12 +709,30 @@ impl<E: Encoder> AudioEncoder<E> {
             audio_format: audio_data.audio_format(),
             endianness: audio_data.endianness(),
         };
-        let frame_bytes = self.frame_size
-            * usize::from(format.channel_count)
-            * usize::from(format.bits_per_sample / 8);
-        let (splitter, _) = self
+        if format.channel_count == 0
+            || format.bits_per_sample == 0
+            || !format.bits_per_sample.is_multiple_of(8)
+        {
+            return Err("Invalid PCM geometry for AudioEncoder".to_string());
+        }
+        let bytes_per_sample = usize::from(format.bits_per_sample / 8);
+        let frame_bytes = self
+            .frame_size
+            .checked_mul(usize::from(format.channel_count))
+            .and_then(|n| n.checked_mul(bytes_per_sample))
+            .ok_or_else(|| "PCM frame byte length overflows".to_string())?;
+        if frame_bytes == 0 {
+            return Err("PCM frame length is zero".to_string());
+        }
+        let (splitter, existing_format) = self
             .splitter
             .get_or_insert_with(|| (PcmFrameSplitter::new(frame_bytes), format));
+        if *existing_format != format {
+            return Err(format!(
+                "AudioEncoder PCM format changed mid-stream from {:?} to {:?}",
+                *existing_format, format
+            ));
+        }
         let frames = splitter.push(audio_data.data())?;
         for frame in frames {
             self.encode_frame(format, &frame)?;
@@ -688,6 +778,7 @@ impl<E: Encoder> AudioEncoder<E> {
     fn reset(&mut self) {
         let _ = self.encoder.reset();
         self.wav_reader = WavStreamProcessor::new();
+        self.wav_started = false;
         self.packets.clear();
         self.splitter = None;
     }
@@ -1021,5 +1112,114 @@ mod tests {
             assert_eq!(&decoded[..samples.len()], &samples[..]);
             assert!(decoded[samples.len()..].iter().all(|&s| s == 0));
         }
+    }
+
+    #[test]
+    fn audio_to_f32_channels_respects_big_endian() {
+        let s16_be = AudioData::new(
+            16,
+            2,
+            48_000,
+            [16_384i16.to_be_bytes(), (-16_384i16).to_be_bytes()].concat(),
+            EncodingFlag::PCMSigned,
+            Endianness::BigEndian,
+        );
+        let ch = audio_to_f32_channels(&s16_be).unwrap();
+        assert_eq!(ch, vec![vec![0.5], vec![-0.5]]);
+
+        let s24_be = AudioData::new(
+            24,
+            2,
+            48_000,
+            vec![0x40, 0x00, 0x00, 0x80, 0x00, 0x00],
+            EncodingFlag::PCMSigned,
+            Endianness::BigEndian,
+        );
+        let ch = audio_to_f32_channels(&s24_be).unwrap();
+        assert_eq!(ch, vec![vec![0.5], vec![-1.0]]);
+
+        let f32_be = AudioData::new(
+            32,
+            2,
+            48_000,
+            [0.25f32.to_be_bytes(), (-0.75f32).to_be_bytes()].concat(),
+            EncodingFlag::PCMFloat,
+            Endianness::BigEndian,
+        );
+        let ch = audio_to_f32_channels(&f32_be).unwrap();
+        assert_eq!(ch, vec![vec![0.25], vec![-0.75]]);
+
+        let s32_be = AudioData::new(
+            32,
+            1,
+            48_000,
+            i32::MAX.to_be_bytes().to_vec(),
+            EncodingFlag::PCMSigned,
+            Endianness::BigEndian,
+        );
+        let ch = audio_to_f32_channels(&s32_be).unwrap();
+        assert!((ch[0][0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_encoder_rejects_format_changes_and_truncated_wav() {
+        let mut encoder = AudioEncoder::new(EncodingFlag::Opus, 4, CountingEncoder);
+        let first = AudioData::new(
+            16,
+            1,
+            48_000,
+            vec![0; 8],
+            EncodingFlag::PCMSigned,
+            Endianness::LittleEndian,
+        );
+        let changed = AudioData::new(
+            16,
+            2,
+            48_000,
+            vec![0; 16],
+            EncodingFlag::PCMSigned,
+            Endianness::LittleEndian,
+        );
+        encoder.encode(first, false).unwrap();
+        assert!(encoder
+            .encode(changed, false)
+            .unwrap_err()
+            .contains("changed mid-stream"));
+
+        // Truncated WAV header/data must fail on flush.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + 16u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 8]); // Missing 8 bytes of declared data.
+
+        let mut wav_encoder = AudioEncoder::new(EncodingFlag::Opus, 4, CountingEncoder);
+        wav_encoder.add(&wav).unwrap();
+        assert!(wav_encoder.flush().is_err());
+    }
+
+    #[cfg(feature = "sinc-resampler")]
+    #[test]
+    fn downsample_audio_handles_empty_input_without_panicking() {
+        let empty = AudioData::new(
+            16,
+            2,
+            48_000,
+            Vec::new(),
+            EncodingFlag::PCMSigned,
+            Endianness::LittleEndian,
+        );
+        let res = downsample_audio(&empty, 16_000).unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().all(Vec::is_empty));
     }
 }
