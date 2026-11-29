@@ -23,6 +23,7 @@ members = [
   "soundkit-audio-demux",
   "soundkit-dnx",
   "soundkit-video",
+  "soundkit-heif",
   "soundkit-wasm",
   "soundkit-develop",
   "soundkit-decoder",
@@ -37,11 +38,14 @@ members = [
   "soundkit-visuals",
   "workers/soundkit-store",
 ]
-exclude = ["vendor/rusty_av1d", "vendor/rusty_h264-decoder"]
+exclude = ["vendor/rusty_av1d", "vendor/rusty_h264-decoder", "vendor/rust_h265"]
 
 [patch.crates-io]
 rusty_av1d = { path = "vendor/rusty_av1d" }
 soundkit-opus = { path = "soundkit-opus" }
+
+[patch."https://github.com/wavey-ai/rust_h265.git"]
+rust_h265 = { path = "vendor/rust_h265" }
 
 [profile.release]
 codegen-units = 1
