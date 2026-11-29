@@ -1,10 +1,11 @@
 [package]
 name = "soundkit-avif"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust AVIF still-image encoder and decoder (rav1e + rusty_av1d + ISOBMFF/MIAF) for native and WebAssembly."
 repository = "https://github.com/wavey-ai/soundkit"
+exclude = ["dist/", "build/", "node_modules/", "test/", "scripts/", "package.json"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -15,7 +16,7 @@ encode = ["dep:rav1e"]
 decode = ["dep:rusty_av1d", "dep:soundkit-heif"]
 
 [dependencies]
-soundkit-heif = { path = "../soundkit-heif", version = "0.13.3", optional = true }
+soundkit-heif = { path = "../soundkit-heif", version = "0.14.0", optional = true }
 rav1e = { version = "0.8", default-features = false, optional = true }
 rusty_av1d = { path = "../vendor/rusty_av1d", version = "1.2.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 

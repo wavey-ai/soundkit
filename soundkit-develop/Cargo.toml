@@ -1,10 +1,11 @@
 [package]
 name = "soundkit-develop"
-version = "0.1.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Photographic development for SoundKit: white balance, tone, colour in OKLab, detail and effects, for WebAssembly and native."
 repository = "https://github.com/wavey-ai/soundkit"
+exclude = ["pkg/", "pkg-node/", "node_modules/", "test/", "gpu/"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

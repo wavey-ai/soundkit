@@ -1,10 +1,11 @@
 [package]
 name = "soundkit-heif"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust HEIC/HEIF still-image decoder (ISOBMFF/MIAF + rust_h265) for native and WebAssembly."
 repository = "https://github.com/wavey-ai/soundkit"
+exclude = ["dist/", "build/", "node_modules/", "test/", "scripts/", "package.json"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
