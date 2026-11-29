@@ -16,7 +16,7 @@ AVIF encoding, PCM conversion, resampling, and browser-safe streaming.
 | Decode pipeline | `soundkit-decoder` | Ring-buffered worker thread, `access-unit` autodetection, explicit telephony paths, optional output conversion. |
 | Media demux | `soundkit-audio-demux`, `soundkit-webm` | Rust-owned MOV, MP4, fragmented MP4, WebM, Matroska, MPEG-TS, and MXF parsing. |
 | Video decode | `soundkit-video`, `soundkit-dnx` | Pure-Rust H.264, HEVC, VP9, AV1, ProRes, DNxHD, and DNxHR decoding. |
-| Camera RAW | [`soundkit-raw`](soundkit-raw/README.md) | LibRaw WASM decoder, 16-bit camera RGB, metadata, linear colour processing and proportional crop/resize. |
+| Camera RAW | [`soundkit-raw`](soundkit-raw/README.md) | Pure-Rust `rawler` WASM & native decoder (DNG/CR2/CR3/NEF/ARW/RAF/ORF/RW2/etc.), 16-bit camera RGB, metadata, linear colour processing and proportional crop/resize. |
 | HEIF / HEIC | [`soundkit-heif`](soundkit-heif/README.md) | Pure-Rust HEIC/HEIF WASM & native decoder (ISOBMFF/MIAF + `rust_h265`), 8/10/12-bit, tiled grids, alpha, ICC & transforms. |
 | AVIF | [`soundkit-avif`](soundkit-avif/README.md) | Pure-Rust WASM & native encode/decode (`rav1e` + `rusty_av1d`), 8/10/12-bit, checked 10-bit sRGB & target-byte modes. |
 | WASM | `soundkit-wasm` | Seekable browser media adapters and deterministic Rust audio/video decode. |
@@ -24,19 +24,18 @@ AVIF encoding, PCM conversion, resampling, and browser-safe streaming.
 
 ## Image codecs
 
-`soundkit-raw` and `soundkit-avif` are optional JavaScript packages in this
-repository, with separate WASM distributions. RAW uses LibRaw; AVIF uses
-jSquash. They load independently of the Rust audio/video WASM module.
+`soundkit-raw`, `soundkit-heif`, and `soundkit-avif` are 100% pure-Rust crates
+with standalone WebAssembly distributions (`rawler`, `rust_h265`, `rav1e`, and
+`rusty_av1d` — zero C/C++, zero Emscripten, zero CMake). They load independently
+of the Rust audio/video WASM module.
 
 ```sh
-npm install --ignore-scripts
 npm run build:images
 npm run test:images
 ```
 
-Builds require Node.js and Emscripten; AVIF also uses CMake for its libavif
-quantizer encoder and installs jSquash from npm. Serve each package's entire
-`dist/` directory. Applications own
+Builds require only Rust (`wasm32-unknown-unknown`), `wasm-bindgen`, and Node.js.
+Serve each package's entire `dist/` directory. Applications own
 storage, editing interfaces and export presets; the codecs accept bytes
 and pixel buffers.
 

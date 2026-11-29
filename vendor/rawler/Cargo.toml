@@ -1,0 +1,64 @@
+[package]
+edition = "2024"
+rust-version = "1.89"
+name = "rawler"
+version = "0.8.0"
+authors = [
+    "Daniel Vogelbacher <daniel@chaospixel.com>",
+    "Pedro Côrte-Real <pedro@pedrocr.net>",
+]
+build = "data/join.rs"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A library to extract images and metadata from camera raw formats (vendored for wasm32 support)"
+license = "LGPL-2.1"
+repository = "https://github.com/dnglab/dnglab"
+resolver = "2"
+
+[features]
+inspector = []
+
+[lib]
+name = "rawler"
+path = "src/lib.rs"
+
+[dependencies]
+bitstream-io = "4.1"
+byteorder = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+enumn = "0.1"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+itertools = "0.14"
+jxl-oxide = "0.12.2"
+lazy_static = "1"
+libflate = "2.0"
+log = "0.4"
+md5 = "0.8"
+multiversion = "0.8"
+num = "0.4"
+num_enum = "0.7"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "0.8"
+uuid = { version = "1.0", features = ["serde"] }
+weezl = "0.1.7"
+zerocopy = { version = "0.8.26", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+backtrace = "0.3"
+chrono = { version = "0.4", features = ["clock"] }
+memmap2 = "0.9.4"
+rayon = "1"
+
+[build-dependencies]
+glob = "0.3"
+rustc_version = "0.4"
+toml = "=0.8"
+
+[lints.clippy]
+collapsible_if = "allow"
+unwrap_used = "warn"
