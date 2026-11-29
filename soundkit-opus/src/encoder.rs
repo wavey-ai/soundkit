@@ -1554,30 +1554,49 @@ impl Encoder {
             let (left_vec, right_vec) = scratch.inputs.split_at_mut(1);
             let left_out = &mut left_vec[0][overlap..overlap + n];
             let right_out = &mut right_vec[0][overlap..overlap + n];
-            let mut mem0 = self.preemph_mem[0];
-            let mut mem1 = self.preemph_mem[1];
-            let pairs = pcm[..2 * n].chunks_exact(2);
-            if need_clip {
-                for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
-                    let s0 = (pair[0] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
-                    let s1 = (pair[1] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
-                    *lo = s0 - mem0;
-                    *ro = s1 - mem1;
-                    mem0 = coef * s0;
-                    mem1 = coef * s1;
-                }
-            } else {
-                for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
-                    let s0 = pair[0] * CELT_SIG_SCALE;
-                    let s1 = pair[1] * CELT_SIG_SCALE;
-                    *lo = s0 - mem0;
-                    *ro = s1 - mem1;
-                    mem0 = coef * s0;
-                    mem1 = coef * s1;
+            let mut handled = false;
+            #[cfg(target_arch = "aarch64")]
+            if !self.mode.exact_math {
+                let mut mem = [self.preemph_mem[0], self.preemph_mem[1]];
+                if crate::kernels::preemphasis_stereo_f32_neon(
+                    &pcm[..2 * n],
+                    left_out,
+                    right_out,
+                    coef,
+                    &mut mem,
+                    need_clip,
+                ) {
+                    self.preemph_mem[0] = mem[0];
+                    self.preemph_mem[1] = mem[1];
+                    handled = true;
                 }
             }
-            self.preemph_mem[0] = mem0;
-            self.preemph_mem[1] = mem1;
+            if !handled {
+                let mut mem0 = self.preemph_mem[0];
+                let mut mem1 = self.preemph_mem[1];
+                let pairs = pcm[..2 * n].chunks_exact(2);
+                if need_clip {
+                    for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
+                        let s0 = (pair[0] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
+                        let s1 = (pair[1] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
+                        *lo = s0 - mem0;
+                        *ro = s1 - mem1;
+                        mem0 = coef * s0;
+                        mem1 = coef * s1;
+                    }
+                } else {
+                    for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
+                        let s0 = pair[0] * CELT_SIG_SCALE;
+                        let s1 = pair[1] * CELT_SIG_SCALE;
+                        *lo = s0 - mem0;
+                        *ro = s1 - mem1;
+                        mem0 = coef * s0;
+                        mem1 = coef * s1;
+                    }
+                }
+                self.preemph_mem[0] = mem0;
+                self.preemph_mem[1] = mem1;
+            }
         } else {
             let mut mem = self.preemph_mem[0];
             let out_slice = &mut scratch.inputs[0][overlap..overlap + n];

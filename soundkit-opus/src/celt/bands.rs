@@ -568,23 +568,52 @@ pub fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool, n: usize) -> i32 {
     assert!(x.len() >= n);
     assert!(y.len() >= n);
 
-    let mut emid = 1e-15f32;
-    let mut eside = 1e-15f32;
-    let xv = &x[..n];
-    let yv = &y[..n];
-    if stereo {
-        for (&a, &b) in xv.iter().zip(yv) {
-            let mid = 0.5 * (a + b);
-            let side = 0.5 * (a - b);
-            emid += mid * mid;
-            eside += side * side;
-        }
+    #[cfg(target_arch = "aarch64")]
+    let (emid, eside) = if let Some(pair) = crate::kernels::stereo_itheta_energy_neon(x, y, stereo, n)
+    {
+        pair
     } else {
-        for (&a, &b) in xv.iter().zip(yv) {
-            emid += a * a;
-            eside += b * b;
+        let mut emid = 1e-15f32;
+        let mut eside = 1e-15f32;
+        let xv = &x[..n];
+        let yv = &y[..n];
+        if stereo {
+            for (&a, &b) in xv.iter().zip(yv) {
+                let mid = 0.5 * (a + b);
+                let side = 0.5 * (a - b);
+                emid += mid * mid;
+                eside += side * side;
+            }
+        } else {
+            for (&a, &b) in xv.iter().zip(yv) {
+                emid += a * a;
+                eside += b * b;
+            }
         }
-    }
+        (emid, eside)
+    };
+
+    #[cfg(not(target_arch = "aarch64"))]
+    let (emid, eside) = {
+        let mut emid = 1e-15f32;
+        let mut eside = 1e-15f32;
+        let xv = &x[..n];
+        let yv = &y[..n];
+        if stereo {
+            for (&a, &b) in xv.iter().zip(yv) {
+                let mid = 0.5 * (a + b);
+                let side = 0.5 * (a - b);
+                emid += mid * mid;
+                eside += side * side;
+            }
+        } else {
+            for (&a, &b) in xv.iter().zip(yv) {
+                emid += a * a;
+                eside += b * b;
+            }
+        }
+        (emid, eside)
+    };
 
     let mid = emid.sqrt();
     let side = eside.sqrt();

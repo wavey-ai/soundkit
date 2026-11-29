@@ -205,11 +205,15 @@ pub fn clt_mdct_forward_with_scratch(
         i += 1;
     }
 
-    crate::kernels::mdct_forward_pre_rotate(f, trig, st.checked_bitrev(), st.scale(), f2);
-
-    opus_fft_impl(st, f2);
-
-    crate::kernels::mdct_forward_post_rotate(f2, trig, stride, output);
+    if st.trunk_order() {
+        crate::kernels::mdct_forward_pre_rotate(f, trig, st.checked_bitrev(), st.scale(), f2);
+        opus_fft_impl(st, f2);
+        crate::kernels::mdct_forward_post_rotate(f2, trig, stride, output);
+    } else {
+        crate::kernels::mdct_forward_pre_rotate_fma(f, trig, st.checked_bitrev(), st.scale(), f2);
+        opus_fft_impl(st, f2);
+        crate::kernels::mdct_forward_post_rotate_fma(f2, trig, stride, output);
+    }
 }
 
 /// Compute a backward MDCT and perform the weighted overlap-add step.
@@ -256,11 +260,15 @@ pub fn clt_mdct_backward_with_scratch(
         scratch.f2.resize(n4, KissFftCpx::default());
     }
     let f2 = &mut scratch.f2[..n4];
-    crate::kernels::mdct_backward_pre_rotate(input, trig, st.checked_bitrev(), stride, f2);
-
-    opus_fft_impl(st, f2);
-
-    crate::kernels::mdct_backward_post_rotate(f2, trig);
+    if st.trunk_order() {
+        crate::kernels::mdct_backward_pre_rotate(input, trig, st.checked_bitrev(), stride, f2);
+        opus_fft_impl(st, f2);
+        crate::kernels::mdct_backward_post_rotate(f2, trig);
+    } else {
+        crate::kernels::mdct_backward_pre_rotate_fma(input, trig, st.checked_bitrev(), stride, f2);
+        opus_fft_impl(st, f2);
+        crate::kernels::mdct_backward_post_rotate_fma(f2, trig);
+    }
 
     let base = overlap >> 1;
     for (pair, value) in output[base..base + n2].chunks_exact_mut(2).zip(f2) {
@@ -268,5 +276,9 @@ pub fn clt_mdct_backward_with_scratch(
         pair[1] = value.i;
     }
 
-    crate::kernels::mdct_backward_mirror(output, window, overlap);
+    if st.trunk_order() {
+        crate::kernels::mdct_backward_mirror(output, window, overlap);
+    } else {
+        crate::kernels::mdct_backward_mirror_fma(output, window, overlap);
+    }
 }
