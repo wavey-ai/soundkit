@@ -144,6 +144,26 @@ impl SamplingFrequency {
     pub const fn explicit(hz: u32) -> Self {
         Self { index: None, hz }
     }
+
+    pub const fn from_hz(hz: u32) -> Self {
+        let index = match hz {
+            96_000 => Some(0),
+            88_200 => Some(1),
+            64_000 => Some(2),
+            48_000 => Some(3),
+            44_100 => Some(4),
+            32_000 => Some(5),
+            24_000 => Some(6),
+            22_050 => Some(7),
+            16_000 => Some(8),
+            12_000 => Some(9),
+            11_025 => Some(10),
+            8_000 => Some(11),
+            7_350 => Some(12),
+            _ => None,
+        };
+        Self { index, hz }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

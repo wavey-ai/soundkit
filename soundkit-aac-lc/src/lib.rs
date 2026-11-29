@@ -1,11 +1,14 @@
 mod bitreader;
+mod bitwriter;
 mod channel;
 mod config;
 mod decoder;
 mod dsp;
+mod encoder;
 mod error;
 mod fft;
 mod ics;
+mod mdct;
 mod pulse;
 mod scalefactor;
 mod section;
@@ -30,6 +33,7 @@ pub use dsp::{
     dequantize_signed, scalefactor_multiplier, AacDsp, DspChannel, ImdctTransform,
     LONG_SPECTRUM_LEN, LONG_WINDOW_LEN, SHORT_SPECTRUM_LEN, SHORT_WINDOW_LEN,
 };
+pub use encoder::{encode_adts_header, AacLcEncoder, AacLcEncoderConfig};
 pub use error::{AacLcError, Result};
 pub use ics::{IcsInfo, WindowSequence, WindowShape, MAX_WINDOW_GROUPS};
 pub use pulse::{Pulse, PulseData, MAX_PULSES};
