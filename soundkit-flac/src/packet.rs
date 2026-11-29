@@ -726,79 +726,79 @@ fn fill_fixed_residual_and_analyze_rice(
     let mut sums = [0_u64; MAX_TARGET_PARTITIONS];
     let mut counts = [0_u64; MAX_TARGET_PARTITIONS];
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        residual[..order].fill(0);
-        for partition in 0..finest_parts {
-            let start = (partition * finest_size).max(order);
-            let end = (partition + 1) * finest_size;
-            // SAFETY: `order <= start <= end <= signal.len() == residual.len()`; NEON is baseline on AArch64.
-            sums[partition] =
-                unsafe { neon_fill_fixed_residual_range(signal, order, residual, start, end) };
-            counts[partition] = (end - start) as u64;
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        fill_fixed_residual(signal, order, residual);
-        for partition in 0..finest_parts {
-            let start = (partition * finest_size).max(order);
-            let end = (partition + 1) * finest_size;
-            let mut sum = 0_u64;
-            for &folded in &residual[start..end] {
-                sum += u64::from((folded + 1) >> 1);
-            }
-            sums[partition] = sum;
-            counts[partition] = (end - start) as u64;
-        }
+    residual[..order].fill(0);
+    for partition in 0..finest_parts {
+        let start = (partition * finest_size).max(order);
+        let end = (partition + 1) * finest_size;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `order <= start <= end <= signal.len() == residual.len()`; NEON is baseline on AArch64.
+        let sum = unsafe { neon_fill_fixed_residual_range(signal, order, residual, start, end) };
+        #[cfg(not(target_arch = "aarch64"))]
+        let sum = scalar_fill_fixed_residual_range(signal, order, residual, start, end);
+        sums[partition] = sum;
+        counts[partition] = (end - start) as u64;
     }
 
     select_rice_plan_from_sums(&mut sums, &mut counts, finest_order)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn fill_fixed_residual(signal: &[i32], order: usize, residual: &mut [u32]) {
-    residual[..order].fill(0);
+fn scalar_fill_fixed_residual_range(
+    signal: &[i32],
+    order: usize,
+    residual: &mut [u32],
+    start: usize,
+    end: usize,
+) -> u64 {
+    let mut sum = 0_u64;
     match order {
         0 => {
-            for (target, &sample) in residual.iter_mut().zip(signal) {
-                *target = encode_signbit(sample);
+            for index in start..end {
+                let error = signal[index];
+                residual[index] = encode_signbit(error);
+                sum += u64::from(error.unsigned_abs());
             }
         }
         1 => {
-            for index in 1..signal.len() {
-                residual[index] = encode_signbit(signal[index].wrapping_sub(signal[index - 1]));
+            for index in start..end {
+                let error = signal[index].wrapping_sub(signal[index - 1]);
+                residual[index] = encode_signbit(error);
+                sum += u64::from(error.unsigned_abs());
             }
         }
         2 => {
-            for index in 2..signal.len() {
+            for index in start..end {
                 let error = signal[index]
                     .wrapping_sub(signal[index - 1].wrapping_mul(2))
                     .wrapping_add(signal[index - 2]);
                 residual[index] = encode_signbit(error);
+                sum += u64::from(error.unsigned_abs());
             }
         }
         3 => {
-            for index in 3..signal.len() {
+            for index in start..end {
                 let error = signal[index]
                     .wrapping_sub(signal[index - 1].wrapping_mul(3))
                     .wrapping_add(signal[index - 2].wrapping_mul(3))
                     .wrapping_sub(signal[index - 3]);
                 residual[index] = encode_signbit(error);
+                sum += u64::from(error.unsigned_abs());
             }
         }
         4 => {
-            for index in 4..signal.len() {
+            for index in start..end {
                 let error = signal[index]
                     .wrapping_sub(signal[index - 1].wrapping_mul(4))
                     .wrapping_add(signal[index - 2].wrapping_mul(6))
                     .wrapping_sub(signal[index - 3].wrapping_mul(4))
                     .wrapping_add(signal[index - 4]);
                 residual[index] = encode_signbit(error);
+                sum += u64::from(error.unsigned_abs());
             }
         }
         _ => unreachable!(),
     }
+    sum
 }
 
 struct RicePlan {

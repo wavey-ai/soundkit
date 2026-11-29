@@ -492,6 +492,156 @@ fn lpc_predict(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_quant: u32) 
 
     let round = 1i32 << (lpc_quant - 1);
 
+    // Portable sliding-register specializations for common ALAC LPC orders
+    // (4, 6, 8) on non-AArch64 targets (x86-64, WASM) eliminate store-to-load
+    // forwarding stalls, bounds checks, and recomputing `x - mean` during
+    // coefficient adaptation.
+    #[cfg(not(target_arch = "aarch64"))]
+    if lpc_order == 4 {
+        let mut mean = buf[0];
+        let mut s0 = buf[1];
+        let mut s1 = buf[2];
+        let mut s2 = buf[3];
+        let mut s3 = buf[4];
+        let mut c = [lpc_coefs[0], lpc_coefs[1], lpc_coefs[2], lpc_coefs[3]];
+        for slot in &mut buf[5..] {
+            let d0 = s0.wrapping_sub(mean);
+            let d1 = s1.wrapping_sub(mean);
+            let d2 = s2.wrapping_sub(mean);
+            let d3 = s3.wrapping_sub(mean);
+            let predicted = d0
+                .wrapping_mul(c[0] as i32)
+                .wrapping_add(d1.wrapping_mul(c[1] as i32))
+                .wrapping_add(d2.wrapping_mul(c[2] as i32))
+                .wrapping_add(d3.wrapping_mul(c[3] as i32));
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = *slot;
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            *slot = sample;
+            if prediction_error != 0 {
+                adapt_lpc_coefs_deltas(&[d0, d1, d2, d3], prediction_error, &mut c, lpc_quant);
+            }
+            mean = s0;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = sample;
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    if lpc_order == 6 {
+        let mut mean = buf[0];
+        let mut s0 = buf[1];
+        let mut s1 = buf[2];
+        let mut s2 = buf[3];
+        let mut s3 = buf[4];
+        let mut s4 = buf[5];
+        let mut s5 = buf[6];
+        let mut c = [
+            lpc_coefs[0],
+            lpc_coefs[1],
+            lpc_coefs[2],
+            lpc_coefs[3],
+            lpc_coefs[4],
+            lpc_coefs[5],
+        ];
+        for slot in &mut buf[7..] {
+            let d0 = s0.wrapping_sub(mean);
+            let d1 = s1.wrapping_sub(mean);
+            let d2 = s2.wrapping_sub(mean);
+            let d3 = s3.wrapping_sub(mean);
+            let d4 = s4.wrapping_sub(mean);
+            let d5 = s5.wrapping_sub(mean);
+            let predicted = d0
+                .wrapping_mul(c[0] as i32)
+                .wrapping_add(d1.wrapping_mul(c[1] as i32))
+                .wrapping_add(d2.wrapping_mul(c[2] as i32))
+                .wrapping_add(d3.wrapping_mul(c[3] as i32))
+                .wrapping_add(d4.wrapping_mul(c[4] as i32))
+                .wrapping_add(d5.wrapping_mul(c[5] as i32));
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = *slot;
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            *slot = sample;
+            if prediction_error != 0 {
+                adapt_lpc_coefs_deltas(
+                    &[d0, d1, d2, d3, d4, d5],
+                    prediction_error,
+                    &mut c,
+                    lpc_quant,
+                );
+            }
+            mean = s0;
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = s4;
+            s4 = s5;
+            s5 = sample;
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    if lpc_order == 8 {
+        let mut mean = buf[0];
+        let mut s = [
+            buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8],
+        ];
+        let mut c = [0i16; 8];
+        c.copy_from_slice(lpc_coefs);
+        for slot in &mut buf[9..] {
+            let d = [
+                s[0].wrapping_sub(mean),
+                s[1].wrapping_sub(mean),
+                s[2].wrapping_sub(mean),
+                s[3].wrapping_sub(mean),
+                s[4].wrapping_sub(mean),
+                s[5].wrapping_sub(mean),
+                s[6].wrapping_sub(mean),
+                s[7].wrapping_sub(mean),
+            ];
+            let predicted = (d[0].wrapping_mul(c[0] as i32)
+                .wrapping_add(d[1].wrapping_mul(c[1] as i32)))
+            .wrapping_add(
+                d[2].wrapping_mul(c[2] as i32)
+                    .wrapping_add(d[3].wrapping_mul(c[3] as i32)),
+            )
+            .wrapping_add(
+                d[4].wrapping_mul(c[4] as i32)
+                    .wrapping_add(d[5].wrapping_mul(c[5] as i32)),
+            )
+            .wrapping_add(
+                d[6].wrapping_mul(c[6] as i32)
+                    .wrapping_add(d[7].wrapping_mul(c[7] as i32)),
+            );
+            let predicted = predicted.wrapping_add(round) >> lpc_quant;
+            let prediction_error = *slot;
+            let sample = sign_extend(
+                predicted.wrapping_add(mean).wrapping_add(prediction_error),
+                bps,
+            );
+            *slot = sample;
+            if prediction_error != 0 {
+                adapt_lpc_coefs_deltas(&d, prediction_error, &mut c, lpc_quant);
+            }
+            mean = s[0];
+            s = [s[1], s[2], s[3], s[4], s[5], s[6], s[7], sample];
+        }
+        lpc_coefs.copy_from_slice(&c);
+        return;
+    }
+
     for i in (lpc_order + 1)..buf.len() {
         // The (lpc_order - 1)'th predicted sample is used as the mean signal value for this
         // prediction.
@@ -574,11 +724,11 @@ unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_
         let mut prev4 = unsafe { vld1q_s32(buf_ptr.add(1)) };
         let mut c0123 = [lpc_coefs[0], lpc_coefs[1], lpc_coefs[2], lpc_coefs[3]];
         for i in 5..len {
-            let (predicted, deltas) = unsafe {
+            let predicted = unsafe {
                 let v_mean = vdupq_n_s32(mean);
                 let deltas = vsubq_s32(prev4, v_mean);
                 let c = vmovl_s16(vld1_s16(c0123.as_ptr()));
-                (vaddvq_s32(vmulq_s32(deltas, c)), deltas)
+                vaddvq_s32(vmulq_s32(deltas, c))
             };
             let predicted = predicted.wrapping_add(round) >> lpc_quant;
             let prediction_error = unsafe { *buf_ptr.add(i) };
@@ -590,13 +740,8 @@ unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_
                 *buf_ptr.add(i) = sample;
             }
             if prediction_error != 0 {
-                let ds = [
-                    vgetq_lane_s32(deltas, 0),
-                    vgetq_lane_s32(deltas, 1),
-                    vgetq_lane_s32(deltas, 2),
-                    vgetq_lane_s32(deltas, 3),
-                ];
-                adapt_lpc_coefs_deltas(&ds, prediction_error, &mut c0123, lpc_quant);
+                let window = unsafe { std::slice::from_raw_parts(buf_ptr.add(i - 4), 4) };
+                adapt_lpc_coefs(window, mean, prediction_error, &mut c0123, lpc_quant);
             }
             mean = vgetq_lane_s32(prev4, 0);
             prev4 = vextq_s32(prev4, vdupq_n_s32(sample), 1);
@@ -621,16 +766,13 @@ unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_
         for i in 7..len {
             let d4 = s4.wrapping_sub(mean);
             let d5 = s5.wrapping_sub(mean);
-            let (predicted, deltas0) = unsafe {
+            let predicted = unsafe {
                 let v_mean = vdupq_n_s32(mean);
                 let deltas0 = vsubq_s32(prev0, v_mean);
                 let cv0 = vmovl_s16(vld1_s16(c.as_ptr()));
                 let p0 = vaddvq_s32(vmulq_s32(deltas0, cv0));
-                (
-                    p0.wrapping_add(d4.wrapping_mul(c[4] as i32))
-                        .wrapping_add(d5.wrapping_mul(c[5] as i32)),
-                    deltas0,
-                )
+                p0.wrapping_add(d4.wrapping_mul(c[4] as i32))
+                    .wrapping_add(d5.wrapping_mul(c[5] as i32))
             };
             let predicted = predicted.wrapping_add(round) >> lpc_quant;
             let prediction_error = unsafe { *buf_ptr.add(i) };
@@ -642,15 +784,8 @@ unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_
                 *buf_ptr.add(i) = sample;
             }
             if prediction_error != 0 {
-                let ds = [
-                    vgetq_lane_s32(deltas0, 0),
-                    vgetq_lane_s32(deltas0, 1),
-                    vgetq_lane_s32(deltas0, 2),
-                    vgetq_lane_s32(deltas0, 3),
-                    d4,
-                    d5,
-                ];
-                adapt_lpc_coefs_deltas(&ds, prediction_error, &mut c, lpc_quant);
+                let window = unsafe { std::slice::from_raw_parts(buf_ptr.add(i - 6), 6) };
+                adapt_lpc_coefs(window, mean, prediction_error, &mut c, lpc_quant);
             }
             mean = vgetq_lane_s32(prev0, 0);
             prev0 = vextq_s32(prev0, vdupq_n_s32(s4), 1);
@@ -772,7 +907,7 @@ unsafe fn lpc_predict_neon(buf: &mut [i32], bps: u8, lpc_coefs: &mut [i16], lpc_
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn adapt_lpc_coefs_deltas(
     deltas: &[i32],

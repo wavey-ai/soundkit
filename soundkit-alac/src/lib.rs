@@ -374,39 +374,84 @@ fn append_right_aligned_i32_samples(
         .checked_mul(bytes_per_sample)
         .ok_or_else(|| "ALAC PCM output size overflow".to_string())?;
     let start = out.len();
-    out.resize(
-        start
-            .checked_add(additional)
-            .ok_or_else(|| "ALAC PCM output size overflow".to_string())?,
-        0,
-    );
-    let destination = &mut out[start..];
+    let new_len = start
+        .checked_add(additional)
+        .ok_or_else(|| "ALAC PCM output size overflow".to_string())?;
+    if !matches!(bit_depth, 16 | 24 | 32) {
+        return Err(format!("Unsupported ALAC bit depth: {bit_depth}"));
+    }
+    if additional == 0 {
+        return Ok(());
+    }
+
+    // Reserve capacity and write directly into uninitialized spare bytes so
+    // we do not zero-fill the entire PCM packet before overwriting every byte.
+    out.reserve(additional);
+    let dst_ptr = unsafe { out.as_mut_ptr().add(start) };
+
     match bit_depth {
         16 => {
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is always available on AArch64 and `destination` has
-            // `samples.len() * 2` bytes.
-            let done = unsafe { pack_i32_to_i16_le_neon(samples, destination) };
+            // SAFETY: NEON is always available on AArch64 and `dst_ptr` has
+            // `samples.len() * 2` writable bytes.
+            let done = unsafe { pack_i32_to_i16_le_neon_ptr(samples, dst_ptr) };
             #[cfg(not(target_arch = "aarch64"))]
             let done = 0usize;
-            for (bytes, &sample) in destination[done * 2..]
-                .chunks_exact_mut(2)
-                .zip(&samples[done..])
-            {
-                bytes.copy_from_slice(&(sample as i16).to_le_bytes());
+            for (offset, &sample) in samples[done..].iter().enumerate() {
+                let bytes = (sample as i16).to_le_bytes();
+                unsafe {
+                    let p = dst_ptr.add((done + offset) * 2);
+                    *p = bytes[0];
+                    *p.add(1) = bytes[1];
+                }
             }
         }
         24 => {
-            for (bytes, &sample) in destination.chunks_exact_mut(3).zip(samples) {
-                bytes.copy_from_slice(&sample.to_le_bytes()[..3]);
+            let chunks4 = samples.len() & !3;
+            let mut i = 0usize;
+            let mut out_off = 0usize;
+            while i < chunks4 {
+                let u0 = (samples[i] as u32) & 0x00ff_ffff;
+                let u1 = (samples[i + 1] as u32) & 0x00ff_ffff;
+                let u2 = (samples[i + 2] as u32) & 0x00ff_ffff;
+                let u3 = (samples[i + 3] as u32) & 0x00ff_ffff;
+                let w0 = u0 | (u1 << 24);
+                let w1 = (u1 >> 8) | (u2 << 16);
+                let w2 = (u2 >> 16) | (u3 << 8);
+                unsafe {
+                    core::ptr::write_unaligned(dst_ptr.add(out_off).cast::<u32>(), w0.to_le());
+                    core::ptr::write_unaligned(dst_ptr.add(out_off + 4).cast::<u32>(), w1.to_le());
+                    core::ptr::write_unaligned(dst_ptr.add(out_off + 8).cast::<u32>(), w2.to_le());
+                }
+                i += 4;
+                out_off += 12;
+            }
+            for &sample in &samples[chunks4..] {
+                let bytes = sample.to_le_bytes();
+                unsafe {
+                    *dst_ptr.add(out_off) = bytes[0];
+                    *dst_ptr.add(out_off + 1) = bytes[1];
+                    *dst_ptr.add(out_off + 2) = bytes[2];
+                }
+                out_off += 3;
             }
         }
         32 => {
-            for (bytes, &sample) in destination.chunks_exact_mut(4).zip(samples) {
-                bytes.copy_from_slice(&sample.to_le_bytes());
+            for (index, &sample) in samples.iter().enumerate() {
+                unsafe {
+                    core::ptr::write_unaligned(
+                        dst_ptr.add(index * 4).cast::<u32>(),
+                        (sample as u32).to_le(),
+                    );
+                }
             }
         }
-        _ => return Err(format!("Unsupported ALAC bit depth: {bit_depth}")),
+        _ => unreachable!(),
+    }
+
+    // SAFETY: Every byte in `start..new_len` was initialized above.
+    unsafe {
+        out.set_len(new_len);
     }
 
     Ok(())
@@ -414,11 +459,10 @@ fn append_right_aligned_i32_samples(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn pack_i32_to_i16_le_neon(samples: &[i32], dst: &mut [u8]) -> usize {
+unsafe fn pack_i32_to_i16_le_neon_ptr(samples: &[i32], d_ptr: *mut u8) -> usize {
     use std::arch::aarch64::*;
     let count = samples.len() & !7;
     let s_ptr = samples.as_ptr();
-    let d_ptr = dst.as_mut_ptr();
     let mut i = 0usize;
     while i < count {
         unsafe {
@@ -796,6 +840,40 @@ mod tests {
             .any(|sample| sample != 0));
 
         assert_eq!(audio.data(), committed_golden_pcm().data());
+    }
+
+    #[test]
+    fn append_right_aligned_packs_16_24_and_32_bit_exact() {
+        let samples = [
+            0i32,
+            1,
+            -1,
+            32767,
+            -32768,
+            0x007f_ffff,
+            -0x0080_0000,
+            0x1234_5678,
+            -0x1234_5678,
+            42,
+            -999,
+        ];
+        for len in 0..=samples.len() {
+            let slice = &samples[..len];
+            for &depth in &[16u8, 24, 32] {
+                let mut actual = vec![0xaa, 0xbb];
+                append_right_aligned_i32_samples(slice, depth, &mut actual).unwrap();
+                let mut expected = vec![0xaa, 0xbb];
+                for &s in slice {
+                    match depth {
+                        16 => expected.extend_from_slice(&(s as i16).to_le_bytes()),
+                        24 => expected.extend_from_slice(&s.to_le_bytes()[..3]),
+                        32 => expected.extend_from_slice(&s.to_le_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(actual, expected, "depth={depth} len={len}");
+            }
+        }
     }
 
     #[test]

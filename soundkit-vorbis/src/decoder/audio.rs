@@ -845,13 +845,14 @@ fn residue_packet_read_partition(
     Ok(())
 }
 
-fn residue_packet_decode_inner(
+fn residue_packet_decode_inner_into(
     rdr: &mut BitpackCursor,
     cur_blocksize: u16,
     do_not_decode_flag: &[bool],
     resid: &Residue,
     codebooks: &[Codebook],
-) -> Result<Vec<f32>, ()> {
+    vectors: &mut Vec<f32>,
+) -> Result<(), ()> {
     let ch = do_not_decode_flag.len();
     let actual_size = (cur_blocksize / 2) as usize;
 
@@ -868,20 +869,17 @@ fn residue_packet_decode_inner(
     let partitions_to_read = n_to_read / resid.residue_partition_size as usize;
     let residue_classbok_ht = &cur_codebook.codebook_huffman_tree;
 
-    // Allocate and zero all vectors that will be returned.
-    // For single-channel submaps, reserve full IMDCT length `2 * actual_size`
-    // so downstream IMDCT zero-padding reuses this allocation without reallocating.
-    let mut vectors = if ch == 1 {
-        let mut v = Vec::with_capacity(actual_size * 2);
-        v.resize(actual_size, 0.0);
-        v
-    } else {
-        vec![0.; ch * actual_size]
-    };
+    // Reuse `vectors` buffer without reallocating across packets.
+    let needed = ch * actual_size;
+    vectors.clear();
+    if ch == 1 && vectors.capacity() < actual_size * 2 {
+        vectors.reserve(actual_size * 2);
+    }
+    vectors.resize(needed, 0.0);
 
     if n_to_read == 0 {
         // No residue to decode
-        return Ok(vectors);
+        return Ok(());
     }
 
     if classwords_per_codeword == 0 {
@@ -966,20 +964,24 @@ fn residue_packet_decode_inner(
         break;
     }
 
-    return Ok(vectors);
+    Ok(())
 }
 
 // Ok means "fine" (or end of packet, but thats "fine" too!),
 // Err means "not fine" -- the whole packet must be discarded
-fn residue_packet_decode(
+fn residue_packet_decode_into(
     rdr: &mut BitpackCursor,
     cur_blocksize: u16,
     do_not_decode_flag: &[bool],
     resid: &Residue,
     codebooks: &[Codebook],
-) -> Result<Vec<f32>, ()> {
+    residue_tmp: &mut Vec<f32>,
+    submap_dst_indices: &[usize],
+    residue_vectors: &mut [Vec<f32>],
+) -> Result<(), ()> {
     let ch = do_not_decode_flag.len();
     let vec_size = (cur_blocksize / 2) as usize;
+    let full_len = cur_blocksize as usize;
 
     if resid.residue_type == 2 {
         let mut to_decode_found = false;
@@ -990,37 +992,92 @@ fn residue_packet_decode(
             }
         }
         if !to_decode_found {
-            // Don't attempt to decode, but return vectors,
-            // as required per spec only residue 2 has this.
-            return Ok(vec![0.; ch * vec_size]);
-        } else {
-            // Construct a do_not_decode flag array
+            for &dst_idx in submap_dst_indices {
+                let dst = &mut residue_vectors[dst_idx];
+                dst.clear();
+                if dst.capacity() < full_len {
+                    dst.reserve(full_len);
+                }
+                dst.resize(vec_size, 0.0);
+            }
+            return Ok(());
+        } else if ch == 1 {
+            let dst = &mut residue_vectors[submap_dst_indices[0]];
             let c_do_not_decode_flag = [false];
-
-            let vectors = r#try!(residue_packet_decode_inner(
+            return residue_packet_decode_inner_into(
+                rdr,
+                cur_blocksize,
+                &c_do_not_decode_flag,
+                resid,
+                codebooks,
+                dst,
+            );
+        } else {
+            let c_do_not_decode_flag = [false];
+            r#try!(residue_packet_decode_inner_into(
                 rdr,
                 cur_blocksize * ch as u16,
                 &c_do_not_decode_flag,
                 resid,
-                codebooks
+                codebooks,
+                residue_tmp,
             ));
 
-            // Post decode step
-            let mut vectors_deinterleaved = Vec::with_capacity(ch * vec_size);
-            for j in 0..ch {
-                let iter = vectors.chunks(ch).map(|chunk| chunk[j]);
-                vectors_deinterleaved.extend(iter);
+            if ch == 2 {
+                let (dst0, dst1) =
+                    dual_mut_idx(residue_vectors, submap_dst_indices[0], submap_dst_indices[1]);
+                dst0.clear();
+                dst1.clear();
+                if dst0.capacity() < full_len {
+                    dst0.reserve(full_len);
+                }
+                if dst1.capacity() < full_len {
+                    dst1.reserve(full_len);
+                }
+                for pair in residue_tmp.chunks_exact(2) {
+                    dst0.push(pair[0]);
+                    dst1.push(pair[1]);
+                }
+            } else {
+                for (j, &dst_idx) in submap_dst_indices.iter().enumerate() {
+                    let dst = &mut residue_vectors[dst_idx];
+                    dst.clear();
+                    if dst.capacity() < full_len {
+                        dst.reserve(full_len);
+                    }
+                    dst.extend(residue_tmp.chunks_exact(ch).map(|chunk| chunk[j]));
+                }
             }
-            return Ok(vectors_deinterleaved);
+            return Ok(());
         }
-    } else {
-        return residue_packet_decode_inner(
+    } else if ch == 1 {
+        let dst = &mut residue_vectors[submap_dst_indices[0]];
+        return residue_packet_decode_inner_into(
             rdr,
             cur_blocksize,
             do_not_decode_flag,
             resid,
             codebooks,
+            dst,
         );
+    } else {
+        r#try!(residue_packet_decode_inner_into(
+            rdr,
+            cur_blocksize,
+            do_not_decode_flag,
+            resid,
+            codebooks,
+            residue_tmp,
+        ));
+        for (j, &dst_idx) in submap_dst_indices.iter().enumerate() {
+            let dst = &mut residue_vectors[dst_idx];
+            dst.clear();
+            if dst.capacity() < full_len {
+                dst.reserve(full_len);
+            }
+            dst.extend_from_slice(&residue_tmp[vec_size * j..vec_size * (j + 1)]);
+        }
+        Ok(())
     }
 }
 
@@ -1108,6 +1165,15 @@ fn test_imdct_slow() {
     }
 }
 
+/// Reusable scratch buffers kept across audio packets to avoid steady-state
+/// heap allocations during streaming decode.
+#[derive(Clone, Default)]
+struct AudioDecodeScratch {
+    spectra: Vec<Vec<f32>>,
+    residue_tmp: Vec<f32>,
+    next_prev: Vec<Vec<f32>>,
+}
+
 /// The right part of the previous window
 ///
 /// This is the only state that needs to be changed
@@ -1115,12 +1181,16 @@ fn test_imdct_slow() {
 #[derive(Clone)]
 pub struct PreviousWindowRight {
     data: Option<Vec<Vec<f32>>>,
+    scratch: AudioDecodeScratch,
 }
 
 impl PreviousWindowRight {
     /// Initialisation for new streams
     pub fn new() -> Self {
-        return PreviousWindowRight { data: None };
+        PreviousWindowRight {
+            data: None,
+            scratch: AudioDecodeScratch::default(),
+        }
     }
     /// If the state is still uninitialized
     pub fn is_empty(&self) -> bool {
@@ -1188,20 +1258,14 @@ pub fn get_decoded_sample_count(
     Ok((right_win_start - left_win_start) as usize)
 }
 
-/**
-Main audio packet decoding function
-
-Pass your info to this function to get your raw packet data decoded.
-
-Panics if the passed PreviousWindowRight struct doesn't match the info
-from the ident header.
-*/
-pub fn read_audio_packet_generic<S: Samples>(
+/// Decodes one Vorbis audio packet into `pwr.scratch.spectra` without
+/// steady-state heap allocations.
+fn decode_audio_packet_into_scratch(
     ident: &IdentHeader,
     setup: &SetupHeader,
     packet: &[u8],
     pwr: &mut PreviousWindowRight,
-) -> Result<S, AudioReadError> {
+) -> Result<(), AudioReadError> {
     let mut rdr = BitpackCursor::new(packet);
     if r#try!(rdr.read_bit_flag()) {
         r#try!(Err(AudioReadError::AudioIsHeader));
@@ -1250,54 +1314,43 @@ pub fn read_audio_packet_generic<S: Samples>(
         }
     }
 
-    // Residue decode.
-    let mut residue_vectors = vec![vec![]; mapping.mapping_mux.len()];
-    // Helper variable
-    let resid_vec_len = (n / 2) as usize;
+    // Reuse spectrum buffers across packets.
+    let num_channels = mapping.mapping_mux.len();
+    let scratch = &mut pwr.scratch;
+    if scratch.spectra.len() != num_channels {
+        scratch.spectra.resize_with(num_channels, Vec::new);
+    }
+
+    // Residue decode directly into reusable `scratch.spectra`.
     for (i, &residue_number) in mapping.mapping_submap_residues.iter().enumerate() {
         let mut do_not_decode_flag = [false; 256];
+        let mut submap_dst_indices = [0usize; 256];
         let mut submap_channels = 0usize;
         for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
             if mapping_mux_j as usize == i {
                 do_not_decode_flag[submap_channels] = no_residue[j];
+                submap_dst_indices[submap_channels] = j;
                 submap_channels += 1;
             }
         }
         let cur_residue = &setup.residues[residue_number as usize];
-        let vectors = match residue_packet_decode(
+        if residue_packet_decode_into(
             &mut rdr,
             n,
             &do_not_decode_flag[..submap_channels],
             cur_residue,
             &setup.codebooks,
-        ) {
-            Ok(v) => v,
-            Err(_) => return Err(AudioReadError::AudioBadFormat),
-        };
-        // The vectors Vec<f32> now contains the do_not_decode_flag.len()
-        // many decoded residue vectors, each vector occupying n/2 scalars.
-        if submap_channels == 1 {
-            for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
-                if mapping_mux_j as usize == i {
-                    residue_vectors[j] = vectors;
-                    break;
-                }
-            }
-        } else {
-            let mut ch = 0;
-            for (j, &mapping_mux_j) in mapping.mapping_mux.iter().enumerate() {
-                if mapping_mux_j as usize == i {
-                    let vec_at_ch = &vectors[resid_vec_len * ch..resid_vec_len * (ch + 1)];
-                    let mut chan_vec = Vec::with_capacity(n as usize);
-                    chan_vec.extend_from_slice(vec_at_ch);
-                    residue_vectors[j] = chan_vec;
-                    ch += 1;
-                }
-            }
+            &mut scratch.residue_tmp,
+            &submap_dst_indices[..submap_channels],
+            &mut scratch.spectra,
+        )
+        .is_err()
+        {
+            return Err(AudioReadError::AudioBadFormat);
         }
     }
 
-    record_residue_pre_inverse!(residue_vectors);
+    record_residue_pre_inverse!(scratch.spectra);
 
     // Inverse coupling
     for (&mag, &angle) in mapping
@@ -1307,22 +1360,21 @@ pub fn read_audio_packet_generic<S: Samples>(
         .zip(mapping.mapping_angles.iter().rev())
     {
         let (mag_vector, angle_vector) =
-            dual_mut_idx(&mut residue_vectors, mag as usize, angle as usize);
+            dual_mut_idx(&mut scratch.spectra, mag as usize, angle as usize);
         for (m, a) in mag_vector.iter_mut().zip(angle_vector.iter_mut()) {
-            // https://github.com/rust-lang/rfcs/issues/372
-            // grumble grumble...
             let (new_m, new_a) = inverse_couple(*m, *a);
             *m = new_m;
             *a = new_a;
         }
     }
 
-    record_residue_post_inverse!(residue_vectors);
+    record_residue_post_inverse!(scratch.spectra);
 
-    // Dot product (in-place into `residue_vectors` to avoid allocating a second spectrum buffer)
-    let mut audio_spectri = residue_vectors;
-    for (spectrum, chan_decoded_floor) in
-        audio_spectri.iter_mut().zip(decoded_floor_infos.iter())
+    // Dot product (in-place into `scratch.spectra`)
+    for (spectrum, chan_decoded_floor) in scratch
+        .spectra
+        .iter_mut()
+        .zip(decoded_floor_infos.iter())
     {
         debug_assert_eq!(spectrum.len(), (n / 2) as usize);
         match chan_decoded_floor {
@@ -1347,17 +1399,16 @@ pub fn read_audio_packet_generic<S: Samples>(
         }
     }
 
-    record_pre_mdct!(audio_spectri);
+    record_pre_mdct!(scratch.spectra);
 
     // Inverse MDCT
-    for ref mut spectrum in audio_spectri.iter_mut() {
+    let cached_bd = &ident.cached_bs_derived[mode.mode_blockflag as usize];
+    for spectrum in scratch.spectra.iter_mut() {
         spectrum.resize(n as usize, 0.0);
-        let cached_bd = &ident.cached_bs_derived[mode.mode_blockflag as usize];
         super::fast_imdct::inverse_mdct(cached_bd, &mut spectrum[..]);
-        //inverse_mdct_slow(&mut spectrum[..]);
     }
 
-    record_post_mdct!(audio_spectri);
+    record_post_mdct!(scratch.spectra);
 
     // Compute windowing info for left window
     let window_center = n >> 1;
@@ -1383,78 +1434,96 @@ pub fn read_audio_packet_generic<S: Samples>(
             ((n * 3 - bs_0_exp) >> 2, (n * 3 + bs_0_exp) >> 2)
         };
 
-    /*println!("n={} prev_win_flag={:?} left_win_(start={}, end={}, n={}) right_win(start={}, end={})",
-    n, previous_next_window_flag, left_win_start, _left_win_end, _left_n,
-    right_win_start, right_win_end); // */
+    // Overlap-add and store right half in reusable `pwr.data` buffers.
+    let left_win_start = left_win_start as usize;
+    let right_win_start = right_win_start as usize;
+    let right_win_end = right_win_end as usize;
+    let out_len = right_win_start - left_win_start;
 
-    // Overlap add and store last half
-    // in PreviousWindowRight
-    // Only add if prev has elements.
-    let mut future_prev_halves = Vec::with_capacity(ident.audio_channels as usize);
-    if let Some(prev_data) = pwr.data.take() {
-        // TODO maybe check if prev_n matches blocksize_0 or blocksize_1,
-        // and the channel number. Panic if no match of either.
-        assert_eq!(audio_spectri.len(), prev_data.len());
-
+    if let Some(mut prev_data) = pwr.data.take() {
+        assert_eq!(scratch.spectra.len(), prev_data.len());
         let win_slope = &ident.cached_bs_derived[left_n_use_bs1 as usize].window_slope;
+        if scratch.next_prev.len() != prev_data.len() {
+            scratch.next_prev.resize_with(prev_data.len(), Vec::new);
+        }
 
-        for (prev_chan, chan) in prev_data.into_iter().zip(audio_spectri.iter_mut()) {
+        for ((prev_chan, next_prev), chan) in prev_data
+            .iter()
+            .zip(scratch.next_prev.iter_mut())
+            .zip(scratch.spectra.iter_mut())
+        {
             let plen = prev_chan.len();
-            let left_win_start = left_win_start as usize;
-            let right_win_start = right_win_start as usize;
-            let right_win_end = right_win_end as usize;
-
             if win_slope.len() < plen {
-                // According to fuzzing, code can trigger this case,
-                // so let's error gracefully instead of panicing.
-                r#try!(Err(AudioReadError::AudioBadFormat));
+                pwr.data = Some(prev_data);
+                return Err(AudioReadError::AudioBadFormat);
             }
             overlap_add_window(
                 &mut chan[left_win_start..left_win_start + plen],
-                &prev_chan,
+                prev_chan,
                 &win_slope[0..plen],
             );
 
-            // and populate the future previous half
-            let future_prev_half = chan[right_win_start..right_win_end].into();
+            next_prev.clear();
+            next_prev.extend_from_slice(&chan[right_win_start..right_win_end]);
 
-            future_prev_halves.push(future_prev_half);
-
-            // Remove everything left of the left window start,
-            // by moving the the stuff right to it to the left.
             if left_win_start > 0 {
-                for i in 0..right_win_start - left_win_start {
-                    chan[i] = chan[i + left_win_start];
-                }
+                chan.copy_within(left_win_start..right_win_start, 0);
             }
-
-            // Now the last step: truncate the decoded packet
-            // to cut off the right part.
-            chan.truncate(right_win_start - left_win_start);
-            // TODO stb_vorbis doesn't use right_win_start
-            // in the calculation above but sth like
-            // if len < right_win_start { len } else { right_win_start }
+            chan.truncate(out_len);
         }
+        std::mem::swap(&mut prev_data, &mut scratch.next_prev);
+        pwr.data = Some(prev_data);
     } else {
-        for chan in audio_spectri.iter_mut() {
-            let mut future_prev_half =
-                Vec::with_capacity((right_win_end - right_win_start) as usize);
-            for s in &chan[right_win_start as usize..right_win_end as usize] {
-                future_prev_half.push(*s);
-            }
-            future_prev_halves.push(future_prev_half);
-            // If there is no previous window right, we have to discard
-            // the whole packet.
+        let mut prev_data = std::mem::take(&mut scratch.next_prev);
+        if prev_data.len() != scratch.spectra.len() {
+            prev_data.resize_with(scratch.spectra.len(), Vec::new);
+        }
+        for (next_prev, chan) in prev_data.iter_mut().zip(scratch.spectra.iter_mut()) {
+            next_prev.clear();
+            next_prev.extend_from_slice(&chan[right_win_start..right_win_end]);
             chan.truncate(0);
         }
+        pwr.data = Some(prev_data);
     }
 
-    pwr.data = Some(future_prev_halves);
+    Ok(())
+}
 
-    // Generate final integer samples
-    let final_i16_samples = S::from_floats(audio_spectri);
+/// Decodes one Vorbis audio packet and appends interleaved S16LE PCM directly
+/// into `out_pcm_bytes`, avoiding per-packet heap allocations in steady state.
+/// Returns the number of output frames appended.
+pub fn read_audio_packet_into_pcm16(
+    ident: &IdentHeader,
+    setup: &SetupHeader,
+    packet: &[u8],
+    pwr: &mut PreviousWindowRight,
+    frame_limit: Option<usize>,
+    out_pcm_bytes: &mut Vec<u8>,
+) -> Result<usize, AudioReadError> {
+    decode_audio_packet_into_scratch(ident, setup, packet, pwr)?;
+    Ok(super::samples::append_floats_pcm16(
+        &pwr.scratch.spectra,
+        frame_limit,
+        out_pcm_bytes,
+    ))
+}
 
-    Ok(final_i16_samples)
+/**
+Main audio packet decoding function
+
+Pass your info to this function to get your raw packet data decoded.
+
+Panics if the passed PreviousWindowRight struct doesn't match the info
+from the ident header.
+*/
+pub fn read_audio_packet_generic<S: Samples>(
+    ident: &IdentHeader,
+    setup: &SetupHeader,
+    packet: &[u8],
+    pwr: &mut PreviousWindowRight,
+) -> Result<S, AudioReadError> {
+    decode_audio_packet_into_scratch(ident, setup, packet, pwr)?;
+    Ok(S::from_floats(pwr.scratch.spectra.clone()))
 }
 
 /**

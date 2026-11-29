@@ -96,21 +96,8 @@ pub enum HuffmanError {
     InvalidSingleEntry,
 }
 
-#[derive(Clone, Copy)]
-enum UnrolledLookupEntry {
-    /// The specified entry was found in the lookup array
-    ///
-    /// First param: offset by which to advance the reader
-    /// Second param: the payload
-    HasEntry(u8, u32),
-    /// Seems the given input is inconclusive and not complete yet.
-    ///
-    /// The argument contains a hint that is an offset inside desc_prog
-    /// to help to advance the reader.
-    InconclusiveWithHint(u32),
-    /// Seems the given input is inconclusive and not complete yet.
-    Inconclusive,
-}
+const HINT_FLAG: u32 = 1u32 << 31;
+const PAYLOAD_MASK: u32 = 0x00ff_ffff;
 
 pub enum PeekedDataLookupResult<'l> {
     /// The supplied info is not enough to result in a payload directly.
@@ -128,16 +115,16 @@ pub enum PeekedDataLookupResult<'l> {
 /// Huffman tree representation
 #[derive(Clone)]
 pub struct VorbisHuffmanTree {
-    // Format: three bytes per non leaf node, one byte per leaf node.
-    // First byte is the payload container,
-    // second and third point to the indices inside the vector that
-    // have left and right children.
-    // If the node is a leaf the highest bit of the payload container 0,
-    // if it has children the bit is 1. If its a leaf the lower 31 bits of the
-    // payload container form the actual payload.
+    // Format: three entries per non-leaf node, one entry per leaf node.
+    // If the node is a leaf, the highest bit is 0 and the lower 31 bits are the payload.
+    // If it has children, the highest bit is 1 and the next two entries are left/right indices.
     desc_prog: Vec<u32>,
 
-    unrolled_entries: [UnrolledLookupEntry; 256],
+    // Compact 8-bit direct lookup table (1 KiB total, 3x smaller than a tagged enum):
+    // - `0`: inconclusive (no hint)
+    // - bit 31 == 0, non-zero: leaf `(bits << 24) | payload` (`bits` in 1..=8, `payload < 2^24`)
+    // - bit 31 == 1: inconclusive after 8 bits, `desc_prog` hint index in lower 31 bits.
+    unrolled_entries: [u32; 256],
 }
 
 impl VorbisHuffmanTree {
@@ -176,9 +163,10 @@ impl VorbisHuffmanTree {
             let encoded_len = codebook_codeword_lengths[decoded];
             if encoded_len == 1 {
                 // Return a vorbis tree that returns decoded for any single bit input
+                let packed = (1u32 << 24) | (decoded as u32 & PAYLOAD_MASK);
                 return Ok(VorbisHuffmanTree {
                     desc_prog: vec![1u32 << 31, 3, 3, decoded as u32],
-                    unrolled_entries: [UnrolledLookupEntry::HasEntry(1, decoded as u32); 256],
+                    unrolled_entries: [packed; 256],
                 });
             } else {
                 // Single entry codebooks must have 1 as their only length entry
@@ -210,12 +198,12 @@ impl VorbisHuffmanTree {
         }
         assert_eq!(traverse(&nodes, 0, &mut desc_prog), 0);
 
-        // Third step: generate unrolled 8-bit lookup table.
-        let mut unrolled_entries = [UnrolledLookupEntry::Inconclusive; 256];
+        // Third step: generate compact packed 8-bit lookup table.
+        let mut unrolled_entries = [0u32; 256];
         fn uroll_traverse(
             nodes: &[HuffNode],
             idx: usize,
-            unrolled_entries: &mut [UnrolledLookupEntry; 256],
+            unrolled_entries: &mut [u32; 256],
             prefix: u32,
             prefix_idx: u8,
             desc_prog: &[u32],
@@ -226,8 +214,7 @@ impl VorbisHuffmanTree {
 
             if has_children {
                 if prefix_idx == 8 {
-                    unrolled_entries[prefix as usize] =
-                        UnrolledLookupEntry::InconclusiveWithHint(desc_prog_idx);
+                    unrolled_entries[prefix as usize] = HINT_FLAG | desc_prog_idx;
                 } else {
                     uroll_traverse(
                         nodes,
@@ -250,10 +237,12 @@ impl VorbisHuffmanTree {
                 }
             } else {
                 let payload = tree.payload.unwrap();
+                debug_assert!(payload <= PAYLOAD_MASK);
+                let packed = (u32::from(prefix_idx) << 24) | (payload & PAYLOAD_MASK);
                 let it = 1usize << prefix_idx;
                 let mut i = prefix as usize;
                 for _ in 0..(1u16 << (8 - prefix_idx)) {
-                    unrolled_entries[i] = UnrolledLookupEntry::HasEntry(prefix_idx, payload);
+                    unrolled_entries[i] = packed;
                     i += it;
                 }
             }
@@ -278,27 +267,55 @@ impl VorbisHuffmanTree {
         }
     }
 
+    /// Direct register-window decode when at least 32 valid bits are present in `bits` (LSB-first).
+    /// Returns `(bits_consumed, payload)`.
+    #[inline(always)]
+    pub fn decode_u64_window(&self, mut bits: u64) -> (usize, u32) {
+        let entry = self.unrolled_entries[(bits & 0xff) as usize];
+        if (entry as i32) > 0 {
+            return ((entry >> 24) as usize, entry & PAYLOAD_MASK);
+        }
+        let desc_prog = self.desc_prog.as_slice();
+        let (mut pos, mut consumed) = if (entry & HINT_FLAG) != 0 {
+            bits >>= 8;
+            ((entry & !HINT_FLAG) as usize, 8usize)
+        } else {
+            (0usize, 0usize)
+        };
+        loop {
+            pos = desc_prog[pos + 1 + ((bits & 1) as usize)] as usize;
+            bits >>= 1;
+            consumed += 1;
+            let child = desc_prog[pos];
+            if (child as i32) >= 0 {
+                return (consumed, child);
+            }
+        }
+    }
+
     /// Fast-path lookup for a full 8-bit peek.
     #[inline(always)]
     pub fn lookup_byte<'l>(&'l self, peeked_byte: u8) -> PeekedDataLookupResult<'l> {
         use self::PeekedDataLookupResult::*;
-        use self::UnrolledLookupEntry::*;
-        match self.unrolled_entries[peeked_byte as usize] {
-            HasEntry(cnt_to_remove, payload) => PayloadFound(cnt_to_remove, payload),
-            InconclusiveWithHint(hint) => Iter(
+        let entry = self.unrolled_entries[peeked_byte as usize];
+        if (entry as i32) > 0 {
+            PayloadFound((entry >> 24) as u8, entry & PAYLOAD_MASK)
+        } else if (entry & HINT_FLAG) != 0 {
+            Iter(
                 8,
                 VorbisHuffmanIter {
                     desc_prog: &self.desc_prog,
-                    pos: hint,
+                    pos: entry & !HINT_FLAG,
                 },
-            ),
-            Inconclusive => Iter(
+            )
+        } else {
+            Iter(
                 0,
                 VorbisHuffmanIter {
                     desc_prog: &self.desc_prog,
                     pos: 0,
                 },
-            ),
+            )
         }
     }
 
@@ -318,28 +335,28 @@ impl VorbisHuffmanTree {
             panic!("Bit count {} larger than allowed 8", bit_count);
         }
         use self::PeekedDataLookupResult::*;
-        use self::UnrolledLookupEntry::*;
-        return match self.unrolled_entries[peeked_data as usize] {
-            // If cnt_to_remove is bigger than bit_count the result is inconclusive.
-            // Return in this case.
-            HasEntry(cnt_to_remove, payload) if cnt_to_remove <= bit_count => {
-                PayloadFound(cnt_to_remove, payload)
+        let entry = self.unrolled_entries[peeked_data as usize];
+        if (entry as i32) > 0 {
+            let cnt_to_remove = (entry >> 24) as u8;
+            if cnt_to_remove <= bit_count {
+                return PayloadFound(cnt_to_remove, entry & PAYLOAD_MASK);
             }
-            InconclusiveWithHint(hint) => Iter(
+        } else if (entry & HINT_FLAG) != 0 && bit_count == 8 {
+            return Iter(
                 8,
                 VorbisHuffmanIter {
                     desc_prog: &self.desc_prog,
-                    pos: hint,
+                    pos: entry & !HINT_FLAG,
                 },
-            ),
-            _ => Iter(
-                0,
-                VorbisHuffmanIter {
-                    desc_prog: &self.desc_prog,
-                    pos: 0,
-                },
-            ),
-        };
+            );
+        }
+        Iter(
+            0,
+            VorbisHuffmanIter {
+                desc_prog: &self.desc_prog,
+                pos: 0,
+            },
+        )
     }
 }
 

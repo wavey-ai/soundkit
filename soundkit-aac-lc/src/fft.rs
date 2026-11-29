@@ -6,6 +6,7 @@
 //! module implements a compact breadth-first radix-2 Cooley-Tukey transform
 //! with precomputed twiddles and an unrolled butterfly inner loop.
 
+#[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
 use std::f32::consts::PI;
 
 #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
@@ -124,10 +125,12 @@ impl ForwardFft {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn len(&self) -> usize {
         self.n
     }
 
+    #[allow(dead_code)]
     pub fn process_inplace(&self, data: &mut [Complex]) {
         debug_assert_eq!(data.len(), self.n);
         #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
@@ -218,7 +221,10 @@ fn native_complex_slice_mut(values: &mut [Complex]) -> &mut [Complex32] {
     unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), values.len()) }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(all(
+    any(target_arch = "wasm32", target_arch = "wasm64"),
+    not(all(target_arch = "wasm32", target_feature = "simd128"))
+))]
 #[inline]
 fn process_fft4_blocks(data: &mut [Complex], base_twiddle: Complex, twiddles: &[Complex]) {
     debug_assert_eq!(twiddles.len(), 2);
@@ -293,7 +299,10 @@ fn process_fft4_blocks(data: &mut [Complex], base_twiddle: Complex, twiddles: &[
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(all(
+    any(target_arch = "wasm32", target_arch = "wasm64"),
+    not(all(target_arch = "wasm32", target_feature = "simd128"))
+))]
 #[inline]
 fn merge_halves(lo: &mut [Complex], hi: &mut [Complex], twiddles: &[Complex]) {
     let half = lo.len();
@@ -358,6 +367,7 @@ fn merge_halves(lo: &mut [Complex], hi: &mut [Complex], twiddles: &[Complex]) {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
 #[inline(always)]
 fn apply_butterfly_pair(
     lo: &mut [Complex],
@@ -377,6 +387,7 @@ fn apply_butterfly_pair(
     hi[index + 1] = Complex::new(p1.re - q1.re, p1.im - q1.im);
 }
 
+#[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
 #[inline(always)]
 fn apply_butterfly(lo: &mut [Complex], hi: &mut [Complex], index: usize, w: Complex) {
     let p = lo[index];

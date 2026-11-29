@@ -397,8 +397,8 @@ fn pow_four_thirds(mut x: i32) -> f32 {
 }
 struct HuffmanBits<'a> {
     data: &'a [u8],
-    cache: u32,
-    shift: i32,
+    cache: u64,
+    bits_left: i32,
     next: usize,
 }
 
@@ -406,40 +406,64 @@ impl<'a> HuffmanBits<'a> {
     #[inline(always)]
     fn new(bs: &BitReader<'a>) -> Self {
         let start = (bs.pos / 8) as usize;
-        let bytes = &bs.buf[start..start + 4];
-        let cache =
-            u32::from_be_bytes(bytes.try_into().expect("four-byte Huffman cache")) << (bs.pos & 7);
+        let bit_off = bs.pos & 7;
+        let (cache, bits_left, next) = if start + 8 <= bs.buf.len() {
+            let bytes = &bs.buf[start..start + 8];
+            let word = u64::from_be_bytes(bytes.try_into().expect("eight-byte Huffman cache"));
+            (word << bit_off, 64 - bit_off, start + 8)
+        } else {
+            let mut word = 0u64;
+            let avail = bs.buf.len().saturating_sub(start);
+            for i in 0..avail {
+                word |= u64::from(bs.buf[start + i]) << (56 - i * 8);
+            }
+            (word << bit_off, (avail as i32) * 8 - bit_off, start + avail)
+        };
         Self {
             data: bs.buf,
             cache,
-            shift: (bs.pos & 7) - 8,
-            next: start + 4,
+            bits_left,
+            next,
         }
+    }
+
+    #[inline(always)]
+    fn bit_pos(&self) -> i32 {
+        (self.next as i32) * 8 - self.bits_left
     }
 
     #[inline(always)]
     fn consume(&mut self, bits: i32) {
         self.cache <<= bits;
-        self.shift += bits;
+        self.bits_left -= bits;
     }
 
     #[inline(always)]
     fn refill(&mut self) {
-        while self.shift >= 0 {
-            self.cache |= u32::from(self.data[self.next]) << self.shift;
-            self.next += 1;
-            self.shift -= 8;
+        if self.bits_left <= 32 {
+            if let Some(chunk) = self.data.get(self.next..self.next + 4) {
+                let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                self.cache |= u64::from(word) << (32 - self.bits_left);
+                self.next += 4;
+                self.bits_left += 32;
+            } else {
+                while self.bits_left <= 56 && self.next < self.data.len() {
+                    self.cache |= u64::from(self.data[self.next]) << (56 - self.bits_left);
+                    self.next += 1;
+                    self.bits_left += 8;
+                }
+            }
         }
     }
 
     #[inline(always)]
     fn decode_leaf(&mut self, codebook: &[i16]) -> i32 {
         let mut width = 5;
-        let mut leaf = i32::from(codebook[(self.cache >> (32 - width)) as usize]);
+        let mut leaf = i32::from(codebook[(self.cache >> (64 - width)) as usize]);
         while leaf < 0 {
             self.consume(width);
             width = leaf & 7;
-            let index = (self.cache >> (32 - width)).wrapping_sub((leaf >> 3) as u32);
+            let index = ((self.cache >> (64 - width)) as u32).wrapping_sub((leaf >> 3) as u32);
             leaf = i32::from(codebook[index as usize]);
         }
         self.consume(leaf >> 8);
@@ -448,7 +472,7 @@ impl<'a> HuffmanBits<'a> {
 
     #[inline(always)]
     fn signed_unit(&self, magnitude: f32) -> f32 {
-        if (self.cache as i32) < 0 {
+        if (self.cache as i64) < 0 {
             -magnitude
         } else {
             magnitude
@@ -457,7 +481,7 @@ impl<'a> HuffmanBits<'a> {
 
     #[inline(always)]
     fn dequantize_plain(&mut self, magnitude: i32, scale: f32) -> f32 {
-        let sign = (self.cache >> 31) as i32;
+        let sign = (self.cache >> 63) as i32;
         let pow_index = 16 + magnitude - 16 * sign;
         let value = G_POW43[pow_index as usize] * scale;
         if magnitude != 0 {
@@ -469,12 +493,12 @@ impl<'a> HuffmanBits<'a> {
     #[inline(always)]
     fn dequantize_linbits(&mut self, mut magnitude: i32, linbits: i32, scale: f32) -> f32 {
         let value = if magnitude == 15 {
-            magnitude += (self.cache >> (32 - linbits)) as i32;
-            self.consume(linbits);
             self.refill();
+            magnitude += (self.cache >> (64 - linbits)) as i32;
+            self.consume(linbits);
             scale * pow_four_thirds(magnitude) * self.signed_unit(1.0)
         } else {
-            let sign = (self.cache >> 31) as i32;
+            let sign = (self.cache >> 63) as i32;
             let pow_index = 16 + magnitude - 16 * sign;
             G_POW43[pow_index as usize] * scale
         };
@@ -551,13 +575,15 @@ fn decode_huffman(
     };
     let mut pairs_left_in_band = 1 - big_value_pairs;
     loop {
-        let mut leaf = i32::from(count1_codebook[(bits.cache >> 28) as usize]);
+        bits.refill();
+        let mut leaf = i32::from(count1_codebook[(bits.cache >> 60) as usize]);
         if leaf & 8 == 0 {
-            let index = ((leaf >> 3) as u32).wrapping_add(bits.cache << 4 >> (32 - (leaf & 3)));
+            let index = ((leaf >> 3) as u32)
+                .wrapping_add(((bits.cache << 4) >> (64 - (leaf & 3))) as u32);
             leaf = i32::from(count1_codebook[index as usize]);
         }
         bits.consume(leaf & 7);
-        if bits.next as i32 * 8 - 24 + bits.shift > layer3gr_limit || dst_index + 3 >= dst.len() {
+        if bits.bit_pos() > layer3gr_limit || dst_index + 3 >= dst.len() {
             break;
         }
 
@@ -1093,8 +1119,215 @@ fn decode_granule(
         change_subband_sign(&mut s.grbuf[ch]);
     }
 }
+#[allow(clippy::excessive_precision)]
 fn synthesis_dct(grbuf: &mut [f32; 576], n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and `grbuf` has 576 elements
+        // (`n <= 18`, so `k + 3 + 31 * 18 < 576`).
+        let done = unsafe { synthesis_dct_neon(grbuf, n) };
+        if done < n {
+            synthesis_dct_scalar(grbuf, done, n);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime check guarantees AVX2 support and `n <= 18`.
+        let done = unsafe { synthesis_dct_avx2(grbuf, n) };
+        if done < n {
+            synthesis_dct_scalar(grbuf, done, n);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     synthesis_dct_scalar(grbuf, 0, n);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::excessive_precision)]
+unsafe fn synthesis_dct_neon(grbuf: &mut [f32; 576], n: usize) -> usize {
+    use core::arch::aarch64::*;
+    let ptr = grbuf.as_mut_ptr();
+    let c_sqrt2_2 = vdupq_n_f32(0.70710677f32);
+    let c_tan_pi8 = vdupq_n_f32(0.198912367f32);
+    let c_sin_pi8 = vdupq_n_f32(0.382683432f32);
+    let c1 = vdupq_n_f32(0.50979561f32);
+    let c2 = vdupq_n_f32(0.54119611f32);
+    let c3 = vdupq_n_f32(0.60134488f32);
+    let c5 = vdupq_n_f32(0.89997619f32);
+    let c6 = vdupq_n_f32(1.30656302f32);
+    let c7 = vdupq_n_f32(2.56291556f32);
+
+    let mut k = 0usize;
+    while k + 4 <= n {
+        let mut t = [[vdupq_n_f32(0.0); 8]; 4];
+        for i in 0..8 {
+            let x0 = unsafe { vld1q_f32(ptr.add(k + i * 18)) };
+            let x1 = unsafe { vld1q_f32(ptr.add(k + (15 - i) * 18)) };
+            let x2 = unsafe { vld1q_f32(ptr.add(k + (16 + i) * 18)) };
+            let x3 = unsafe { vld1q_f32(ptr.add(k + (31 - i) * 18)) };
+            let t0 = vaddq_f32(x0, x3);
+            let t1 = vaddq_f32(x1, x2);
+            let t2 = vmulq_n_f32(vsubq_f32(x1, x2), MP3D_DCT_II_G_SEC[3 * i]);
+            let t3 = vmulq_n_f32(vsubq_f32(x0, x3), MP3D_DCT_II_G_SEC[3 * i + 1]);
+            let sec2 = MP3D_DCT_II_G_SEC[3 * i + 2];
+            t[0][i] = vaddq_f32(t0, t1);
+            t[1][i] = vmulq_n_f32(vsubq_f32(t0, t1), sec2);
+            t[2][i] = vaddq_f32(t3, t2);
+            t[3][i] = vmulq_n_f32(vsubq_f32(t3, t2), sec2);
+        }
+        for x in &mut t {
+            let mut x0_0 = x[0];
+            let mut x1_0 = x[1];
+            let mut x2_0 = x[2];
+            let mut x3_0 = x[3];
+            let mut x4 = x[4];
+            let mut x5 = x[5];
+            let mut x6 = x[6];
+            let mut x7 = x[7];
+            let mut xt = vsubq_f32(x0_0, x7);
+            x0_0 = vaddq_f32(x0_0, x7);
+            x7 = vsubq_f32(x1_0, x6);
+            x1_0 = vaddq_f32(x1_0, x6);
+            x6 = vsubq_f32(x2_0, x5);
+            x2_0 = vaddq_f32(x2_0, x5);
+            x5 = vsubq_f32(x3_0, x4);
+            x3_0 = vaddq_f32(x3_0, x4);
+            x4 = vsubq_f32(x0_0, x3_0);
+            x0_0 = vaddq_f32(x0_0, x3_0);
+            x3_0 = vsubq_f32(x1_0, x2_0);
+            x1_0 = vaddq_f32(x1_0, x2_0);
+            x[0] = vaddq_f32(x0_0, x1_0);
+            x[4] = vmulq_f32(vsubq_f32(x0_0, x1_0), c_sqrt2_2);
+            x5 = vaddq_f32(x5, x6);
+            x6 = vmulq_f32(vaddq_f32(x6, x7), c_sqrt2_2);
+            x7 = vaddq_f32(x7, xt);
+            x3_0 = vmulq_f32(vaddq_f32(x3_0, x4), c_sqrt2_2);
+            x5 = vfmsq_f32(x5, x7, c_tan_pi8);
+            x7 = vfmaq_f32(x7, x5, c_sin_pi8);
+            x5 = vfmsq_f32(x5, x7, c_tan_pi8);
+            x0_0 = vsubq_f32(xt, x6);
+            xt = vaddq_f32(xt, x6);
+            x[1] = vmulq_f32(vaddq_f32(xt, x7), c1);
+            x[2] = vmulq_f32(vaddq_f32(x4, x3_0), c2);
+            x[3] = vmulq_f32(vsubq_f32(x0_0, x5), c3);
+            x[5] = vmulq_f32(vaddq_f32(x0_0, x5), c5);
+            x[6] = vmulq_f32(vsubq_f32(x4, x3_0), c6);
+            x[7] = vmulq_f32(vsubq_f32(xt, x7), c7);
+        }
+        let mut y = k;
+        for i in 0..7 {
+            let t3_pair = vaddq_f32(t[3][i], t[3][i + 1]);
+            unsafe {
+                vst1q_f32(ptr.add(y), t[0][i]);
+                vst1q_f32(ptr.add(y + 18), vaddq_f32(t[2][i], t3_pair));
+                vst1q_f32(ptr.add(y + 36), vaddq_f32(t[1][i], t[1][i + 1]));
+                vst1q_f32(ptr.add(y + 54), vaddq_f32(t[2][i + 1], t3_pair));
+            }
+            y += 72;
+        }
+        unsafe {
+            vst1q_f32(ptr.add(y), t[0][7]);
+            vst1q_f32(ptr.add(y + 18), vaddq_f32(t[2][7], t[3][7]));
+            vst1q_f32(ptr.add(y + 36), t[1][7]);
+            vst1q_f32(ptr.add(y + 54), t[3][7]);
+        }
+        k += 4;
+    }
+    k
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::excessive_precision)]
+unsafe fn synthesis_dct_avx2(grbuf: &mut [f32; 576], n: usize) -> usize {
+    use core::arch::x86_64::*;
+    let ptr = grbuf.as_mut_ptr();
+    let c_sqrt2_2 = _mm256_set1_ps(0.70710677f32);
+    let c_tan_pi8 = _mm256_set1_ps(0.198912367f32);
+    let c_sin_pi8 = _mm256_set1_ps(0.382683432f32);
+    let c1 = _mm256_set1_ps(0.50979561f32);
+    let c2 = _mm256_set1_ps(0.54119611f32);
+    let c3 = _mm256_set1_ps(0.60134488f32);
+    let c5 = _mm256_set1_ps(0.89997619f32);
+    let c6 = _mm256_set1_ps(1.30656302f32);
+    let c7 = _mm256_set1_ps(2.56291556f32);
+
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let mut t = [[_mm256_setzero_ps(); 8]; 4];
+        for i in 0..8 {
+            let x0 = _mm256_loadu_ps(ptr.add(k + i * 18));
+            let x1 = _mm256_loadu_ps(ptr.add(k + (15 - i) * 18));
+            let x2 = _mm256_loadu_ps(ptr.add(k + (16 + i) * 18));
+            let x3 = _mm256_loadu_ps(ptr.add(k + (31 - i) * 18));
+            let t0 = _mm256_add_ps(x0, x3);
+            let t1 = _mm256_add_ps(x1, x2);
+            let t2 = _mm256_mul_ps(_mm256_sub_ps(x1, x2), _mm256_set1_ps(MP3D_DCT_II_G_SEC[3 * i]));
+            let t3 = _mm256_mul_ps(_mm256_sub_ps(x0, x3), _mm256_set1_ps(MP3D_DCT_II_G_SEC[3 * i + 1]));
+            let sec2 = _mm256_set1_ps(MP3D_DCT_II_G_SEC[3 * i + 2]);
+            t[0][i] = _mm256_add_ps(t0, t1);
+            t[1][i] = _mm256_mul_ps(_mm256_sub_ps(t0, t1), sec2);
+            t[2][i] = _mm256_add_ps(t3, t2);
+            t[3][i] = _mm256_mul_ps(_mm256_sub_ps(t3, t2), sec2);
+        }
+        for x in &mut t {
+            let mut x0_0 = x[0];
+            let mut x1_0 = x[1];
+            let mut x2_0 = x[2];
+            let mut x3_0 = x[3];
+            let mut x4 = x[4];
+            let mut x5 = x[5];
+            let mut x6 = x[6];
+            let mut x7 = x[7];
+            let mut xt = _mm256_sub_ps(x0_0, x7);
+            x0_0 = _mm256_add_ps(x0_0, x7);
+            x7 = _mm256_sub_ps(x1_0, x6);
+            x1_0 = _mm256_add_ps(x1_0, x6);
+            x6 = _mm256_sub_ps(x2_0, x5);
+            x2_0 = _mm256_add_ps(x2_0, x5);
+            x5 = _mm256_sub_ps(x3_0, x4);
+            x3_0 = _mm256_add_ps(x3_0, x4);
+            x4 = _mm256_sub_ps(x0_0, x3_0);
+            x0_0 = _mm256_add_ps(x0_0, x3_0);
+            x3_0 = _mm256_sub_ps(x1_0, x2_0);
+            x1_0 = _mm256_add_ps(x1_0, x2_0);
+            x[0] = _mm256_add_ps(x0_0, x1_0);
+            x[4] = _mm256_mul_ps(_mm256_sub_ps(x0_0, x1_0), c_sqrt2_2);
+            x5 = _mm256_add_ps(x5, x6);
+            x6 = _mm256_mul_ps(_mm256_add_ps(x6, x7), c_sqrt2_2);
+            x7 = _mm256_add_ps(x7, xt);
+            x3_0 = _mm256_mul_ps(_mm256_add_ps(x3_0, x4), c_sqrt2_2);
+            x5 = _mm256_sub_ps(x5, _mm256_mul_ps(x7, c_tan_pi8));
+            x7 = _mm256_add_ps(x7, _mm256_mul_ps(x5, c_sin_pi8));
+            x5 = _mm256_sub_ps(x5, _mm256_mul_ps(x7, c_tan_pi8));
+            x0_0 = _mm256_sub_ps(xt, x6);
+            xt = _mm256_add_ps(xt, x6);
+            x[1] = _mm256_mul_ps(_mm256_add_ps(xt, x7), c1);
+            x[2] = _mm256_mul_ps(_mm256_add_ps(x4, x3_0), c2);
+            x[3] = _mm256_mul_ps(_mm256_sub_ps(x0_0, x5), c3);
+            x[5] = _mm256_mul_ps(_mm256_add_ps(x0_0, x5), c5);
+            x[6] = _mm256_mul_ps(_mm256_sub_ps(x4, x3_0), c6);
+            x[7] = _mm256_mul_ps(_mm256_sub_ps(xt, x7), c7);
+        }
+        let mut y = k;
+        for i in 0..7 {
+            let t3_pair = _mm256_add_ps(t[3][i], t[3][i + 1]);
+            _mm256_storeu_ps(ptr.add(y), t[0][i]);
+            _mm256_storeu_ps(ptr.add(y + 18), _mm256_add_ps(t[2][i], t3_pair));
+            _mm256_storeu_ps(ptr.add(y + 36), _mm256_add_ps(t[1][i], t[1][i + 1]));
+            _mm256_storeu_ps(ptr.add(y + 54), _mm256_add_ps(t[2][i + 1], t3_pair));
+            y += 72;
+        }
+        _mm256_storeu_ps(ptr.add(y), t[0][7]);
+        _mm256_storeu_ps(ptr.add(y + 18), _mm256_add_ps(t[2][7], t[3][7]));
+        _mm256_storeu_ps(ptr.add(y + 36), t[1][7]);
+        _mm256_storeu_ps(ptr.add(y + 54), t[3][7]);
+        k += 8;
+    }
+    k
 }
 
 #[allow(clippy::excessive_precision)]
