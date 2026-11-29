@@ -1,5 +1,14 @@
 use crate::celt::kiss_fft::{opus_fft, KissFftCpx, KissFftState};
 use crate::celt::mathops::fast_atan2f;
+use std::sync::LazyLock;
+
+static ANALYSIS_WINDOW: LazyLock<[f32; 240]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let phase = 0.5 * core::f32::consts::PI * (i as f32 + 1.0) / 240.0;
+        let s = phase.sin();
+        s * s
+    })
+});
 
 const NB_FRAMES: usize = 8;
 const NB_TBANDS: usize = 18;
@@ -97,6 +106,33 @@ impl TonalityAnalysisState {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.angle.fill(0.0);
+        self.d_angle.fill(0.0);
+        self.d2_angle.fill(0.0);
+        self.inmem.fill(0.0);
+        self.mem_fill = 0;
+        self.prev_band_tonality.fill(0.0);
+        self.prev_tonality = 0.0;
+        self.low_e.fill(0.0);
+        self.high_e.fill(0.0);
+        self.mean_e.fill(0.0);
+        self.prev_bandwidth = 0;
+        for row in &mut self.energy {
+            row.fill(0.0);
+        }
+        self.energy_count = 0;
+        self.count = 0;
+        self.analysis_offset = 0;
+        self.write_pos = 0;
+        self.read_pos = 0;
+        self.read_subframe = 0;
+        self.hp_ener_accum = 0.0;
+        self.initialized = false;
+        self.downmix_state = [0.0; 3];
+        self.info.fill(AnalysisInfo::default());
+    }
+
     pub(crate) fn run(&mut self, pcm: &[f32], frame_size: usize, channels: usize) -> AnalysisInfo {
         let analysis_frame_size = frame_size & !1;
         if analysis_frame_size > self.analysis_offset {
@@ -112,12 +148,6 @@ impl TonalityAnalysisState {
         }
 
         self.get_info(frame_size)
-    }
-
-    fn analysis_window(i: usize) -> f32 {
-        let phase = 0.5 * core::f32::consts::PI * (i as f32 + 1.0) / 240.0;
-        let s = phase.sin();
-        s * s
     }
 
     fn half_log2_energy(energy: f32) -> f32 {
@@ -242,22 +272,18 @@ impl TonalityAnalysisState {
         let write_pos = self.write_pos;
         self.write_pos = (self.write_pos + 1) % DETECT_SIZE;
 
-        if self.inmem.iter().all(|sample| *sample == 0.0) {
-            let prev_pos = (self.write_pos + DETECT_SIZE - 2) % DETECT_SIZE;
-            self.info[write_pos] = self.info[prev_pos];
-            return;
-        }
-
-        scratch.fft_input.resize(480, KissFftCpx::default());
-        scratch.fft_input[..480].fill(KissFftCpx::default());
-        scratch.fft_output.resize(480, KissFftCpx::default());
-        scratch.fft_output[..480].fill(KissFftCpx::default());
-        for i in 0..240 {
-            let w = Self::analysis_window(i);
-            scratch.fft_input[i].r = w * self.inmem[i];
-            scratch.fft_input[i].i = w * self.inmem[240 + i];
-            scratch.fft_input[480 - i - 1].r = w * self.inmem[480 - i - 1];
-            scratch.fft_input[480 - i - 1].i = w * self.inmem[720 - i - 1];
+        let all_zero = self.inmem.iter().all(|sample| *sample == 0.0);
+        if !all_zero {
+            scratch.fft_input.resize(480, KissFftCpx::default());
+            scratch.fft_output.resize(480, KissFftCpx::default());
+            let window = &*ANALYSIS_WINDOW;
+            for i in 0..240 {
+                let w = window[i];
+                scratch.fft_input[i].r = w * self.inmem[i];
+                scratch.fft_input[i].i = w * self.inmem[240 + i];
+                scratch.fft_input[480 - i - 1].r = w * self.inmem[480 - i - 1];
+                scratch.fft_input[480 - i - 1].i = w * self.inmem[720 - i - 1];
+            }
         }
 
         self.inmem
@@ -274,6 +300,12 @@ impl TonalityAnalysisState {
         );
         self.inmem[240..240 + remaining].copy_from_slice(&scratch.resampled);
         self.mem_fill = 240 + remaining;
+
+        if all_zero {
+            let prev_pos = (self.write_pos + DETECT_SIZE - 2) % DETECT_SIZE;
+            self.info[write_pos] = self.info[prev_pos];
+            return;
+        }
 
         opus_fft(&self.fft, &scratch.fft_input, &mut scratch.fft_output);
 
@@ -567,5 +599,45 @@ impl TonalityAnalysisState {
         info.tonality = (tonality_avg / tonality_count as f32).max(tonality_max - 0.2);
 
         info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_frame_advances_inmem_and_preserves_alignment() {
+        let mut state = TonalityAnalysisState::new();
+        let silence = vec![0.0f32; 960 * 2];
+        // Feed several silent 20 ms stereo frames, then a 440 Hz tone.
+        for _ in 0..3 {
+            state.run(&silence, 960, 2);
+            assert!(state.mem_fill <= ANALYSIS_BUF_SIZE);
+        }
+        assert_eq!(state.mem_fill, 240);
+
+        let tone: Vec<f32> = (0..960)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * core::f32::consts::TAU / 48_000.0).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let mut info = AnalysisInfo::default();
+        for _ in 0..3 {
+            info = state.run(&tone, 960, 2);
+        }
+        assert!(info.valid);
+        assert!(info.tonality > 0.0);
+
+        // Reset matches a fresh state.
+        state.reset();
+        let mut fresh = TonalityAnalysisState::new();
+        let a = state.run(&tone, 960, 2);
+        let b = fresh.run(&tone, 960, 2);
+        assert_eq!(a.valid, b.valid);
+        assert_eq!(a.tonality.to_bits(), b.tonality.to_bits());
+        assert_eq!(a.activity.to_bits(), b.activity.to_bits());
+        assert_eq!(a.bandwidth, b.bandwidth);
     }
 }

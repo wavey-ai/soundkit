@@ -18,9 +18,7 @@ pub struct KissFftState {
     /// Use libopus trunk's association of the radix-5 butterfly sums. Set
     /// for the exact (libopus-arithmetic) tables, inherited by shifted FFTs.
     trunk_order: bool,
-    #[cfg(target_arch = "aarch64")]
-    radix5_twiddles: Vec<KissFftCpx>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
     stage_twiddles: Vec<Vec<KissFftCpx>>,
 }
 
@@ -76,9 +74,7 @@ impl KissFftState {
         let mut bitrev = vec![0usize; nfft];
         compute_bitrev_table(0, &mut bitrev, 0, 1, 1, &factors);
         let bitrev = InRangeIndices::new(bitrev, nfft)?;
-        #[cfg(target_arch = "aarch64")]
-        let radix5_twiddles = pack_first_radix5_twiddles(&factors, shift, &twiddles);
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
         let stage_twiddles = pack_stage_twiddles(&factors, shift, &twiddles);
 
         Some(Self {
@@ -89,9 +85,7 @@ impl KissFftState {
             bitrev,
             twiddles,
             trunk_order,
-            #[cfg(target_arch = "aarch64")]
-            radix5_twiddles,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
             stage_twiddles,
         })
     }
@@ -113,34 +107,11 @@ impl KissFftState {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn pack_first_radix5_twiddles(
-    factors: &[i16; 2 * MAX_FACTORS],
-    shift: i32,
-    twiddles: &[KissFftCpx],
-) -> Vec<KissFftCpx> {
-    if factors[0] != 5 {
-        return Vec::new();
-    }
-    let m = factors[1] as usize;
-    if m == 0 || m % 4 != 0 {
-        return Vec::new();
-    }
-    let stride = 1usize << shift.max(0) as usize;
-    let mut packed = Vec::with_capacity(4 * m);
-    for factor in 1..=4 {
-        for u in 0..m {
-            packed.push(twiddles[factor * u * stride]);
-        }
-    }
-    packed
-}
-
 /// Packs the twiddles of each radix-3, radix-4, and radix-5 stage with a
 /// multiple-of-four `m` into contiguous blocks, one block of `m` values per
-/// twiddle power. The SIMD128 butterflies then load four twiddles at once.
+/// twiddle power. The SIMD butterflies then load four twiddles at once.
 /// Other stages get an empty block list.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
 fn pack_stage_twiddles(
     factors: &[i16; 2 * MAX_FACTORS],
     shift: i32,
@@ -320,6 +291,10 @@ fn kf_bfly2(fout: &mut [KissFftCpx], m: usize, n: usize) {
         crate::kernels::fft_radix2_m4(fout, n);
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if m == 4 && crate::kernels::fft_radix2_m4_neon(fout, n) {
+        return;
+    }
     if m == 1 {
         for [left, right] in fout[..2 * n].as_chunks_mut::<2>().0 {
             let delta = c_sub(*left, *right);
@@ -366,12 +341,24 @@ fn kf_bfly4(
     {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_arch = "aarch64")]
+    if m > 1
+        && simd_stage(fout, st, stage, 4, m, n, mm, |block, packed| {
+            crate::kernels::fft_radix4_neon(block, packed, m)
+        })
+    {
+        return;
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "aarch64")))]
     let _ = stage;
 
     #[cfg(target_arch = "wasm32")]
     if m == 1 {
         crate::kernels::fft_radix4_m1(fout, n);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if m == 1 && crate::kernels::fft_radix4_m1_neon(fout, n) {
         return;
     }
     if m == 1 {
@@ -431,7 +418,13 @@ fn kf_bfly3(
     }) {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_arch = "aarch64")]
+    if simd_stage(fout, st, stage, 3, m, n, mm, |block, packed| {
+        crate::kernels::fft_radix3_neon(block, packed, epi3.i, m)
+    }) {
+        return;
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "aarch64")))]
     let _ = stage;
 
     let block_size = 3 * m;
@@ -468,9 +461,19 @@ fn kf_bfly5_trunk(
     m: usize,
     n: usize,
     mm: usize,
+    stage: usize,
     ya: KissFftCpx,
     yb: KissFftCpx,
 ) {
+    #[cfg(target_arch = "aarch64")]
+    if simd_stage(fout, st, stage, 5, m, n, mm, |block, packed| {
+        crate::kernels::fft_radix5_trunk_neon(block, packed, ya, yb, m)
+    }) {
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = stage;
+
     for i in 0..n {
         let base = i * mm;
         for u in 0..m {
@@ -525,7 +528,7 @@ fn kf_bfly5(
     let yb = st.twiddles[fstride * 2 * m];
 
     if st.trunk_order {
-        kf_bfly5_trunk(fout, fstride, st, m, n, mm, ya, yb);
+        kf_bfly5_trunk(fout, fstride, st, m, n, mm, stage, ya, yb);
         return;
     }
 
@@ -535,13 +538,14 @@ fn kf_bfly5(
     }) {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = stage;
-
     #[cfg(target_arch = "aarch64")]
-    if n == 1 && crate::kernels::fft_radix5_neon(fout, &st.radix5_twiddles, ya, yb, m) {
+    if simd_stage(fout, st, stage, 5, m, n, mm, |block, packed| {
+        crate::kernels::fft_radix5_neon(block, packed, ya, yb, m)
+    }) {
         return;
     }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "aarch64")))]
+    let _ = stage;
 
     for i in 0..n {
         let base = i * mm;
@@ -595,10 +599,10 @@ fn kf_bfly5(
     }
 }
 
-/// Runs a SIMD128 butterfly on each of the `n` blocks of one stage. Returns
+/// Runs a SIMD butterfly on each of the `n` blocks of one stage. Returns
 /// `false`, before it changes any value, when the stage has no packed
 /// twiddles or a block does not fit.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 fn simd_stage(
     fout: &mut [KissFftCpx],

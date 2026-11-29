@@ -1234,6 +1234,7 @@ pub fn encode_spectral_frame_with_scratch(
         seed,
         scratch,
         Vec::new(),
+        0,
         true,
     )
 }
@@ -1252,6 +1253,7 @@ pub(crate) fn encode_spectral_frame_reusing_buffer(
     seed: &mut u32,
     scratch: &mut CeltFrameEncodeScratch,
     packet_buffer: Vec<u8>,
+    prefix_bytes: usize,
 ) -> Result<CeltFrameEncodeResult> {
     encode_spectral_frame_with_scratch_inner(
         mode,
@@ -1266,6 +1268,7 @@ pub(crate) fn encode_spectral_frame_reusing_buffer(
         seed,
         scratch,
         packet_buffer,
+        prefix_bytes,
         false,
     )
 }
@@ -1284,6 +1287,7 @@ fn encode_spectral_frame_with_scratch_inner(
     seed: &mut u32,
     scratch: &mut CeltFrameEncodeScratch,
     packet_buffer: Vec<u8>,
+    prefix_bytes: usize,
     export_details: bool,
 ) -> Result<CeltFrameEncodeResult> {
     let n = validate_spectral_args(
@@ -1310,7 +1314,8 @@ fn encode_spectral_frame_with_scratch_inner(
         )
     };
     let eff_end = config.end.min(mode.eff_ebands);
-    let mut enc = RangeEncoder::with_buffer(config.packet_bytes, 1, packet_buffer);
+    let mut enc =
+        RangeEncoder::with_buffer_and_prefix(config.packet_bytes, prefix_bytes, 0, packet_buffer);
     let silence = config.silence;
     if enc.tell() == 1 && enc.tell() < total_bits {
         enc.encode_bit_logp(silence, 15);

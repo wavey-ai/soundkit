@@ -164,12 +164,20 @@ const WINDOW_120: [f32; 120] = [
     1.0000000,
 ];
 
+const PULSE_LUT_STRIDE: usize = 257;
+
 #[derive(Clone, Debug)]
 pub struct PulseCache {
     pub size: usize,
     pub index: Vec<i16>,
     pub bits: Vec<u8>,
     pub caps: Vec<u8>,
+    /// Precomputed O(1) offset into `bits_to_pulses` for each `(lm + 1, band)`
+    /// slot, replacing the 6-step serial binary search in `bits2pulses_signed`.
+    bits_to_pulses_offset: Vec<usize>,
+    /// Flat `[row * 257 + bits.clamp(0, 256)] -> pseudo_pulses` lookup table
+    /// (~7 KB for standard 48 kHz), built once per shared `CeltMode`.
+    bits_to_pulses: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +316,8 @@ impl CeltMode {
                 index: Vec::new(),
                 bits: Vec::new(),
                 caps: Vec::new(),
+                bits_to_pulses_offset: Vec::new(),
+                bits_to_pulses: Vec::new(),
             },
             static_tables,
             exact_math,
@@ -608,6 +618,8 @@ pub fn compute_pulse_cache(mode: &CeltMode, lm: usize) -> PulseCache {
     }
 
     let mut bits = vec![0u8; curr];
+    let mut entry_lut_offset = vec![0usize; curr];
+    let mut bits_to_pulses = Vec::with_capacity(entries.len() * PULSE_LUT_STRIDE);
     for (n, k, entry_i) in entries {
         let mut tmp = vec![0i16; CELT_MAX_PULSES + 1];
         get_required_bits(&mut tmp, n, get_pulses(k), BITRES);
@@ -615,7 +627,24 @@ pub fn compute_pulse_cache(mode: &CeltMode, lm: usize) -> PulseCache {
         for j in 1..=k {
             bits[entry_i + j] = (tmp[get_pulses(j)] - 1) as u8;
         }
+        entry_lut_offset[entry_i] = bits_to_pulses.len();
+        let cache_slice = &bits[entry_i..=entry_i + k];
+        for b in 0..PULSE_LUT_STRIDE as i32 {
+            let pulses = crate::kernels::pulse_cache_bits_to_pulses(cache_slice, b)
+                .expect("CELT pulse cache must contain its declared index range");
+            bits_to_pulses.push(pulses as u8);
+        }
     }
+    let bits_to_pulses_offset = cindex
+        .iter()
+        .map(|&idx| {
+            if idx >= 0 {
+                entry_lut_offset[idx as usize]
+            } else {
+                usize::MAX
+            }
+        })
+        .collect();
 
     let mut caps = Vec::with_capacity((lm + 1) * 2 * mode.nb_ebands);
     for i in 0..=lm {
@@ -691,24 +720,30 @@ pub fn compute_pulse_cache(mode: &CeltMode, lm: usize) -> PulseCache {
         index: cindex,
         bits,
         caps,
+        bits_to_pulses_offset,
+        bits_to_pulses,
     }
 }
 
+#[inline]
 pub fn bits2pulses(mode: &CeltMode, band: usize, lm: usize, bits: i32) -> usize {
     bits2pulses_signed(mode, band, lm as isize, bits)
 }
 
+#[inline]
 pub fn bits2pulses_signed(mode: &CeltMode, band: usize, lm: isize, bits: i32) -> usize {
-    let lm = (lm + 1) as usize;
-    let cache = &mode.cache.bits[mode.cache.index[lm * mode.nb_ebands + band] as usize..];
-    crate::kernels::pulse_cache_bits_to_pulses(cache, bits)
-        .expect("CELT pulse cache must contain its declared index range")
+    let slot = (lm + 1) as usize * mode.nb_ebands + band;
+    let base = mode.cache.bits_to_pulses_offset[slot];
+    let clamped = bits.clamp(0, (PULSE_LUT_STRIDE - 1) as i32) as usize;
+    usize::from(mode.cache.bits_to_pulses[base + clamped])
 }
 
+#[inline]
 pub fn pulses2bits(mode: &CeltMode, band: usize, lm: usize, pulses: usize) -> i32 {
     pulses2bits_signed(mode, band, lm as isize, pulses)
 }
 
+#[inline]
 pub fn pulses2bits_signed(mode: &CeltMode, band: usize, lm: isize, pulses: usize) -> i32 {
     if pulses == 0 {
         return 0;

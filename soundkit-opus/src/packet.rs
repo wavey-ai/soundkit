@@ -133,7 +133,7 @@ pub(crate) fn is_celt_only(toc: u8) -> bool {
 }
 
 pub(crate) fn parse_packet_slice(data: &[u8], self_delimited: bool) -> Result<ParsedPacket> {
-    if data.is_empty() {
+    if data.is_empty() || data.len() > i32::MAX as usize {
         return Err(Error::InvalidPacket);
     }
     let mut offset = 0usize;
@@ -193,6 +193,9 @@ pub(crate) fn parse_packet_slice(data: &[u8], self_delimited: bool) -> Result<Pa
                     offset += 1;
                     remaining -= 1;
                     let tmp = if p == 255 { 254 } else { p };
+                    if tmp > remaining {
+                        return Err(Error::InvalidPacket);
+                    }
                     remaining -= tmp;
                     pad += tmp;
                     if p != 255 {

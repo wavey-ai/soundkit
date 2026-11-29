@@ -189,78 +189,85 @@ pub fn op_pvq_search_with_scratch(
     let y = &mut y_scratch[..n];
     let signx = &mut signx_scratch[..n];
 
-    for j in 0..n {
-        signx[j] = u8::from(x[j] < 0.0);
-        x[j] = x[j].abs();
-        iy[j] = 0;
-        y[j] = 0.0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        return crate::kernels::pvq_search_full_neon(x, iy, y, signx, n, k);
     }
 
-    let mut xy = 0.0f32;
-    let mut yy = 0.0f32;
-    let mut pulses_left = k as i32;
-
-    if k > (n >> 1) {
-        let mut sum = 0.0f32;
-        for value in x.iter().take(n) {
-            sum += *value;
-        }
-
-        if !(sum > 1e-15 && sum < 64.0) {
-            x[0] = 1.0;
-            for value in x.iter_mut().take(n).skip(1) {
-                *value = 0.0;
-            }
-            sum = 1.0;
-        }
-
-        let rcp = (k as f32 + 0.8) / sum;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
         for j in 0..n {
-            let projected = rcp * x[j];
-            debug_assert!(projected.is_finite() && projected >= 0.0);
-            // `x` is finite and nonnegative after the guard above, and `rcp`
-            // is positive. Truncation toward zero therefore equals `floor`.
-            iy[j] = projected as i32;
-            y[j] = iy[j] as f32;
-            yy += y[j] * y[j];
-            xy += x[j] * y[j];
-            y[j] *= 2.0;
-            pulses_left -= iy[j];
+            signx[j] = u8::from(x[j] < 0.0);
+            x[j] = x[j].abs();
         }
-    }
-    debug_assert!(pulses_left >= 0);
 
-    if pulses_left > n as i32 + 3 {
-        let tmp = pulses_left as f32;
-        yy += tmp * tmp;
-        yy += tmp * y[0];
-        iy[0] += pulses_left;
-        pulses_left = 0;
-    }
+        let mut xy = 0.0f32;
+        let mut yy = 0.0f32;
+        let mut pulses_left = k as i32;
 
-    for _ in 0..pulses_left {
-        yy += 1.0;
+        if k > (n >> 1) {
+            let mut sum = 0.0f32;
+            for value in x.iter().take(n) {
+                sum += *value;
+            }
 
-        #[cfg(target_arch = "x86_64")]
-        let best_id = crate::kernels::pvq_best_candidate_sse2(x, y, xy, yy, n);
+            if !(sum > 1e-15 && sum < 64.0) {
+                x[0] = 1.0;
+                for value in x.iter_mut().take(n).skip(1) {
+                    *value = 0.0;
+                }
+                sum = 1.0;
+            }
 
-        #[cfg(target_arch = "wasm32")]
-        let best_id = crate::kernels::pvq_best_candidate(x, y, xy, yy, n);
+            let rcp = (k as f32 + 0.8) / sum;
+            for j in 0..n {
+                let projected = rcp * x[j];
+                debug_assert!(projected.is_finite() && projected >= 0.0);
+                // `x` is finite and nonnegative after the guard above, and `rcp`
+                // is positive. Truncation toward zero therefore equals `floor`.
+                let q = projected as i32;
+                iy[j] = q;
+                let yf = q as f32;
+                yy += yf * yf;
+                xy += x[j] * yf;
+                y[j] = yf * 2.0;
+                pulses_left -= q;
+            }
+        } else {
+            iy[..n].fill(0);
+            y.fill(0.0);
+        }
+        debug_assert!(pulses_left >= 0);
 
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
-        let best_id = {
-            let mut best_id = 0usize;
-            let mut rxy = xy + x[0];
-            let mut ryy = yy + y[0];
-            rxy *= rxy;
-            let mut best_den = ryy;
-            let mut best_num = rxy;
+        if pulses_left > n as i32 + 3 {
+            let tmp = pulses_left as f32;
+            yy += tmp * tmp;
+            yy += tmp * y[0];
+            iy[0] += pulses_left;
+            pulses_left = 0;
+        }
 
-            // Vector scan over candidates in groups of four. Lane arithmetic
-            // matches the scalar expressions below. Consume hit lanes in
-            // ascending order to preserve the strict scalar tie-break.
-            #[cfg(not(target_arch = "aarch64"))]
-            let j = {
+        for _ in 0..pulses_left {
+            yy += 1.0;
+
+            #[cfg(target_arch = "x86_64")]
+            let best_id = crate::kernels::pvq_best_candidate_sse2(x, y, xy, yy, n);
+
+            #[cfg(target_arch = "wasm32")]
+            let best_id = crate::kernels::pvq_best_candidate(x, y, xy, yy, n);
+
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
+            let best_id = {
+                let mut best_id = 0usize;
+                let mut rxy = xy + x[0];
+                let mut ryy = yy + y[0];
+                rxy *= rxy;
+                let mut best_den = ryy;
+                let mut best_num = rxy;
+
+                // Vector scan over candidates in groups of four. Lane arithmetic
+                // matches the scalar expressions below. Consume hit lanes in
+                // ascending order to preserve the strict scalar tie-break.
                 let mut j = 1usize;
                 const LANES: usize = 4;
                 if n >= 2 * LANES {
@@ -272,8 +279,8 @@ pub fn op_pvq_search_with_scratch(
                         let num_v = xy_v + xv;
                         let num_v = num_v * num_v;
                         let den_v = yy_v + yv;
-                        let hit =
-                            (f32x4::splat(best_den) * num_v).cmp_gt(den_v * f32x4::splat(best_num));
+                        let hit = (f32x4::splat(best_den) * num_v)
+                            .cmp_gt(den_v * f32x4::splat(best_num));
                         let mut mask = hit.move_mask();
                         if mask != 0 {
                             let num_arr = num_v.to_array();
@@ -292,36 +299,33 @@ pub fn op_pvq_search_with_scratch(
                         j += LANES;
                     }
                 }
-                j
-            };
-            #[cfg(target_arch = "aarch64")]
-            let j = 1usize;
-            for j in j..n {
-                rxy = xy + x[j];
-                ryy = yy + y[j];
-                rxy *= rxy;
-                if best_den * rxy > ryy * best_num {
-                    best_den = ryy;
-                    best_num = rxy;
-                    best_id = j;
+                for j in j..n {
+                    rxy = xy + x[j];
+                    ryy = yy + y[j];
+                    rxy *= rxy;
+                    if best_den * rxy > ryy * best_num {
+                        best_den = ryy;
+                        best_num = rxy;
+                        best_id = j;
+                    }
                 }
-            }
-            best_id
-        };
+                best_id
+            };
 
-        xy += x[best_id];
-        yy += y[best_id];
-        y[best_id] += 2.0;
-        iy[best_id] += 1;
-    }
-
-    for j in 0..n {
-        if signx[j] != 0 {
-            iy[j] = -iy[j];
+            xy += x[best_id];
+            yy += y[best_id];
+            y[best_id] += 2.0;
+            iy[best_id] += 1;
         }
-    }
 
-    yy
+        for j in 0..n {
+            if signx[j] != 0 {
+                iy[j] = -iy[j];
+            }
+        }
+
+        yy
+    }
 }
 
 /// `op_pvq_search` as a default libopus build runs it: the SSE2 version on
@@ -337,8 +341,8 @@ pub fn op_pvq_search_exact(
     portable: bool,
 ) -> f32 {
     // The 48-sample mode uses these PVQ dimensions. Constant sizes let the
-    // compiler unroll the short SSE2 search and remove repeated bounds checks.
-    #[cfg(target_arch = "x86_64")]
+    // compiler unroll the short search and remove repeated bounds checks.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match n {
         2 => return op_pvq_search_exact_impl::<2>(x, iy, k, n, y_scratch, portable),
         4 => return op_pvq_search_exact_impl::<4>(x, iy, k, n, y_scratch, portable),
@@ -450,6 +454,34 @@ fn op_pvq_search_exact_impl<const N: usize>(
         iy[0] += pulses_left;
         pulses_left = 0;
     }
+    #[cfg(target_arch = "aarch64")]
+    if N == 0 || N >= 8 {
+        let (_new_xy, new_yy) =
+            crate::kernels::pvq_search_pulses_neon(x, y, iy, xy, yy, n, pulses_left);
+        yy = new_yy;
+    } else {
+        for _ in 0..pulses_left {
+            yy += 1.0;
+            let mut best_id = 0usize;
+            let mut best_num = xy + x[0];
+            best_num *= best_num;
+            let mut best_den = yy + y[0];
+            for j in 1..n {
+                let mut rxy = xy + x[j];
+                let ryy = yy + y[j];
+                rxy *= rxy;
+                let better = best_den * rxy > ryy * best_num;
+                best_den = if better { ryy } else { best_den };
+                best_num = if better { rxy } else { best_num };
+                best_id = if better { j } else { best_id };
+            }
+            xy += x[best_id];
+            yy += y[best_id];
+            y[best_id] += 2.0;
+            iy[best_id] += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for _ in 0..pulses_left {
         yy += 1.0;
         let generic_best = || {

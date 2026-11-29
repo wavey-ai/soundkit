@@ -188,13 +188,19 @@ fn quant_coarse_energy_impl(
             }
 
             if budget - tell >= 15 {
-                let pi = 2 * i.min(20);
-                qi = encode_laplace(
-                    enc,
-                    qi,
-                    (prob_model[pi] as u32) << 7,
-                    (prob_model[pi + 1] as i32) << 6,
-                );
+                let band = i.min(20);
+                if (-2..=2).contains(&qi) {
+                    let symbol = ((qi << 1) ^ -i32::from(qi < 0)) as usize;
+                    enc.encode_icdf16(symbol, &COARSE_LAPLACE_PREFIX[lm][usize::from(intra)][band], 15);
+                } else {
+                    let pi = 2 * band;
+                    qi = encode_laplace(
+                        enc,
+                        qi,
+                        (prob_model[pi] as u32) << 7,
+                        (prob_model[pi + 1] as i32) << 6,
+                    );
+                }
             } else if budget - tell >= 2 {
                 qi = qi.clamp(-1, 1);
                 let s = ((2 * qi) ^ -i32::from(qi < 0)) as usize;

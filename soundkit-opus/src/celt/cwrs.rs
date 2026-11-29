@@ -8,6 +8,7 @@
 
 use crate::celt::entropy::{RangeDecoder, RangeEncoder};
 use crate::celt::mathops::ec_ilog;
+use crate::kernels::CwrsTable;
 
 pub const MAX_PSEUDO: usize = 40;
 pub const LOG_MAX_PSEUDO: usize = 6;
@@ -21,90 +22,96 @@ const TABLE_N_MAX: usize = 176;
 /// Largest pseudo-pulse count plus one slot for `U(n, k + 1)` lookups.
 const TABLE_K_MAX: usize = 129;
 const TABLE_K_LEN: usize = TABLE_K_MAX + 1;
-const TABLE_ROWS_LEN: usize = (TABLE_N_MAX + 1) * TABLE_K_LEN;
+/// Exact total number of non-overflowing `U(n, k)` entries for `n = 0..=176`
+/// and `k <= 129` (`~8.5 KB`, L1-resident).
+const COMPACT_DATA_LEN: usize = 2043;
+const COMPACT_OFFSETS_LEN: usize = TABLE_N_MAX + 2;
 
-struct PvqRowTable {
-    /// `rows[n * TABLE_K_LEN + k]` holds `U(n, k)` with `U(n, 0) == 0` and
-    /// `U(1, k) == 1` for `k >= 1`. Row `n > 2` follows the `ncwrs_urow`
-    /// recurrence `U(n, j) = U(n-1, j) + U(n-1, j-1) + U(n, j-1)`.
-    ///
-    /// Values past the point where `U(n, k)` exceeds `u32::MAX` wrap around
-    /// and stop increasing. `strict_len[n]` is the length of the leading
-    /// strictly-increasing prefix.
-    rows: [u32; TABLE_ROWS_LEN],
-    strict_len: [usize; TABLE_N_MAX + 1],
-}
+const fn build_pvq_compact() -> CwrsTable<COMPACT_DATA_LEN, COMPACT_OFFSETS_LEN> {
+    let mut data = [0u32; COMPACT_DATA_LEN];
+    let mut offsets = [0u16; COMPACT_OFFSETS_LEN];
+    let mut cursor = 0usize;
 
-const fn build_pvq_rows() -> PvqRowTable {
-    let mut rows = [0u32; TABLE_ROWS_LEN];
-    let mut strict_len = [0usize; TABLE_N_MAX + 1];
+    // n = 0: empty
+    offsets[0] = 0;
+    offsets[1] = 0;
+
+    // n = 1: [0, 1]
+    data[cursor] = 0;
+    data[cursor + 1] = 1;
+    cursor += 2;
+    offsets[2] = cursor as u16;
+
+    // n = 2: U(2, 0) = 0, U(2, k) = 2*k - 1 for k in 1..TABLE_K_LEN
+    data[cursor] = 0;
     let mut k = 1usize;
     while k < TABLE_K_LEN {
-        rows[TABLE_K_LEN + k] = 1;
-        rows[2 * TABLE_K_LEN + k] = 2 * k as u32 - 1;
+        data[cursor + k] = 2 * k as u32 - 1;
         k += 1;
     }
-    strict_len[1] = 2;
-    strict_len[2] = TABLE_K_LEN;
+    cursor += TABLE_K_LEN;
+    offsets[3] = cursor as u16;
+
+    // n = 3..=TABLE_N_MAX: store only the strictly increasing u32 prefix of each row.
+    let mut prev_row = [0u32; TABLE_K_LEN];
+    let mut prev_len = TABLE_K_LEN;
+    k = 1;
+    while k < TABLE_K_LEN {
+        prev_row[k] = 2 * k as u32 - 1;
+        k += 1;
+    }
+
     let mut n = 3usize;
     while n <= TABLE_N_MAX {
-        let base = n * TABLE_K_LEN;
-        let prev_base = base - TABLE_K_LEN;
+        let mut cur_row = [0u32; TABLE_K_LEN];
+        cur_row[0] = 0;
+        cur_row[1] = 1;
         let mut carry = 1u32;
-        rows[base] = 0;
-        rows[base + 1] = 1;
-        let mut j = 2usize;
-        while j < TABLE_K_LEN {
-            carry = carry
-                .wrapping_add(rows[prev_base + j])
-                .wrapping_add(rows[prev_base + j - 1]);
-            rows[base + j] = carry;
-            j += 1;
-        }
         let mut len = 2usize;
-        while len < TABLE_K_LEN && rows[base + len] > rows[base + len - 1] {
+        while len < prev_len {
+            let Some(sum1) = carry.checked_add(prev_row[len]) else {
+                break;
+            };
+            let Some(next) = sum1.checked_add(prev_row[len - 1]) else {
+                break;
+            };
+            if next <= carry {
+                break;
+            }
+            carry = next;
+            cur_row[len] = carry;
             len += 1;
         }
-        strict_len[n] = len;
+        let mut j = 0usize;
+        while j < len {
+            data[cursor + j] = cur_row[j];
+            j += 1;
+        }
+        cursor += len;
+        offsets[n + 1] = cursor as u16;
+        prev_row = cur_row;
+        prev_len = len;
         n += 1;
     }
-    PvqRowTable { rows, strict_len }
+    assert!(cursor == COMPACT_DATA_LEN);
+    CwrsTable::new(data, offsets)
 }
 
-static PVQ_ROWS: PvqRowTable = build_pvq_rows();
+static PVQ_TABLE: CwrsTable<COMPACT_DATA_LEN, COMPACT_OFFSETS_LEN> = build_pvq_compact();
 
 #[inline]
-fn pvq_rows() -> &'static PvqRowTable {
-    &PVQ_ROWS
-}
-
-/// Borrow the raw table row for `dims` remaining dimensions.
-///
-/// Callers doing repeated lookups for one band should grab this once instead
-/// of going through [`table_u`] per probe.
-#[inline]
-fn pvq_row_for_dims(table: &PvqRowTable, dims: usize) -> &[u32] {
-    debug_assert!(dims <= TABLE_N_MAX);
-    &table.rows[dims * TABLE_K_LEN..(dims + 1) * TABLE_K_LEN]
-}
-
-#[inline]
-fn table_u(table: &PvqRowTable, a: usize, b: usize) -> u32 {
-    debug_assert!(a <= TABLE_N_MAX);
-    debug_assert!(b <= TABLE_K_MAX);
-    let (dims, pulses) = if a >= b { (a, b) } else { (b, a) };
-    table.rows[dims * TABLE_K_LEN + pulses]
+fn pvq_table() -> &'static CwrsTable<COMPACT_DATA_LEN, COMPACT_OFFSETS_LEN> {
+    &PVQ_TABLE
 }
 
 #[inline]
 fn table_in_range(n: usize, k: usize) -> bool {
-    n >= 2 && n <= TABLE_N_MAX && k >= 1 && k + 1 <= TABLE_K_MAX
+    pvq_table().in_range(n, k)
 }
 
 #[inline]
-fn table_v(table: &PvqRowTable, n: usize, k: usize) -> u32 {
-    debug_assert!(table_in_range(n, k));
-    table_u(table, n, k).wrapping_add(table_u(table, n, k + 1))
+fn table_v(n: usize, k: usize) -> u32 {
+    pvq_table().v(n, k)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -252,7 +259,7 @@ pub fn pvq_v(n: usize, k: usize) -> u32 {
         return 2;
     }
     if table_in_range(n, k) {
-        return table_v(pvq_rows(), n, k);
+        return table_v(n, k);
     }
     let mut u = vec![0u32; k + 2];
     ncwrs_urow(n, k, &mut u)
@@ -311,7 +318,7 @@ pub fn decode_index(n: usize, k: usize, i: u32, y: &mut [i32], u: &mut [u32]) ->
         return (k * k) as i32;
     }
 
-    if let Some(yy) = fast_decode_index(pvq_rows(), n, k, i, y) {
+    if let Some(yy) = fast_decode_index(n, k, i, y) {
         return yy;
     }
     walk_decode_index(n, k, i, y, u)
@@ -354,168 +361,14 @@ fn walk_decode_index(n: usize, mut k: usize, mut i: u32, y: &mut [i32], u: &mut 
     yy
 }
 
-/// Table-driven `decode_index` for inputs within the precomputed row range.
+/// Table-driven `decode_index` for inputs within the precomputed compact table.
 ///
-/// Mirrors the walk-based loop but reads `U(dims, pulses)` straight from the
-/// static table instead of mutating a row with `uprev`.
-fn fast_decode_index(
-    table: &PvqRowTable,
-    n: usize,
-    k_total: usize,
-    i: u32,
-    y: &mut [i32],
-) -> Option<i32> {
+/// Mirrors the walk-based loop using the validated L1-resident `U(dims, k)`
+/// table with O(1) `k <= 1` exits and branchless binary search for large `k`.
+#[inline]
+fn fast_decode_index(n: usize, k_total: usize, i: u32, y: &mut [i32]) -> Option<i32> {
     debug_assert!(y.len() >= n);
-    if !table_in_range(n, k_total) {
-        return None;
-    }
-
-    if k_total + 1 >= table.strict_len[n] {
-        return Some(table_walk_decode_index(n, k_total, i, y, &table.rows));
-    }
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
-    return crate::kernels::cwrs_decode_index_rect(&table.rows, TABLE_K_LEN, n, k_total, i, y);
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
-    {
-        let mut i = i;
-        let mut dims = n;
-        let mut k = k_total;
-        let mut pos = 0usize;
-        let mut yy = 0i32;
-        let rows = &table.rows;
-
-        // Match the non-small-footprint reference decoder's two regimes. In the
-        // common K < N case a zero coefficient needs only two adjacent table
-        // loads, and the final two dimensions have closed-form solutions. This
-        // avoids a binary search for every zero in wide, low-pulse bands.
-        while dims > 2 {
-            let base = dims * TABLE_K_LEN;
-            let row = &rows[base..base + TABLE_K_LEN];
-            if k >= dims {
-                let mut p = row[k + 1];
-                let s = if i >= p { -1 } else { 0 };
-                if s != 0 {
-                    i = i.wrapping_sub(p);
-                }
-                let k0 = k;
-                if row[dims] > i {
-                    k = dims;
-                    loop {
-                        k -= 1;
-                        p = row[k];
-                        if p <= i {
-                            break;
-                        }
-                    }
-                } else {
-                    p = row[k];
-                    while p > i {
-                        k -= 1;
-                        p = row[k];
-                    }
-                }
-                i = i.wrapping_sub(p);
-                let magnitude = (k0 - k) as i32;
-                let value = (magnitude + s) ^ s;
-                y[pos] = value;
-                yy += value * value;
-            } else {
-                let mut p = row[k];
-                let q = row[k + 1];
-                if p <= i && i < q {
-                    i = i.wrapping_sub(p);
-                    y[pos] = 0;
-                } else {
-                    let s = if i >= q { -1 } else { 0 };
-                    if s != 0 {
-                        i = i.wrapping_sub(q);
-                    }
-                    let k0 = k;
-                    loop {
-                        k -= 1;
-                        p = row[k];
-                        if p <= i {
-                            break;
-                        }
-                    }
-                    i = i.wrapping_sub(p);
-                    let magnitude = (k0 - k) as i32;
-                    let value = (magnitude + s) ^ s;
-                    y[pos] = value;
-                    yy += value * value;
-                }
-            }
-            dims -= 1;
-            pos += 1;
-        }
-
-        // Two-dimensional U() rows are linear: U(2, K) = 2*K - 1.
-        let mut p = (2 * k + 1) as u32;
-        let s = if i >= p { -1 } else { 0 };
-        if s != 0 {
-            i = i.wrapping_sub(p);
-        }
-        let k0 = k;
-        k = ((i + 1) >> 1) as usize;
-        if k != 0 {
-            p = (2 * k - 1) as u32;
-            i = i.wrapping_sub(p);
-        }
-        let magnitude = (k0 - k) as i32;
-        let value = (magnitude + s) ^ s;
-        y[pos] = value;
-        yy += value * value;
-
-        // The residual index is the sign of the final one-dimensional value.
-        let s = if i != 0 { -1 } else { 0 };
-        let value = (k as i32 + s) ^ s;
-        y[pos + 1] = value;
-        yy += value * value;
-
-        Some(yy)
-    }
-}
-
-/// Exact table analogue of [`walk_decode_index`] for wrapped U rows. Valid
-/// standard-mode allocations use the faster monotonic-row path above.
-fn table_walk_decode_index(
-    n: usize,
-    k_total: usize,
-    mut i: u32,
-    y: &mut [i32],
-    rows: &[u32],
-) -> i32 {
-    let mut k = k_total;
-    let mut yy = 0i32;
-    for pos in 0..n {
-        let dims = n - pos;
-        let row = &rows[dims * TABLE_K_LEN..(dims + 1) * TABLE_K_LEN];
-        let mut p = row[k + 1];
-        let s = if i >= p { -1 } else { 0 };
-        if s != 0 {
-            i = i.wrapping_sub(p);
-        }
-
-        let mut magnitude = k as i32;
-        p = row[k];
-        while p > i {
-            k -= 1;
-            p = row[k];
-        }
-        i = i.wrapping_sub(p);
-        magnitude -= k as i32;
-
-        let value = (magnitude + s) ^ s;
-        y[pos] = value;
-        yy += value * value;
-        if k == 0 {
-            y[pos + 1..n].fill(0);
-            break;
-        }
-    }
-    yy
+    pvq_table().decode_index(n, k_total, i, y)
 }
 
 /// Return the codebook index and codeword count for a pulse vector.
@@ -568,33 +421,11 @@ fn walk_encode_index(n: usize, k_total: usize, y: &[i32], u: &mut [u32]) -> (u32
     (i, u[k].wrapping_add(u[k + 1]))
 }
 
-/// Table-driven `encode_index` for inputs within the precomputed row range.
-///
-/// Walks the pulse vector from the last coefficient forward, adding
-/// `U(remaining dims, running sum)` plus a sign term per negative entry.
+/// Table-driven `encode_index` for inputs within the precomputed compact table.
+#[inline]
 fn fast_encode_index(n: usize, k_total: usize, y: &[i32]) -> Option<(u32, u32)> {
     debug_assert!(y.len() >= n);
-    if !table_in_range(n, k_total) {
-        return None;
-    }
-
-    let table = pvq_rows();
-    let mut idx: u32 = 0;
-    let mut sum: usize = 0;
-    for pos in (0..n).rev() {
-        let dims = n - pos;
-        let row = pvq_row_for_dims(table, dims);
-        let ay = abs_i32_to_usize(y[pos]);
-        // Pulse signs are close to random, so a branch on the sign
-        // mispredicts often. `sum + ay + 1 <= k_total + 1` stays inside the
-        // row, so the load is unconditional and the sign masks it.
-        let negative = (y[pos] >> 31) as u32;
-        idx = idx
-            .wrapping_add(row[sum])
-            .wrapping_add(row[sum + ay + 1] & negative);
-        sum += ay;
-    }
-    Some((idx, table_v(table, n, k_total)))
+    pvq_table().encode_index(n, k_total, y)
 }
 
 /// Encode a pulse vector with the CELT range encoder.
@@ -633,10 +464,9 @@ pub fn decode_pulses(y: &mut [i32], n: usize, k: usize, dec: &mut RangeDecoder<'
         return (k * k) as i32;
     }
     if table_in_range(n, k) {
-        let table = pvq_rows();
-        let nc = table_v(table, n, k);
+        let nc = table_v(n, k);
         let i = dec.decode_uint(nc);
-        if let Some(yy) = fast_decode_index(table, n, k, i, y) {
+        if let Some(yy) = fast_decode_index(n, k, i, y) {
             return yy;
         }
         debug_assert!(false, "table path must cover its own inputs");
@@ -674,10 +504,9 @@ pub fn decode_pulses_with_cache(
         return (k * k) as i32;
     }
     if table_in_range(n, k) {
-        let table = pvq_rows();
-        let nc = table_v(table, n, k);
+        let nc = table_v(n, k);
         let i = dec.decode_uint(nc);
-        if let Some(yy) = fast_decode_index(table, n, k, i, y) {
+        if let Some(yy) = fast_decode_index(n, k, i, y) {
             return yy;
         }
         debug_assert!(false, "table path must cover its own inputs");
@@ -703,17 +532,16 @@ mod pvq_table_tests {
 
     #[test]
     fn table_rows_match_walk_generated_rows() {
-        let table = pvq_rows();
+        let table = pvq_table();
         for n in sample_dims() {
             for k in sample_ks() {
+                if !table_in_range(n, k) {
+                    continue;
+                }
                 let mut u = vec![0u32; k + 2];
                 ncwrs_urow(n, k, &mut u);
                 for (j, &u_val) in u.iter().enumerate().take(k + 2) {
-                    assert_eq!(
-                        table.rows[n * TABLE_K_LEN + j],
-                        u_val,
-                        "U({n},{j}) diverges at K={k}"
-                    );
+                    assert_eq!(table.u(n, j), u_val, "U({n},{j}) diverges at K={k}");
                 }
             }
         }
@@ -753,8 +581,7 @@ mod pvq_table_tests {
                 let mut i = 0u32;
                 loop {
                     let mut y_fast = vec![0i32; n];
-                    let yy_fast =
-                        fast_decode_index(pvq_rows(), n, k, i, &mut y_fast).expect("in range");
+                    let yy_fast = fast_decode_index(n, k, i, &mut y_fast).expect("in range");
 
                     let mut y_walk = vec![0i32; n];
                     let mut u_decode = u.clone();

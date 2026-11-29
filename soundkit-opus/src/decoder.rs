@@ -8,7 +8,8 @@ use crate::celt::pitch::{comb_filter_in_place_mode, COMBFILTER_MAXPERIOD, COMBFI
 use crate::celt::refkern;
 use crate::celt::synthesis::{
     celt_synthesis_channels_into, celt_synthesis_with_overlap_into,
-    deemphasis_interleaved_f32_slice, deemphasis_interleaved_i24_into,
+    deemphasis_interleaved_f32_slice, deemphasis_interleaved_i16_into,
+    deemphasis_interleaved_i16_slice, deemphasis_interleaved_i24_into,
     deemphasis_interleaved_i24_slice, deemphasis_interleaved_into, SynthesisScratch,
 };
 use crate::celt::vq::renormalise_vector_mode;
@@ -388,13 +389,51 @@ impl Decoder {
     }
 
     fn reset_state(&mut self) {
-        let experimental_direct_cubic = self.experimental_direct_cubic;
-        let libopus_i24_range = self.libopus_i24_range;
-        let conceal_errors = self.conceal_errors;
-        *self = Self::with_mode(self.sample_rate, self.channels, self.mode, self.framing);
-        self.experimental_direct_cubic = experimental_direct_cubic;
-        self.libopus_i24_range = libopus_i24_range;
-        self.conceal_errors = conceal_errors;
+        let nb = self.mode.nb_ebands;
+        self.end = self.mode.eff_ebands;
+        self.old_band_e.resize(2 * nb, 0.0);
+        self.old_band_e.fill(0.0);
+        self.old_log_e.resize(2 * nb, ENERGY_FLOOR);
+        self.old_log_e.fill(ENERGY_FLOOR);
+        self.old_log_e2.resize(2 * nb, ENERGY_FLOOR);
+        self.old_log_e2.fill(ENERGY_FLOOR);
+        self.background_log_e.resize(2 * nb, 0.0);
+        self.background_log_e.fill(0.0);
+        self.preemph_mem.fill(0.0);
+        for channel in &mut self.overlap_mem {
+            channel.resize(self.mode.overlap, 0.0);
+            channel.fill(0.0);
+        }
+        for channel in &mut self.decode_mem {
+            channel.resize(HISTORY_STORAGE, 0.0);
+            channel.fill(0.0);
+        }
+        self.decode_head = [0; 2];
+        for channel in &mut self.synthesis_channels {
+            channel.clear();
+        }
+        self.pcm_f32_scratch.clear();
+        self.postfilter_period = 0;
+        self.postfilter_period_old = 0;
+        self.postfilter_gain = 0.0;
+        self.postfilter_gain_old = 0.0;
+        self.postfilter_tapset = 0;
+        self.postfilter_tapset_old = 0;
+        self.seed = 0;
+        self.last_frame_size = match self.framing {
+            Framing::Opus => self.mode.short_mdct_size,
+            Framing::Custom { frame_size, .. } => frame_size,
+        };
+        self.last_pitch_index = 0;
+        self.plc_decay = [0.0; 2];
+        self.loss_duration = 0;
+        self.plc_duration = 0;
+        self.last_frame_type = FrameType::None;
+        self.skip_plc = true;
+        self.prefilter_and_fold = false;
+        self.lpc = [[0.0; CELT_LPC_ORDER]; 2];
+        self.channels_mirrored = true;
+        self.energy_mirrored = self.channels == 1;
     }
 
     /// Reports whether i24 output keeps libopus's wider range; see
@@ -440,18 +479,31 @@ impl Decoder {
     }
 
     fn convert_i24_exact(&self, pcm: &mut [i32]) {
-        if !cfg!(target_arch = "x86_64") {
-            for (out, &sample) in pcm.iter_mut().zip(&self.pcm_f32_scratch) {
-                *out = Self::i24_sample(self.libopus_i24_range, sample);
-            }
-            return;
-        }
         // Clipping at an integer bound commutes with rounding to an integer.
         let (lo, hi) = if self.libopus_i24_range {
             (-16_777_216.0, 16_777_216.0)
         } else {
             (PCM_I24_MIN as f32, PCM_I24_MAX as f32)
         };
+        #[cfg(target_arch = "aarch64")]
+        {
+            let count = pcm.len().min(self.pcm_f32_scratch.len());
+            if crate::kernels::round_f32_to_i32_even(
+                &self.pcm_f32_scratch[..count],
+                &mut pcm[..count],
+                8_388_608.0,
+                lo,
+                hi,
+            ) {
+                return;
+            }
+        }
+        if !cfg!(target_arch = "x86_64") {
+            for (out, &sample) in pcm.iter_mut().zip(&self.pcm_f32_scratch) {
+                *out = Self::i24_sample(self.libopus_i24_range, sample);
+            }
+            return;
+        }
         let (input, input_tail) = self.pcm_f32_scratch.as_chunks::<8>();
         let (output, output_tail) = pcm.as_chunks_mut::<8>();
         for (out, &samples) in output.iter_mut().zip(input) {
@@ -551,14 +603,23 @@ impl Decoder {
     }
 
     fn output_i16_into(&mut self, channels: usize, pcm: &mut Vec<i16>) -> Result<usize> {
-        deemphasis_interleaved_into(
+        if self.mode.exact_math {
+            deemphasis_interleaved_into(
+                self.mode,
+                &self.synthesis_channels[..channels],
+                &mut self.preemph_mem,
+                &mut self.pcm_f32_scratch,
+            )?;
+            pcm.resize(self.pcm_f32_scratch.len(), 0);
+            self.convert_i16(pcm);
+            return Ok(pcm.len() / channels);
+        }
+        deemphasis_interleaved_i16_into(
             self.mode,
             &self.synthesis_channels[..channels],
             &mut self.preemph_mem,
-            &mut self.pcm_f32_scratch,
+            pcm,
         )?;
-        pcm.resize(self.pcm_f32_scratch.len(), 0);
-        self.convert_i16(pcm);
         Ok(pcm.len() / channels)
     }
 
@@ -592,16 +653,24 @@ impl Decoder {
         pcm: &mut [i16],
     ) -> Result<usize> {
         let channels = self.decode_channels(packet, decode_fec)?;
-        deemphasis_interleaved_into(
+        if self.mode.exact_math {
+            deemphasis_interleaved_into(
+                self.mode,
+                &self.synthesis_channels[..channels],
+                &mut self.preemph_mem,
+                &mut self.pcm_f32_scratch,
+            )?;
+            let sample_count = self.pcm_f32_scratch.len();
+            let pcm = pcm.get_mut(..sample_count).ok_or(Error::BufferTooSmall)?;
+            self.convert_i16(pcm);
+            return Ok(sample_count / channels);
+        }
+        deemphasis_interleaved_i16_slice(
             self.mode,
             &self.synthesis_channels[..channels],
             &mut self.preemph_mem,
-            &mut self.pcm_f32_scratch,
-        )?;
-        let sample_count = self.pcm_f32_scratch.len();
-        let pcm = pcm.get_mut(..sample_count).ok_or(Error::BufferTooSmall)?;
-        self.convert_i16(pcm);
-        Ok(sample_count / channels)
+            pcm,
+        )
     }
 
     /// Decodes to signed 24-bit PCM stored sign-extended in `i32` samples.

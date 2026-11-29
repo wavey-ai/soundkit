@@ -159,6 +159,16 @@ pub fn deemphasis_stereo_i24(
         return true;
     }
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        if aarch64::deemphasis_stereo_i24(input0, input1, coef, mem, output) {
+            return true;
+        }
+        // SAFETY: Validated above.
+        unsafe { deemphasis_stereo_i24_scalar(input0, input1, coef, mem, output) };
+        return true;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm32::deemphasis_stereo_i24(input0, input1, coef, mem, &mut output[..output_len]);
@@ -170,6 +180,7 @@ pub fn deemphasis_stereo_i24(
     // finite range strictly inside `i32` before `to_int_unchecked`.
     #[cfg(not(any(
         target_arch = "x86_64",
+        target_arch = "aarch64",
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -283,6 +294,7 @@ unsafe fn deemphasis_stereo_i24_sse2(
 /// The table stores one row per remaining dimension with `row_stride` values
 /// per row. The function returns `None` when the supplied ranges cannot cover
 /// every probe or when malformed table data would underflow the pulse index.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub fn cwrs_decode_index_rect(
     rows: &[u32],
@@ -426,6 +438,389 @@ unsafe fn cwrs_decode_index_rect_inner(
     Some(yy)
 }
 
+/// A validated compact ragged CWRS/PVQ `U(n, k)` table whose rows are strictly
+/// increasing and start with `U(dims, 0) == 0`.
+///
+/// Storing only the non-overflowing prefix of each row shrinks the standard
+/// 48 kHz table from ~92 KB to ~9 KB (L1-resident) and lets the inner decode
+/// and encode loops run with a single O(1) bounds check per call.
+pub struct CwrsTable<const DATA_LEN: usize, const OFFSETS_LEN: usize> {
+    data: [u32; DATA_LEN],
+    offsets: [u16; OFFSETS_LEN],
+}
+
+impl<const DATA_LEN: usize, const OFFSETS_LEN: usize> CwrsTable<DATA_LEN, OFFSETS_LEN> {
+    /// Builds and validates a compact `CwrsTable` at compile time.
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when any
+    /// offset is out of range, any row for `dims >= 3` has fewer than two
+    /// entries, fails to start with zero, fails to be strictly increasing, or
+    /// is longer than row `dims - 1`.
+    pub const fn new(data: [u32; DATA_LEN], offsets: [u16; OFFSETS_LEN]) -> Self {
+        assert!(OFFSETS_LEN >= 4);
+        assert!(offsets[0] as usize <= DATA_LEN);
+        let mut n = 0usize;
+        while n + 1 < OFFSETS_LEN {
+            let start = offsets[n] as usize;
+            let end = offsets[n + 1] as usize;
+            assert!(start <= end && end <= DATA_LEN);
+            if n >= 3 {
+                let len = end - start;
+                assert!(len >= 2);
+                assert!(data[start] == 0);
+                let mut j = 1usize;
+                while j < len {
+                    assert!(data[start + j] > data[start + j - 1]);
+                    j += 1;
+                }
+                if n > 3 {
+                    let prev_len = (offsets[n] - offsets[n - 1]) as usize;
+                    assert!(len <= prev_len);
+                }
+            }
+            n += 1;
+        }
+        Self { data, offsets }
+    }
+
+    #[inline]
+    pub const fn max_n(&self) -> usize {
+        OFFSETS_LEN - 2
+    }
+
+    #[inline]
+    pub const fn row_len(&self, n: usize) -> usize {
+        (self.offsets[n + 1] - self.offsets[n]) as usize
+    }
+
+    #[inline]
+    pub fn in_range(&self, n: usize, k: usize) -> bool {
+        n >= 2 && n <= self.max_n() && k >= 1 && k + 1 < self.row_len(n)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn u(&self, n: usize, k: usize) -> u32 {
+        let start = self.offsets[n] as usize;
+        self.data[start + k]
+    }
+
+    #[inline]
+    pub fn v(&self, n: usize, k: usize) -> u32 {
+        debug_assert!(self.in_range(n, k));
+        let start = self.offsets[n] as usize;
+        self.data[start + k].wrapping_add(self.data[start + k + 1])
+    }
+
+    /// Encodes a pulse vector `y[..n]` whose L1 norm is `k_total`.
+    #[inline]
+    pub fn encode_index(&self, n: usize, k_total: usize, y: &[i32]) -> Option<(u32, u32)> {
+        if !self.in_range(n, k_total) || y.len() < n {
+            return None;
+        }
+        let data_ptr = self.data.as_ptr();
+        let offsets_ptr = self.offsets.as_ptr();
+        let y_ptr = y.as_ptr();
+
+        // SAFETY: `self.in_range(n, k_total)` guarantees `2 <= n <= max_n()`,
+        // `k_total + 1 < row_len(n)`, and `CwrsTable::new` proved that every
+        // row `3..=n` has `row_len(dims) >= row_len(n) > k_total + 1`.
+        // `y.len() >= n` covers all `y_ptr.add(pos)` reads.
+        unsafe {
+            let last = *y_ptr.add(n - 1);
+            let mut sum = last.unsigned_abs() as usize;
+            let mut idx = u32::from(last < 0);
+
+            // `dims == 2`: `U(2, k) = 2*k - 1` for `k >= 1`, `0` for `k == 0`.
+            let second_last = *y_ptr.add(n - 2);
+            let ay2 = second_last.unsigned_abs() as usize;
+            if sum > 0 {
+                idx = idx.wrapping_add((2 * sum - 1) as u32);
+            }
+            sum += ay2;
+            let neg2 = (second_last >> 31) as u32;
+            idx = idx.wrapping_add(((2 * sum + 1) as u32) & neg2);
+
+            let mut pos = n - 2;
+            let mut dims = 2usize;
+            while pos > 0 {
+                pos -= 1;
+                dims += 1;
+                let row = data_ptr.add(*offsets_ptr.add(dims) as usize);
+                let val = *y_ptr.add(pos);
+                let ay = val.unsigned_abs() as usize;
+                let next_sum = sum + ay;
+                // Guard against invalid caller vectors whose L1 norm exceeds `k_total`.
+                if next_sum > k_total {
+                    return None;
+                }
+                let neg = (val >> 31) as u32;
+                idx = idx
+                    .wrapping_add(*row.add(sum))
+                    .wrapping_add(*row.add(next_sum + 1) & neg);
+                sum = next_sum;
+            }
+            Some((idx, self.v(n, k_total)))
+        }
+    }
+
+    /// Decodes a CWRS/PVQ index into `output[..n]` and returns `sum(y[j]^2)`.
+    #[inline]
+    pub fn decode_index(
+        &self,
+        n: usize,
+        k_total: usize,
+        mut index: u32,
+        output: &mut [i32],
+    ) -> Option<i32> {
+        if !self.in_range(n, k_total) || output.len() < n {
+            return None;
+        }
+        let data_ptr = self.data.as_ptr();
+        let offsets_ptr = self.offsets.as_ptr();
+        let output_ptr = output.as_mut_ptr();
+        let mut dims = n;
+        let mut k = k_total;
+        let mut pos = 0usize;
+        let mut yy = 0i32;
+
+        // SAFETY: `self.in_range(n, k_total)` and `CwrsTable::new` guarantee:
+        // - Every row `dims` in `3..=n` has `row_len(dims) >= row_len(n) > k_total + 1`.
+        // - Every row starts with `row[0] == 0` and is strictly increasing.
+        // - `k` starts at `k_total` and only decreases.
+        // - `output.len() >= n` covers every write at `pos < n` and tail fills.
+        unsafe {
+            if k == 1 && dims > 2 {
+                core::ptr::write_bytes(output_ptr, 0, dims);
+                let d = dims as u32;
+                if index < d {
+                    *output_ptr.add(index as usize) = 1;
+                } else {
+                    let off = (2 * d - 1).wrapping_sub(index) as usize;
+                    if off < dims {
+                        *output_ptr.add(off) = -1;
+                    }
+                }
+                return Some(1);
+            }
+
+            while dims > 2 {
+                let row = data_ptr.add(*offsets_ptr.add(dims) as usize);
+                if k >= dims {
+                    let p = *row.add(k + 1);
+                    let sign = -i32::from(index >= p);
+                    index = index.wrapping_sub(p & sign as u32);
+                    let k0 = k;
+                    let mut pk = *row.add(k);
+                    if pk > index {
+                        if k >= 4 {
+                            let r4 = *row.add(k - 4);
+                            if r4 <= index {
+                                // Answer is guaranteed in `k-4..=k-1`. Issue all 3 loads
+                                // in parallel and resolve with branchless selects (0 mispredicts).
+                                let r3 = *row.add(k - 3);
+                                let r2 = *row.add(k - 2);
+                                let r1 = *row.add(k - 1);
+                                let mut out_k = k - 4;
+                                let mut out_p = r4;
+                                if r3 <= index {
+                                    out_k = k - 3;
+                                    out_p = r3;
+                                }
+                                if r2 <= index {
+                                    out_k = k - 2;
+                                    out_p = r2;
+                                }
+                                if r1 <= index {
+                                    out_k = k - 1;
+                                    out_p = r1;
+                                }
+                                k = out_k;
+                                pk = out_p;
+                            } else {
+                                // Rare large pulse (`|y| >= 5`): branchless binary search in `0..=k-5`.
+                                let mut base = 0usize;
+                                let mut size = k - 4;
+                                while size > 1 {
+                                    let half = size >> 1;
+                                    let mid = base + half;
+                                    if *row.add(mid) <= index {
+                                        base = mid;
+                                    }
+                                    size -= half;
+                                }
+                                k = base;
+                                pk = *row.add(k);
+                            }
+                        } else {
+                            // `k` is 3 here (`dims >= 3` and `k >= dims`), so answer is in `0..=2`.
+                            let r1 = *row.add(1);
+                            let r2 = *row.add(2);
+                            let mut out_k = 0usize;
+                            let mut out_p = 0u32;
+                            if r1 <= index {
+                                out_k = 1;
+                                out_p = r1;
+                            }
+                            if r2 <= index {
+                                out_k = 2;
+                                out_p = r2;
+                            }
+                            k = out_k;
+                            pk = out_p;
+                        }
+                    }
+                    index = index.wrapping_sub(pk);
+                    let value = ((k0 - k) as i32 + sign) ^ sign;
+                    *output_ptr.add(pos) = value;
+                    yy += value * value;
+                    if k <= 1 {
+                        dims -= 1;
+                        pos += 1;
+                        if dims > 0 {
+                            core::ptr::write_bytes(output_ptr.add(pos), 0, dims);
+                            if k == 1 {
+                                let d = dims as u32;
+                                if index < d {
+                                    *output_ptr.add(pos + index as usize) = 1;
+                                } else {
+                                    let off = (2 * d - 1).wrapping_sub(index) as usize;
+                                    if off < dims {
+                                        *output_ptr.add(pos + off) = -1;
+                                    }
+                                }
+                                yy += 1;
+                            }
+                        }
+                        return Some(yy);
+                    }
+                } else {
+                    let p = *row.add(k);
+                    let q = *row.add(k + 1);
+                    if p <= index && index < q {
+                        index = index.wrapping_sub(p);
+                        *output_ptr.add(pos) = 0;
+                    } else {
+                        let sign = -i32::from(index >= q);
+                        index = index.wrapping_sub(q & sign as u32);
+                        let k0 = k;
+                        // `k >= 2` here because `k <= 1` exits immediately when reached.
+                        k -= 1;
+                        let mut pk = *row.add(k);
+                        if pk > index {
+                            if k >= 4 {
+                                let r4 = *row.add(k - 4);
+                                if r4 <= index {
+                                    let r3 = *row.add(k - 3);
+                                    let r2 = *row.add(k - 2);
+                                    let r1 = *row.add(k - 1);
+                                    let mut out_k = k - 4;
+                                    let mut out_p = r4;
+                                    if r3 <= index {
+                                        out_k = k - 3;
+                                        out_p = r3;
+                                    }
+                                    if r2 <= index {
+                                        out_k = k - 2;
+                                        out_p = r2;
+                                    }
+                                    if r1 <= index {
+                                        out_k = k - 1;
+                                        out_p = r1;
+                                    }
+                                    k = out_k;
+                                    pk = out_p;
+                                } else {
+                                    let mut base = 0usize;
+                                    let mut size = k - 4;
+                                    while size > 1 {
+                                        let half = size >> 1;
+                                        let mid = base + half;
+                                        if *row.add(mid) <= index {
+                                            base = mid;
+                                        }
+                                        size -= half;
+                                    }
+                                    k = base;
+                                    pk = *row.add(k);
+                                }
+                            } else {
+                                // `k` is in `1..=3`, answer is in `0..k`.
+                                let mut out_k = 0usize;
+                                let mut out_p = 0u32;
+                                if k >= 2 {
+                                    let r1 = *row.add(1);
+                                    if r1 <= index {
+                                        out_k = 1;
+                                        out_p = r1;
+                                    }
+                                    if k >= 3 {
+                                        let r2 = *row.add(2);
+                                        if r2 <= index {
+                                            out_k = 2;
+                                            out_p = r2;
+                                        }
+                                    }
+                                }
+                                k = out_k;
+                                pk = out_p;
+                            }
+                        }
+                        index = index.wrapping_sub(pk);
+                        let value = ((k0 - k) as i32 + sign) ^ sign;
+                        *output_ptr.add(pos) = value;
+                        yy += value * value;
+                        if k <= 1 {
+                            dims -= 1;
+                            pos += 1;
+                            if dims > 0 {
+                                core::ptr::write_bytes(output_ptr.add(pos), 0, dims);
+                                if k == 1 {
+                                    let d = dims as u32;
+                                    if index < d {
+                                        *output_ptr.add(pos + index as usize) = 1;
+                                    } else {
+                                        let off = (2 * d - 1).wrapping_sub(index) as usize;
+                                        if off < dims {
+                                            *output_ptr.add(pos + off) = -1;
+                                        }
+                                    }
+                                    yy += 1;
+                                }
+                            }
+                            return Some(yy);
+                        }
+                    }
+                }
+                dims -= 1;
+                pos += 1;
+            }
+
+            let mut p = (2 * k + 1) as u32;
+            let sign = if index >= p { -1 } else { 0 };
+            if sign != 0 {
+                index = index.wrapping_sub(p);
+            }
+            let k0 = k;
+            k = ((index + 1) >> 1) as usize;
+            if k != 0 {
+                p = (2 * k - 1) as u32;
+                index = index.wrapping_sub(p);
+            }
+            let magnitude = k0.wrapping_sub(k) as i32;
+            let value = (magnitude + sign) ^ sign;
+            *output_ptr.add(pos) = value;
+            yy += value * value;
+
+            let sign = if index != 0 { -1 } else { 0 };
+            let value = (k as i32 + sign) ^ sign;
+            *output_ptr.add(pos + 1) = value;
+            yy += value * value;
+        }
+        Some(yy)
+    }
+}
+
 /// Applies the forward-MDCT pre-rotation in validated bit-reversed order.
 #[inline]
 pub fn mdct_forward_pre_rotate(
@@ -448,7 +843,16 @@ pub fn mdct_forward_pre_rotate(
     let start = unsafe {
         wasm32::mdct_forward_pre_rotate_head(folded, trig, &bitrev.values, scale, output)
     };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `InRangeIndices::new` checked every index against `bound`, and
+    // the assertion above proves `output.len() >= bound`.
+    let start = unsafe {
+        aarch64::mdct_forward_pre_rotate_head(folded, trig, &bitrev.values, scale, output)
+    };
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     let start = 0usize;
 
     for i in start..n4 {
@@ -494,7 +898,16 @@ pub fn mdct_forward_post_rotate(
     } else {
         0
     };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(target_arch = "aarch64")]
+    let done = if stride == 1 {
+        aarch64::mdct_forward_post_rotate_ends(values, trig, output)
+    } else {
+        0
+    };
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     let done = 0usize;
 
     // The SIMD head finished `done` values at each end. The scalar loop
@@ -551,7 +964,18 @@ pub fn mdct_backward_pre_rotate(
     } else {
         0
     };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(target_arch = "aarch64")]
+    let start = if stride == 1 {
+        // SAFETY: `InRangeIndices::new` checked every index against `bound`,
+        // and the assertion above proves `output.len() >= bound`.
+        unsafe { aarch64::mdct_backward_pre_rotate_head(input, trig, &bitrev.values, output) }
+    } else {
+        0
+    };
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     let start = 0usize;
 
     let mut xp1 = start * step;
@@ -589,7 +1013,12 @@ pub fn mdct_backward_post_rotate(values: &mut [Complex32], trig: &[f32]) {
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let start = wasm32::mdct_backward_post_rotate_head(values, trig);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(target_arch = "aarch64")]
+    let start = aarch64::mdct_backward_post_rotate_head(values, trig);
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     let start = 0usize;
 
     let mut lo = start;
@@ -630,7 +1059,12 @@ pub fn mdct_backward_mirror(output: &mut [f32], window: &[f32], overlap: usize) 
     assert!(window.len() >= overlap);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let start = wasm32::mdct_backward_mirror_head(output, window, overlap);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(target_arch = "aarch64")]
+    let start = aarch64::mdct_backward_mirror_head(output, window, overlap);
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     let start = 0usize;
     for i in start..overlap / 2 {
         let lo = i;
@@ -651,12 +1085,722 @@ pub fn mdct_backward_mirror(output: &mut [f32], window: &[f32], overlap: usize) 
 #[cfg(target_arch = "aarch64")]
 mod aarch64 {
     use core::arch::aarch64::{
-        float32x4_t, float32x4x2_t, vadd_f32, vaddq_f32, vdupq_n_f32, vextq_f32, vfmaq_f32,
-        vfmaq_lane_f32, vfmaq_laneq_f32, vget_high_f32, vget_lane_f32, vget_low_f32, vld1_dup_f32,
-        vld1q_f32, vld2q_f32, vmulq_f32, vnegq_f32, vpadd_f32, vst1q_f32, vst2q_f32, vsubq_f32,
+        float32x4_t, float32x4x2_t, vadd_f32, vaddq_f32, vaddq_u32, vbslq_f32, vbslq_u32,
+        vceqq_f32, vcgtq_f32, vcombine_f32, vcopyq_laneq_f32, vcvtm_s32_f32, vcvtnq_s32_f32,
+        vdup_n_f32, vdupq_n_f32, vdupq_n_u32, veor_u32, vextq_f32, vfmaq_f32, vfmaq_lane_f32,
+        vfmaq_laneq_f32, vget_high_f32, vget_lane_f32, vget_low_f32, vld1_dup_f32, vld1_f32,
+        vld1_u32, vld1q_f32, vld1q_u32, vld2q_f32, vmaxnm_f32, vmaxnmq_f32, vminnm_f32,
+        vminnmq_f32, vmul_f32, vmulq_f32, vnegq_f32, vpadd_f32, vreinterpret_f32_u32,
+        vreinterpret_u32_f32, vrev64_f32, vrev64q_f32, vset_lane_f32, vst1_f32, vst1_s32,
+        vst1q_f32, vst1q_s32, vst1q_u32, vst2q_f32, vsub_f32, vsubq_f32, vzip1q_f32, vzip2q_f32,
     };
 
     use super::Complex32;
+
+    #[inline(always)]
+    fn has_neon() -> bool {
+        cfg!(target_feature = "neon") || std::arch::is_aarch64_feature_detected!("neon")
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn reverse4(v: float32x4_t) -> float32x4_t {
+        let r = vrev64q_f32(v);
+        vextq_f32::<2>(r, r)
+    }
+
+    /// Applies stereo CELT deemphasis and converts to signed 24-bit PCM with NEON.
+    #[inline]
+    pub(super) fn deemphasis_stereo_i24(
+        input0: &[f32],
+        input1: &[f32],
+        coef: f32,
+        mem: &mut [f32],
+        output: &mut [i32],
+    ) -> bool {
+        if !has_neon() {
+            return false;
+        }
+        // SAFETY: Caller checked `input0.len() == input1.len() > 0`,
+        // `mem.len() >= 2`, and `output.len() >= 2 * input0.len()`.
+        unsafe { deemphasis_stereo_i24_neon(input0, input1, coef, mem, output) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn deemphasis_stereo_i24_neon(
+        input0: &[f32],
+        input1: &[f32],
+        coef: f32,
+        mem: &mut [f32],
+        output: &mut [i32],
+    ) {
+        use core::arch::aarch64::vcvtmq_s32_f32;
+        let n = input0.len();
+        let in0 = input0.as_ptr();
+        let in1 = input1.as_ptr();
+        let out = output.as_mut_ptr();
+        let coef2 = vdup_n_f32(coef);
+        let tiny4 = vdupq_n_f32(1e-30f32);
+        let scale4 = vdupq_n_f32(256.0);
+        let lower4 = vdupq_n_f32(-8_388_608.0);
+        let upper4 = vdupq_n_f32(8_388_607.0);
+        let half4 = vdupq_n_f32(0.5);
+        // SAFETY: Caller checked `mem.len() >= 2`.
+        let mut state = unsafe { vld1_f32(mem.as_ptr()) };
+
+        let mut frame = 0usize;
+        while frame + 4 <= n {
+            // SAFETY: `frame + 4 <= n` covers 4 input samples per channel and
+            // 8 interleaved `i32` outputs (`2 * frame + 8 <= 2 * n <= output.len()`).
+            let (v0, v1) = unsafe { (vld1q_f32(in0.add(frame)), vld1q_f32(in1.add(frame))) };
+            let v0_tiny = vaddq_f32(v0, tiny4);
+            let v1_tiny = vaddq_f32(v1, tiny4);
+            let p01 = vzip1q_f32(v0_tiny, v1_tiny);
+            let p23 = vzip2q_f32(v0_tiny, v1_tiny);
+
+            let t0 = vadd_f32(vget_low_f32(p01), state);
+            state = vmul_f32(coef2, t0);
+            let t1 = vadd_f32(vget_high_f32(p01), state);
+            state = vmul_f32(coef2, t1);
+            let t2 = vadd_f32(vget_low_f32(p23), state);
+            state = vmul_f32(coef2, t2);
+            let t3 = vadd_f32(vget_high_f32(p23), state);
+            state = vmul_f32(coef2, t3);
+
+            // `vmaxnm`/`vminnm` match Rust's `f32::max`/`f32::min` IEEE maxNum/minNum
+            // semantics including NaN -> `-8_388_608.0`, run 4-wide off the IIR chain.
+            let t01 = vcombine_f32(t0, t1);
+            let t23 = vcombine_f32(t2, t3);
+            let c01 = vcvtmq_s32_f32(vaddq_f32(
+                vminnmq_f32(vmaxnmq_f32(vmulq_f32(t01, scale4), lower4), upper4),
+                half4,
+            ));
+            let c23 = vcvtmq_s32_f32(vaddq_f32(
+                vminnmq_f32(vmaxnmq_f32(vmulq_f32(t23, scale4), lower4), upper4),
+                half4,
+            ));
+            // SAFETY: `2 * frame + 8 <= 2 * n <= output.len()`.
+            unsafe {
+                vst1q_s32(out.add(2 * frame), c01);
+                vst1q_s32(out.add(2 * frame + 4), c23);
+            }
+            frame += 4;
+        }
+
+        if frame < n {
+            let tiny2 = vget_low_f32(tiny4);
+            let scale2 = vget_low_f32(scale4);
+            let lower2 = vget_low_f32(lower4);
+            let upper2 = vget_low_f32(upper4);
+            let half2 = vget_low_f32(half4);
+            while frame < n {
+                // SAFETY: Caller validated `n` samples per channel and `2 * n` outputs.
+                let samples = unsafe {
+                    let s0 = vdup_n_f32(*in0.add(frame));
+                    vset_lane_f32::<1>(*in1.add(frame), s0)
+                };
+                let tmp = vadd_f32(vadd_f32(samples, tiny2), state);
+                state = vmul_f32(coef2, tmp);
+                let clamped = vminnm_f32(vmaxnm_f32(vmul_f32(tmp, scale2), lower2), upper2);
+                let converted = vcvtm_s32_f32(vadd_f32(clamped, half2));
+                // SAFETY: `2 * frame + 2 <= 2 * n <= output.len()`.
+                unsafe { vst1_s32(out.add(2 * frame), converted) };
+                frame += 1;
+            }
+        }
+        // SAFETY: Caller checked `mem.len() >= 2`.
+        unsafe { vst1_f32(mem.as_mut_ptr(), state) };
+    }
+
+    /// Validates signed 24-bit PCM samples (`-8_388_608..=8_388_607`) and
+    /// converts them to `f32` scaled by `1 / 8_388_608` using NEON.
+    ///
+    /// Accumulates out-of-range checks into one NEON mask and checks once at
+    /// the end of the slice, avoiding per-chunk NEON-to-GPR stalls.
+    #[inline]
+    pub fn convert_i24_to_f32_neon(input: &[i32], output: &mut [f32]) -> Option<bool> {
+        if !has_neon() || input.len() != output.len() {
+            return None;
+        }
+        // SAFETY: Equal slice lengths verified above and NEON confirmed.
+        Some(unsafe { convert_i24_to_f32_neon_inner(input, output) })
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn convert_i24_to_f32_neon_inner(input: &[i32], output: &mut [f32]) -> bool {
+        use core::arch::aarch64::{
+            vaddq_s32, vcgtq_u32, vcvtq_f32_s32, vdupq_n_s32, vld1q_s32, vmaxvq_u32, vorrq_u32,
+            vreinterpretq_u32_s32,
+        };
+        let n = input.len();
+        let src = input.as_ptr();
+        let dst = output.as_mut_ptr();
+        let bias = vdupq_n_s32(8_388_608);
+        let max_u = vdupq_n_u32(16_777_215);
+        let scale = vdupq_n_f32(1.0 / 8_388_608.0);
+        let mut oob = vdupq_n_u32(0);
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n == input.len() == output.len()`.
+            let (s0, s1) = unsafe { (vld1q_s32(src.add(i)), vld1q_s32(src.add(i + 4))) };
+            // `(s + 2^23) as u32 > 2^24 - 1` iff `s < -2^23 || s > 2^23 - 1`.
+            let u0 = vreinterpretq_u32_s32(vaddq_s32(s0, bias));
+            let u1 = vreinterpretq_u32_s32(vaddq_s32(s1, bias));
+            oob = vorrq_u32(oob, vorrq_u32(vcgtq_u32(u0, max_u), vcgtq_u32(u1, max_u)));
+            let f0 = vmulq_f32(vcvtq_f32_s32(s0), scale);
+            let f1 = vmulq_f32(vcvtq_f32_s32(s1), scale);
+            // SAFETY: `i + 8 <= n == output.len()`.
+            unsafe {
+                vst1q_f32(dst.add(i), f0);
+                vst1q_f32(dst.add(i + 4), f1);
+            }
+            i += 8;
+        }
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n`.
+            let s0 = unsafe { vld1q_s32(src.add(i)) };
+            let u0 = vreinterpretq_u32_s32(vaddq_s32(s0, bias));
+            oob = vorrq_u32(oob, vcgtq_u32(u0, max_u));
+            let f0 = vmulq_f32(vcvtq_f32_s32(s0), scale);
+            // SAFETY: `i + 4 <= n`.
+            unsafe { vst1q_f32(dst.add(i), f0) };
+            i += 4;
+        }
+        if vmaxvq_u32(oob) != 0 {
+            return false;
+        }
+        while i < n {
+            // SAFETY: `i < n`.
+            let sample = unsafe { *src.add(i) };
+            if !(-8_388_608..=8_388_607).contains(&sample) {
+                return false;
+            }
+            unsafe { *dst.add(i) = sample as f32 * (1.0 / 8_388_608.0) };
+            i += 1;
+        }
+        true
+    }
+
+    /// Scales, clamps (mapping NaN to zero), and rounds float PCM to `i32`
+    /// using IEEE round-half-to-even (`vcvtnq_s32_f32`), matching libopus
+    /// `FLOAT2INT24` / `FLOAT2INT16`.
+    #[inline]
+    pub fn round_f32_to_i32_even(
+        input: &[f32],
+        output: &mut [i32],
+        scale: f32,
+        min: f32,
+        max: f32,
+    ) -> bool {
+        if !has_neon() || input.len() != output.len() {
+            return false;
+        }
+        // SAFETY: Equal slice lengths verified above and NEON confirmed.
+        unsafe { round_f32_to_i32_even_neon(input, output, scale, min, max) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn round_f32_to_i32_even_neon(
+        input: &[f32],
+        output: &mut [i32],
+        scale: f32,
+        min: f32,
+        max: f32,
+    ) {
+        let n = input.len();
+        let src = input.as_ptr();
+        let dst = output.as_mut_ptr();
+        let scale4 = vdupq_n_f32(scale);
+        let min4 = vdupq_n_f32(min);
+        let max4 = vdupq_n_f32(max);
+        let zero4 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            // SAFETY: `i + 4 <= n == input.len() == output.len()`.
+            let s = unsafe { vld1q_f32(src.add(i)) };
+            let scaled = vmulq_f32(s, scale4);
+            let clamped = vminnmq_f32(vmaxnmq_f32(scaled, min4), max4);
+            let not_nan = vceqq_f32(scaled, scaled);
+            let bounded = vbslq_f32(not_nan, clamped, zero4);
+            let rounded = vcvtnq_s32_f32(bounded);
+            // SAFETY: `i + 4 <= n == output.len()`.
+            unsafe { vst1q_s32(dst.add(i), rounded) };
+            i += 4;
+        }
+        while i < n {
+            // SAFETY: `i < n`.
+            let scaled = unsafe { *src.add(i) } * scale;
+            let bounded = if scaled.is_nan() {
+                0.0
+            } else {
+                scaled.clamp(min, max)
+            };
+            unsafe { *dst.add(i) = bounded.round_ties_even() as i32 };
+            i += 1;
+        }
+    }
+
+    fn fft_block_fits(
+        values: &[Complex32],
+        twiddles: &[Complex32],
+        radix: usize,
+        m: usize,
+    ) -> bool {
+        has_neon()
+            && m != 0
+            && m % 4 == 0
+            && m.checked_mul(radix).is_some_and(|len| values.len() >= len)
+            && m.checked_mul(radix - 1)
+                .is_some_and(|len| twiddles.len() >= len)
+    }
+
+    /// One radix-3 KISS FFT block, four butterflies at a time, bit-exact to scalar.
+    #[inline]
+    pub fn fft_radix3_neon(
+        values: &mut [Complex32],
+        twiddles: &[Complex32],
+        epi3_i: f32,
+        m: usize,
+    ) -> bool {
+        if !fft_block_fits(values, twiddles, 3, m) {
+            return false;
+        }
+        // SAFETY: `fft_block_fits` covers `3 * m` values, `2 * m` twiddles, `m % 4 == 0`, and NEON.
+        unsafe { fft_radix3_neon_inner(values, twiddles, epi3_i, m) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn fft_radix3_neon_inner(
+        values: &mut [Complex32],
+        twiddles: &[Complex32],
+        epi3_i: f32,
+        m: usize,
+    ) {
+        let v = values.as_mut_ptr();
+        let t = twiddles.as_ptr();
+        let half = vdupq_n_f32(0.5);
+        let epi3 = vdupq_n_f32(epi3_i);
+        for k in (0..m).step_by(4) {
+            // SAFETY: `fft_block_fits` covers `3 * m` values and `2 * m` twiddles.
+            unsafe {
+                let f0 = load_complex4(v.add(k));
+                let s1 = complex_mul(load_complex4(v.add(m + k)), load_complex4(t.add(k)));
+                let s2 = complex_mul(load_complex4(v.add(2 * m + k)), load_complex4(t.add(m + k)));
+                let s3 = complex_add(s1, s2);
+                let s0 = mul_scalar(complex_sub(s1, s2), epi3);
+                let fm = Complex4 {
+                    r: vsubq_f32(f0.r, vmulq_f32(s3.r, half)),
+                    i: vsubq_f32(f0.i, vmulq_f32(s3.i, half)),
+                };
+                store_complex4(v.add(k), complex_add(f0, s3));
+                store_complex4(
+                    v.add(2 * m + k),
+                    Complex4 {
+                        r: vaddq_f32(fm.r, s0.i),
+                        i: vsubq_f32(fm.i, s0.r),
+                    },
+                );
+                store_complex4(
+                    v.add(m + k),
+                    Complex4 {
+                        r: vsubq_f32(fm.r, s0.i),
+                        i: vaddq_f32(fm.i, s0.r),
+                    },
+                );
+            }
+        }
+    }
+
+    /// One radix-4 KISS FFT block (`m > 1`), four butterflies at a time, bit-exact to scalar.
+    #[inline]
+    pub fn fft_radix4_neon(values: &mut [Complex32], twiddles: &[Complex32], m: usize) -> bool {
+        if !fft_block_fits(values, twiddles, 4, m) {
+            return false;
+        }
+        // SAFETY: `fft_block_fits` covers `4 * m` values, `3 * m` twiddles, `m % 4 == 0`, and NEON.
+        unsafe { fft_radix4_neon_inner(values, twiddles, m) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn fft_radix4_neon_inner(values: &mut [Complex32], twiddles: &[Complex32], m: usize) {
+        let v = values.as_mut_ptr();
+        let t = twiddles.as_ptr();
+        for j in (0..m).step_by(4) {
+            // SAFETY: `fft_block_fits` covers `4 * m` values and `3 * m` twiddles.
+            unsafe {
+                let f0 = load_complex4(v.add(j));
+                let s0 = complex_mul(load_complex4(v.add(m + j)), load_complex4(t.add(j)));
+                let s1 = complex_mul(load_complex4(v.add(2 * m + j)), load_complex4(t.add(m + j)));
+                let s2 = complex_mul(
+                    load_complex4(v.add(3 * m + j)),
+                    load_complex4(t.add(2 * m + j)),
+                );
+                let s5 = complex_sub(f0, s1);
+                let f0 = complex_add(f0, s1);
+                let s3 = complex_add(s0, s2);
+                let s4 = complex_sub(s0, s2);
+                store_complex4(v.add(2 * m + j), complex_sub(f0, s3));
+                store_complex4(v.add(j), complex_add(f0, s3));
+                store_complex4(
+                    v.add(m + j),
+                    Complex4 {
+                        r: vaddq_f32(s5.r, s4.i),
+                        i: vsubq_f32(s5.i, s4.r),
+                    },
+                );
+                store_complex4(
+                    v.add(3 * m + j),
+                    Complex4 {
+                        r: vsubq_f32(s5.r, s4.i),
+                        i: vaddq_f32(s5.i, s4.r),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Radix-4 KISS FFT stage with `m == 1`, bit-exact to scalar.
+    #[inline]
+    pub fn fft_radix4_m1_neon(values: &mut [Complex32], n: usize) -> bool {
+        let Some(total) = n.checked_mul(4) else {
+            return false;
+        };
+        if !has_neon() || values.len() < total {
+            return false;
+        }
+        // SAFETY: `values.len() >= 4 * n` and NEON confirmed.
+        unsafe { fft_radix4_m1_neon_inner(&mut values[..total]) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn fft_radix4_m1_neon_inner(values: &mut [Complex32]) {
+        let sign_mask_arr = [0u32, 0x8000_0000u32];
+        // SAFETY: Local 2-element array.
+        let sign_hi = unsafe { vld1_u32(sign_mask_arr.as_ptr()) };
+        for quad in values.chunks_exact_mut(4) {
+            let ptr = quad.as_mut_ptr().cast::<f32>();
+            // SAFETY: `quad` holds four `Complex32` (eight `f32`) values.
+            let (a, b) = unsafe { (vld1q_f32(ptr), vld1q_f32(ptr.add(4))) };
+            let sum = vaddq_f32(a, b);
+            let diff = vsubq_f32(a, b);
+            let es = vget_low_f32(sum);
+            let os = vget_high_f32(sum);
+            let ed = vget_low_f32(diff);
+            let od = vget_high_f32(diff);
+            let out0 = vadd_f32(es, os);
+            let out2 = vsub_f32(es, os);
+            let od_rot = vreinterpret_f32_u32(veor_u32(
+                vreinterpret_u32_f32(vrev64_f32(od)),
+                sign_hi,
+            ));
+            let out1 = vadd_f32(ed, od_rot);
+            let out3 = vsub_f32(ed, od_rot);
+            // SAFETY: Same eight `f32` elements of `quad`.
+            unsafe {
+                vst1q_f32(ptr, vcombine_f32(out0, out1));
+                vst1q_f32(ptr.add(4), vcombine_f32(out2, out3));
+            }
+        }
+    }
+
+    /// Radix-2 KISS FFT stage with `m == 4`, bit-exact to scalar.
+    #[inline]
+    pub fn fft_radix2_m4_neon(values: &mut [Complex32], n: usize) -> bool {
+        let Some(total) = n.checked_mul(8) else {
+            return false;
+        };
+        if !has_neon() || values.len() < total {
+            return false;
+        }
+        // SAFETY: `values.len() >= 8 * n` and NEON confirmed.
+        unsafe { fft_radix2_m4_neon_inner(&mut values[..total]) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn fft_radix2_m4_neon_inner(values: &mut [Complex32]) {
+        let tw = vdupq_n_f32(0.707_106_77);
+        for block in values.chunks_exact_mut(8) {
+            let ptr = block.as_mut_ptr();
+            // SAFETY: `block` holds eight `Complex32` values.
+            let (f, g) = unsafe { (load_complex4(ptr), load_complex4(ptr.add(4))) };
+            let sum_tw = vmulq_f32(vaddq_f32(g.r, g.i), tw);
+            let diff_tw = vmulq_f32(vsubq_f32(g.i, g.r), tw);
+            let neg_gr = vnegq_f32(g.r);
+            let neg_sum_tw = vnegq_f32(sum_tw);
+            let mut tr = vcopyq_laneq_f32::<1, 1>(g.r, sum_tw);
+            tr = vcopyq_laneq_f32::<2, 2>(tr, g.i);
+            tr = vcopyq_laneq_f32::<3, 3>(tr, diff_tw);
+            let mut ti = vcopyq_laneq_f32::<1, 1>(g.i, diff_tw);
+            ti = vcopyq_laneq_f32::<2, 2>(ti, neg_gr);
+            ti = vcopyq_laneq_f32::<3, 3>(ti, neg_sum_tw);
+            let t = Complex4 { r: tr, i: ti };
+            // SAFETY: Same eight `Complex32` values.
+            unsafe {
+                store_complex4(ptr.add(4), complex_sub(f, t));
+                store_complex4(ptr, complex_add(f, t));
+            }
+        }
+    }
+
+    /// Forward-MDCT pre-rotation, four indices per step with NEON.
+    ///
+    /// # Safety
+    /// Every value in `rev` must be less than `output.len()`.
+    #[inline]
+    pub(super) unsafe fn mdct_forward_pre_rotate_head(
+        folded: &[f32],
+        trig: &[f32],
+        rev: &[usize],
+        scale: f32,
+        output: &mut [Complex32],
+    ) -> usize {
+        if !has_neon() {
+            return 0;
+        }
+        // SAFETY: Caller validated `folded`, `trig`, and every index in `rev`.
+        unsafe { mdct_forward_pre_rotate_neon(folded, trig, rev, scale, output) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_forward_pre_rotate_neon(
+        folded: &[f32],
+        trig: &[f32],
+        rev: &[usize],
+        scale: f32,
+        output: &mut [Complex32],
+    ) -> usize {
+        let n4 = rev.len();
+        let x = folded.as_ptr();
+        let t = trig.as_ptr();
+        let out = output.as_mut_ptr().cast::<f32>();
+        let scale4 = vdupq_n_f32(scale);
+        let mut i = 0usize;
+        while i + 4 <= n4 {
+            // SAFETY: `i + 4 <= n4` keeps `[2i, 2i + 8)` inside `folded` and
+            // `[i, i + 4)` / `[n4 + i, n4 + i + 4)` inside `trig`. `rev` entries
+            // were validated by `InRangeIndices::new`.
+            unsafe {
+                let ri = vld2q_f32(x.add(2 * i));
+                let t0 = vld1q_f32(t.add(i));
+                let t1 = vld1q_f32(t.add(n4 + i));
+                let yr = vmulq_f32(vsubq_f32(vmulq_f32(ri.0, t0), vmulq_f32(ri.1, t1)), scale4);
+                let yi = vmulq_f32(vaddq_f32(vmulq_f32(ri.1, t0), vmulq_f32(ri.0, t1)), scale4);
+                let pair01 = vzip1q_f32(yr, yi);
+                let pair23 = vzip2q_f32(yr, yi);
+                vst1_f32(out.add(2 * *rev.get_unchecked(i)), vget_low_f32(pair01));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 1)), vget_high_f32(pair01));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 2)), vget_low_f32(pair23));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 3)), vget_high_f32(pair23));
+            }
+            i += 4;
+        }
+        i
+    }
+
+    /// Forward-MDCT post-rotation with stride 1, four indices at each end per step.
+    #[inline]
+    pub(super) fn mdct_forward_post_rotate_ends(
+        values: &[Complex32],
+        trig: &[f32],
+        output: &mut [f32],
+    ) -> usize {
+        if !has_neon() {
+            return 0;
+        }
+        // SAFETY: Caller validated `values`, `trig`, and `output` lengths.
+        unsafe { mdct_forward_post_rotate_neon(values, trig, output) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_forward_post_rotate_neon(
+        values: &[Complex32],
+        trig: &[f32],
+        output: &mut [f32],
+    ) -> usize {
+        let n4 = values.len();
+        let v = values.as_ptr();
+        let t = trig.as_ptr();
+        let o = output.as_mut_ptr();
+        let mut i = 0usize;
+        while 2 * i + 8 <= n4 {
+            let j = n4 - 4 - i;
+            // SAFETY: `2 * i + 8 <= n4` keeps `[i, i + 4)` and `[j, j + 4)`
+            // disjoint and inside `values`, and output blocks `[2i, 2i + 8)`
+            // and `[2j, 2j + 8)` disjoint and inside `output`.
+            unsafe {
+                let lo = load_complex4(v.add(i));
+                let hi = load_complex4(v.add(j));
+                let (t0, t1) = (vld1q_f32(t.add(i)), vld1q_f32(t.add(n4 + i)));
+                let (u0, u1) = (vld1q_f32(t.add(j)), vld1q_f32(t.add(n4 + j)));
+                let lo_r = vsubq_f32(vmulq_f32(lo.i, t1), vmulq_f32(lo.r, t0));
+                let lo_i = vaddq_f32(vmulq_f32(lo.r, t1), vmulq_f32(lo.i, t0));
+                let hi_r = vsubq_f32(vmulq_f32(hi.i, u1), vmulq_f32(hi.r, u0));
+                let hi_i = vaddq_f32(vmulq_f32(hi.r, u1), vmulq_f32(hi.i, u0));
+                store_complex4(
+                    o.add(2 * i).cast::<Complex32>(),
+                    Complex4 {
+                        r: lo_r,
+                        i: reverse4(hi_i),
+                    },
+                );
+                store_complex4(
+                    o.add(2 * j).cast::<Complex32>(),
+                    Complex4 {
+                        r: hi_r,
+                        i: reverse4(lo_i),
+                    },
+                );
+            }
+            i += 4;
+        }
+        i
+    }
+
+    /// Inverse-MDCT pre-rotation with stride 1, four indices per step.
+    ///
+    /// # Safety
+    /// Every value in `rev` must be less than `output.len()`.
+    #[inline]
+    pub(super) unsafe fn mdct_backward_pre_rotate_head(
+        input: &[f32],
+        trig: &[f32],
+        rev: &[usize],
+        output: &mut [Complex32],
+    ) -> usize {
+        if !has_neon() {
+            return 0;
+        }
+        // SAFETY: Caller validated slices and every index in `rev`.
+        unsafe { mdct_backward_pre_rotate_neon(input, trig, rev, output) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_backward_pre_rotate_neon(
+        input: &[f32],
+        trig: &[f32],
+        rev: &[usize],
+        output: &mut [Complex32],
+    ) -> usize {
+        let n4 = rev.len();
+        let n2 = 2 * n4;
+        let x = input.as_ptr();
+        let t = trig.as_ptr();
+        let out = output.as_mut_ptr().cast::<f32>();
+        let mut i = 0usize;
+        while i + 4 <= n4 {
+            // SAFETY: `i + 4 <= n4` keeps front `[2i, 2i+8)` and back
+            // `[n2-8-2i, n2-2i)` inside `input[..n2]` and trig loads inside `trig[..n2]`.
+            unsafe {
+                let x1 = vld2q_f32(x.add(2 * i)).0;
+                let x2 = reverse4(vld2q_f32(x.add(n2 - 8 - 2 * i)).1);
+                let t0 = vld1q_f32(t.add(i));
+                let t1 = vld1q_f32(t.add(n4 + i));
+                let yr = vaddq_f32(vmulq_f32(x2, t0), vmulq_f32(x1, t1));
+                let yi = vsubq_f32(vmulq_f32(x1, t0), vmulq_f32(x2, t1));
+                let pair01 = vzip1q_f32(yi, yr);
+                let pair23 = vzip2q_f32(yi, yr);
+                vst1_f32(out.add(2 * *rev.get_unchecked(i)), vget_low_f32(pair01));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 1)), vget_high_f32(pair01));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 2)), vget_low_f32(pair23));
+                vst1_f32(out.add(2 * *rev.get_unchecked(i + 3)), vget_high_f32(pair23));
+            }
+            i += 4;
+        }
+        i
+    }
+
+    /// Inverse-MDCT post-rotation, four indices from each end per step.
+    #[inline]
+    pub(super) fn mdct_backward_post_rotate_head(values: &mut [Complex32], trig: &[f32]) -> usize {
+        if !has_neon() {
+            return 0;
+        }
+        // SAFETY: Caller validated `values` and `trig`.
+        unsafe { mdct_backward_post_rotate_neon(values, trig) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_backward_post_rotate_neon(values: &mut [Complex32], trig: &[f32]) -> usize {
+        let n4 = values.len();
+        let n2 = 2 * n4;
+        let v = values.as_mut_ptr();
+        let t = trig.as_ptr();
+        let mut i = 0usize;
+        while 2 * i + 8 <= n4 {
+            let hi_start = n4 - 4 - i;
+            // SAFETY: `2 * i + 8 <= n4` keeps low and high blocks disjoint and inside `values`.
+            unsafe {
+                let lo = load_complex4(v.add(i));
+                let hi = load_complex4(v.add(hi_start));
+                let (hr, hi_i) = (reverse4(hi.r), reverse4(hi.i));
+                let t0 = vld1q_f32(t.add(i));
+                let t1 = vld1q_f32(t.add(n4 + i));
+                let u0 = reverse4(vld1q_f32(t.add(n4 - i - 4)));
+                let u1 = reverse4(vld1q_f32(t.add(n2 - i - 4)));
+                let yr = vaddq_f32(vmulq_f32(lo.i, t0), vmulq_f32(lo.r, t1));
+                let yi = vsubq_f32(vmulq_f32(lo.i, t1), vmulq_f32(lo.r, t0));
+                let yr2 = vaddq_f32(vmulq_f32(hi_i, u0), vmulq_f32(hr, u1));
+                let yi2 = vsubq_f32(vmulq_f32(hi_i, u1), vmulq_f32(hr, u0));
+                store_complex4(v.add(i), Complex4 { r: yr, i: yi2 });
+                store_complex4(
+                    v.add(hi_start),
+                    Complex4 {
+                        r: reverse4(yr2),
+                        i: reverse4(yi),
+                    },
+                );
+            }
+            i += 4;
+        }
+        i
+    }
+
+    /// Inverse-MDCT overlap mirror, four indices from each end per step.
+    #[inline]
+    pub(super) fn mdct_backward_mirror_head(
+        output: &mut [f32],
+        window: &[f32],
+        overlap: usize,
+    ) -> usize {
+        if !has_neon() {
+            return 0;
+        }
+        // SAFETY: Caller validated `output.len() >= overlap` and `window.len() >= overlap`.
+        unsafe { mdct_backward_mirror_neon(output, window, overlap) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn mdct_backward_mirror_neon(
+        output: &mut [f32],
+        window: &[f32],
+        overlap: usize,
+    ) -> usize {
+        let o = output.as_mut_ptr();
+        let w = window.as_ptr();
+        let mut i = 0usize;
+        while 2 * i + 8 <= overlap {
+            let hi_start = overlap - 4 - i;
+            // SAFETY: `2 * i + 8 <= overlap` keeps low and high blocks disjoint and inside slices.
+            unsafe {
+                let x2 = vld1q_f32(o.add(i));
+                let x1 = reverse4(vld1q_f32(o.add(hi_start)));
+                let wp1 = vld1q_f32(w.add(i));
+                let wp2 = reverse4(vld1q_f32(w.add(hi_start)));
+                let lo = vsubq_f32(vmulq_f32(x2, wp2), vmulq_f32(x1, wp1));
+                let hi = vaddq_f32(vmulq_f32(x2, wp1), vmulq_f32(x1, wp2));
+                vst1q_f32(o.add(i), lo);
+                vst1q_f32(o.add(hi_start), reverse4(hi));
+            }
+            i += 4;
+        }
+        i
+    }
 
     #[derive(Clone, Copy)]
     struct Complex4 {
@@ -733,13 +1877,37 @@ mod aarch64 {
         yb: Complex32,
         m: usize,
     ) -> bool {
+        fft_radix5_neon_checked::<false>(values, twiddles, ya, yb, m)
+    }
+
+    /// Applies a contiguous radix-5 FFT stage with libopus trunk's addition
+    /// parenthesization (`a + (b + c)`), four butterflies at a time.
+    #[inline]
+    pub fn fft_radix5_trunk_neon(
+        values: &mut [Complex32],
+        twiddles: &[Complex32],
+        ya: Complex32,
+        yb: Complex32,
+        m: usize,
+    ) -> bool {
+        fft_radix5_neon_checked::<true>(values, twiddles, ya, yb, m)
+    }
+
+    #[inline]
+    fn fft_radix5_neon_checked<const TRUNK_ORDER: bool>(
+        values: &mut [Complex32],
+        twiddles: &[Complex32],
+        ya: Complex32,
+        yb: Complex32,
+        m: usize,
+    ) -> bool {
         let Some(values_len) = m.checked_mul(5) else {
             return false;
         };
         let Some(twiddles_len) = m.checked_mul(4) else {
             return false;
         };
-        if !std::arch::is_aarch64_feature_detected!("neon")
+        if !has_neon()
             || m == 0
             || m % 4 != 0
             || values.len() < values_len
@@ -755,12 +1923,12 @@ mod aarch64 {
         // SAFETY: The checks above cover five `m`-element value blocks and
         // four `m`-element twiddle blocks. `Complex32` is `repr(C)` with two
         // adjacent f32 fields, and runtime detection confirms NEON support.
-        unsafe { fft_radix5_neon_inner(values, twiddles, ya, yb, m) };
+        unsafe { fft_radix5_neon_inner::<TRUNK_ORDER>(values, twiddles, ya, yb, m) };
         true
     }
 
     #[target_feature(enable = "neon")]
-    unsafe fn fft_radix5_neon_inner(
+    unsafe fn fft_radix5_neon_inner<const TRUNK_ORDER: bool>(
         values: &mut [Complex32],
         twiddles: &[Complex32],
         ya: Complex32,
@@ -803,12 +1971,31 @@ mod aarch64 {
             let scratch10 = complex_sub(scratch1, scratch4);
             let scratch8 = complex_add(scratch2, scratch3);
             let scratch9 = complex_sub(scratch2, scratch3);
-            let output0 = complex_add(complex_add(scratch0, scratch7), scratch8);
-
-            let scratch5 = complex_add(
-                complex_add(scratch0, mul_scalar(scratch7, ya_r)),
-                mul_scalar(scratch8, yb_r),
-            );
+            let (output0, scratch5, scratch11) = if TRUNK_ORDER {
+                (
+                    complex_add(scratch0, complex_add(scratch7, scratch8)),
+                    complex_add(
+                        scratch0,
+                        complex_add(mul_scalar(scratch7, ya_r), mul_scalar(scratch8, yb_r)),
+                    ),
+                    complex_add(
+                        scratch0,
+                        complex_add(mul_scalar(scratch7, yb_r), mul_scalar(scratch8, ya_r)),
+                    ),
+                )
+            } else {
+                (
+                    complex_add(complex_add(scratch0, scratch7), scratch8),
+                    complex_add(
+                        complex_add(scratch0, mul_scalar(scratch7, ya_r)),
+                        mul_scalar(scratch8, yb_r),
+                    ),
+                    complex_add(
+                        complex_add(scratch0, mul_scalar(scratch7, yb_r)),
+                        mul_scalar(scratch8, ya_r),
+                    ),
+                )
+            };
             let scratch6 = Complex4 {
                 r: vaddq_f32(vmulq_f32(scratch10.i, ya_i), vmulq_f32(scratch9.i, yb_i)),
                 i: vnegq_f32(vaddq_f32(
@@ -819,10 +2006,6 @@ mod aarch64 {
             let output1 = complex_sub(scratch5, scratch6);
             let output4 = complex_add(scratch5, scratch6);
 
-            let scratch11 = complex_add(
-                complex_add(scratch0, mul_scalar(scratch7, yb_r)),
-                mul_scalar(scratch8, ya_r),
-            );
             let scratch12 = Complex4 {
                 r: vsubq_f32(vmulq_f32(scratch9.i, ya_i), vmulq_f32(scratch10.i, yb_i)),
                 i: vsubq_f32(vmulq_f32(scratch10.r, yb_i), vmulq_f32(scratch9.r, ya_i)),
@@ -844,7 +2027,7 @@ mod aarch64 {
     /// Computes two dot products that share one input with NEON.
     #[inline]
     pub fn dual_inner_prod_f32(x: &[f32], y1: &[f32], y2: &[f32], n: usize) -> Option<(f32, f32)> {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !has_neon() {
             return None;
         }
         assert!(x.len() >= n);
@@ -921,7 +2104,7 @@ mod aarch64 {
         max_pitch: usize,
         xcorr: &mut [f32],
     ) -> bool {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !has_neon() {
             return false;
         }
         assert!(len > 0);
@@ -948,14 +2131,834 @@ mod aarch64 {
         let x_ptr = x.as_ptr();
         let y_ptr = y.as_ptr();
         let out_ptr = xcorr.as_mut_ptr();
-        for lag in (0..max_pitch).step_by(4) {
+        let mut lag = 0usize;
+        while lag + 16 <= max_pitch {
+            // SAFETY: `pitch_xcorr_4` validates `len` x values, `len + max_pitch - 1`
+            // y values, and `max_pitch` output values. This group consumes
+            // `len` x values, `len + 15` y values, and writes 16 outputs.
+            unsafe {
+                xcorr_kernel_16_neon(x_ptr, y_ptr.add(lag), out_ptr.add(lag), len);
+            }
+            lag += 16;
+        }
+        while lag < max_pitch {
             // SAFETY: `pitch_xcorr_4` validates the full pointer ranges once.
             // The kernel advances at most `len` x elements and `len + 3` y
             // elements.
             unsafe {
                 xcorr_kernel_neon(x_ptr, y_ptr.add(lag), out_ptr.add(lag), len);
             }
+            lag += 4;
         }
+    }
+
+    /// Computes 16 adjacent pitch correlations simultaneously using four
+    /// independent `float32x4_t` accumulators. Each lag executes the exact
+    /// same `vfmaq_laneq_f32` sequence as `xcorr_kernel_neon`, while breaking
+    /// the FMA latency chain across four vectors and sharing `x` loads.
+    #[target_feature(enable = "neon")]
+    unsafe fn xcorr_kernel_16_neon(
+        mut x: *const f32,
+        mut y: *const f32,
+        sum_out: *mut f32,
+        mut len: usize,
+    ) {
+        // SAFETY: The caller validates `len` x values and `len + 15` y values.
+        let (mut y0, mut y1, mut y2, mut y3) = unsafe {
+            (
+                vld1q_f32(y),
+                vld1q_f32(y.add(4)),
+                vld1q_f32(y.add(8)),
+                vld1q_f32(y.add(12)),
+            )
+        };
+        let mut s0 = vdupq_n_f32(0.0);
+        let mut s1 = vdupq_n_f32(0.0);
+        let mut s2 = vdupq_n_f32(0.0);
+        let mut s3 = vdupq_n_f32(0.0);
+
+        while len > 4 {
+            // SAFETY: At least 5 x values and 20 y values remain (`y[0..20]`).
+            let (x0, y4) = unsafe { (vld1q_f32(x), vld1q_f32(y.add(16))) };
+
+            s0 = vfmaq_laneq_f32::<0>(s0, y0, x0);
+            s1 = vfmaq_laneq_f32::<0>(s1, y1, x0);
+            s2 = vfmaq_laneq_f32::<0>(s2, y2, x0);
+            s3 = vfmaq_laneq_f32::<0>(s3, y3, x0);
+
+            s0 = vfmaq_laneq_f32::<1>(s0, vextq_f32::<1>(y0, y1), x0);
+            s1 = vfmaq_laneq_f32::<1>(s1, vextq_f32::<1>(y1, y2), x0);
+            s2 = vfmaq_laneq_f32::<1>(s2, vextq_f32::<1>(y2, y3), x0);
+            s3 = vfmaq_laneq_f32::<1>(s3, vextq_f32::<1>(y3, y4), x0);
+
+            s0 = vfmaq_laneq_f32::<2>(s0, vextq_f32::<2>(y0, y1), x0);
+            s1 = vfmaq_laneq_f32::<2>(s1, vextq_f32::<2>(y1, y2), x0);
+            s2 = vfmaq_laneq_f32::<2>(s2, vextq_f32::<2>(y2, y3), x0);
+            s3 = vfmaq_laneq_f32::<2>(s3, vextq_f32::<2>(y3, y4), x0);
+
+            s0 = vfmaq_laneq_f32::<3>(s0, vextq_f32::<3>(y0, y1), x0);
+            s1 = vfmaq_laneq_f32::<3>(s1, vextq_f32::<3>(y1, y2), x0);
+            s2 = vfmaq_laneq_f32::<3>(s2, vextq_f32::<3>(y2, y3), x0);
+            s3 = vfmaq_laneq_f32::<3>(s3, vextq_f32::<3>(y3, y4), x0);
+
+            x = unsafe { x.add(4) };
+            y = unsafe { y.add(4) };
+            y0 = y1;
+            y1 = y2;
+            y2 = y3;
+            y3 = y4;
+            len -= 4;
+        }
+
+        while len > 1 {
+            // SAFETY: At least 2 x values and 17 y values remain.
+            let x0 = unsafe { vld1_dup_f32(x) };
+            s0 = vfmaq_lane_f32::<0>(s0, y0, x0);
+            s1 = vfmaq_lane_f32::<0>(s1, y1, x0);
+            s2 = vfmaq_lane_f32::<0>(s2, y2, x0);
+            s3 = vfmaq_lane_f32::<0>(s3, y3, x0);
+            x = unsafe { x.add(1) };
+            y = unsafe { y.add(1) };
+            unsafe {
+                y0 = vld1q_f32(y);
+                y1 = vld1q_f32(y.add(4));
+                y2 = vld1q_f32(y.add(8));
+                y3 = vld1q_f32(y.add(12));
+            }
+            len -= 1;
+        }
+
+        // SAFETY: `len == 1`, so one final x and 16 y values fit.
+        let x0 = unsafe { vld1_dup_f32(x) };
+        s0 = vfmaq_lane_f32::<0>(s0, y0, x0);
+        s1 = vfmaq_lane_f32::<0>(s1, y1, x0);
+        s2 = vfmaq_lane_f32::<0>(s2, y2, x0);
+        s3 = vfmaq_lane_f32::<0>(s3, y3, x0);
+        unsafe {
+            vst1q_f32(sum_out, s0);
+            vst1q_f32(sum_out.add(4), s1);
+            vst1q_f32(sum_out.add(8), s2);
+            vst1q_f32(sum_out.add(12), s3);
+        }
+    }
+
+    /// Computes groups of eight adjacent pitch correlations with NEON in the
+    /// exact 8-lane FMA summation order of libopus's `celt_pitch_xcorr_avx2`.
+    #[inline]
+    pub fn pitch_xcorr_8_exact(
+        x: &[f32],
+        y: &[f32],
+        len: usize,
+        max_pitch: usize,
+        xcorr: &mut [f32],
+    ) -> bool {
+        if !has_neon() {
+            return false;
+        }
+        assert!(len > 0);
+        assert_eq!(max_pitch % 8, 0);
+        assert!(x.len() >= len);
+        assert!(y.len() >= len + max_pitch.saturating_sub(1));
+        assert!(xcorr.len() >= max_pitch);
+
+        // SAFETY: The assertions cover all x loads within `len`, all y loads
+        // within `len + max_pitch - 1`, and all stores within `max_pitch`.
+        unsafe { pitch_xcorr_8_exact_neon(x, y, len, max_pitch, xcorr) };
+        true
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn pitch_xcorr_8_exact_neon(
+        x: &[f32],
+        y: &[f32],
+        len: usize,
+        max_pitch: usize,
+        xcorr: &mut [f32],
+    ) {
+        let x_ptr = x.as_ptr();
+        let y_ptr = y.as_ptr();
+        let out_ptr = xcorr.as_mut_ptr();
+        for lag in (0..max_pitch).step_by(8) {
+            // SAFETY: Validated once in `pitch_xcorr_8_exact`.
+            unsafe {
+                xcorr_kernel_8_exact_neon(x_ptr, y_ptr.add(lag), out_ptr.add(lag), len);
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn xcorr_kernel_8_exact_neon(
+        x: *const f32,
+        y: *const f32,
+        output: *mut f32,
+        len: usize,
+    ) {
+        let zero = vdupq_n_f32(0.0);
+        let mut lo0 = zero;
+        let mut hi0 = zero;
+        let mut lo1 = zero;
+        let mut hi1 = zero;
+        let mut lo2 = zero;
+        let mut hi2 = zero;
+        let mut lo3 = zero;
+        let mut hi3 = zero;
+        let mut lo4 = zero;
+        let mut hi4 = zero;
+        let mut lo5 = zero;
+        let mut hi5 = zero;
+        let mut lo6 = zero;
+        let mut hi6 = zero;
+        let mut lo7 = zero;
+        let mut hi7 = zero;
+
+        let mut i = 0usize;
+        while i + 8 <= len {
+            // SAFETY: Eight x values and at least 15 y values remain
+            // (`y[i..i + 15]` is always inside `y[..len + 7]`).
+            let (x_lo, x_hi, y0, y1, y2, y_9, y_10, y_11) = unsafe {
+                (
+                    vld1q_f32(x.add(i)),
+                    vld1q_f32(x.add(i + 4)),
+                    vld1q_f32(y.add(i)),
+                    vld1q_f32(y.add(i + 4)),
+                    vld1q_f32(y.add(i + 8)),
+                    vld1q_f32(y.add(i + 9)),
+                    vld1q_f32(y.add(i + 10)),
+                    vld1q_f32(y.add(i + 11)),
+                )
+            };
+
+            lo0 = vfmaq_f32(lo0, x_lo, y0);
+            hi0 = vfmaq_f32(hi0, x_hi, y1);
+
+            lo1 = vfmaq_f32(lo1, x_lo, vextq_f32::<1>(y0, y1));
+            hi1 = vfmaq_f32(hi1, x_hi, vextq_f32::<1>(y1, y2));
+
+            lo2 = vfmaq_f32(lo2, x_lo, vextq_f32::<2>(y0, y1));
+            hi2 = vfmaq_f32(hi2, x_hi, vextq_f32::<2>(y1, y2));
+
+            lo3 = vfmaq_f32(lo3, x_lo, vextq_f32::<3>(y0, y1));
+            hi3 = vfmaq_f32(hi3, x_hi, vextq_f32::<3>(y1, y2));
+
+            lo4 = vfmaq_f32(lo4, x_lo, y1);
+            hi4 = vfmaq_f32(hi4, x_hi, y2);
+
+            lo5 = vfmaq_f32(lo5, x_lo, vextq_f32::<1>(y1, y2));
+            hi5 = vfmaq_f32(hi5, x_hi, y_9);
+
+            lo6 = vfmaq_f32(lo6, x_lo, vextq_f32::<2>(y1, y2));
+            hi6 = vfmaq_f32(hi6, x_hi, y_10);
+
+            lo7 = vfmaq_f32(lo7, x_lo, vextq_f32::<3>(y1, y2));
+            hi7 = vfmaq_f32(hi7, x_hi, y_11);
+
+            i += 8;
+        }
+
+        if i != len {
+            let remaining = len - i;
+            let mut x_tail = [0.0f32; 8];
+            let mut y_tail = [0.0f32; 16];
+            // SAFETY: `remaining` is in `1..=7`, so `x[i..len]` and
+            // `y[i..len + 7]` fit inside the caller-validated ranges and local arrays.
+            unsafe {
+                core::ptr::copy_nonoverlapping(x.add(i), x_tail.as_mut_ptr(), remaining);
+                core::ptr::copy_nonoverlapping(y.add(i), y_tail.as_mut_ptr(), remaining + 7);
+                let x_lo = vld1q_f32(x_tail.as_ptr());
+                let x_hi = vld1q_f32(x_tail.as_ptr().add(4));
+                let y0 = vld1q_f32(y_tail.as_ptr());
+                let y1 = vld1q_f32(y_tail.as_ptr().add(4));
+                let y2 = vld1q_f32(y_tail.as_ptr().add(8));
+                let y3 = vld1q_f32(y_tail.as_ptr().add(12));
+
+                lo0 = vfmaq_f32(lo0, x_lo, y0);
+                hi0 = vfmaq_f32(hi0, x_hi, y1);
+                lo1 = vfmaq_f32(lo1, x_lo, vextq_f32::<1>(y0, y1));
+                hi1 = vfmaq_f32(hi1, x_hi, vextq_f32::<1>(y1, y2));
+                lo2 = vfmaq_f32(lo2, x_lo, vextq_f32::<2>(y0, y1));
+                hi2 = vfmaq_f32(hi2, x_hi, vextq_f32::<2>(y1, y2));
+                lo3 = vfmaq_f32(lo3, x_lo, vextq_f32::<3>(y0, y1));
+                hi3 = vfmaq_f32(hi3, x_hi, vextq_f32::<3>(y1, y2));
+                lo4 = vfmaq_f32(lo4, x_lo, y1);
+                hi4 = vfmaq_f32(hi4, x_hi, y2);
+                lo5 = vfmaq_f32(lo5, x_lo, vextq_f32::<1>(y1, y2));
+                hi5 = vfmaq_f32(hi5, x_hi, vextq_f32::<1>(y2, y3));
+                lo6 = vfmaq_f32(lo6, x_lo, vextq_f32::<2>(y1, y2));
+                hi6 = vfmaq_f32(hi6, x_hi, vextq_f32::<2>(y2, y3));
+                lo7 = vfmaq_f32(lo7, x_lo, vextq_f32::<3>(y1, y2));
+                hi7 = vfmaq_f32(hi7, x_hi, vextq_f32::<3>(y2, y3));
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn reduce8(lo: float32x4_t, hi: float32x4_t) -> f32 {
+            // `s = [a0+a4, a1+a5, a2+a6, a3+a7]`
+            // `((a0+a4) + (a1+a5)) + ((a2+a6) + (a3+a7))` matches AVX2 `hadd` order.
+            let s = vaddq_f32(lo, hi);
+            let p = vpadd_f32(vget_low_f32(s), vget_high_f32(s));
+            vget_lane_f32::<0>(p) + vget_lane_f32::<1>(p)
+        }
+
+        // SAFETY: The checked wrapper reserves eight outputs for this group.
+        unsafe {
+            *output = reduce8(lo0, hi0);
+            *output.add(1) = reduce8(lo1, hi1);
+            *output.add(2) = reduce8(lo2, hi2);
+            *output.add(3) = reduce8(lo3, hi3);
+            *output.add(4) = reduce8(lo4, hi4);
+            *output.add(5) = reduce8(lo5, hi5);
+            *output.add(6) = reduce8(lo6, hi6);
+            *output.add(7) = reduce8(lo7, hi7);
+        }
+    }
+
+    /// NEON pre-projection for `op_pvq_search_with_scratch`: extracts signs,
+    /// takes `abs(x)`, and when `k > (n >> 1)` performs the L1 projection
+    /// (`iy[j] = (rcp * x[j]) as i32`, `y[j] = 2 * iy[j]`) in 4-wide NEON
+    /// while preserving scalar `sum`, `xy`, `yy` reduction order (100% bit-exact!).
+    #[inline]
+    pub fn pvq_search_full_neon(
+        x: &mut [f32],
+        iy: &mut [i32],
+        y: &mut [f32],
+        signx: &mut [u8],
+        n: usize,
+        k: usize,
+    ) -> f32 {
+        assert!(n > 0);
+        assert!(x.len() >= n);
+        assert!(iy.len() >= n);
+        assert!(y.len() >= n);
+        assert!(signx.len() >= n);
+        if !has_neon() {
+            return pvq_search_full_scalar(x, iy, y, signx, n, k);
+        }
+        // SAFETY: Assertions above validate all four slices for `n > 0` elements
+        // and `has_neon()` confirms NEON support.
+        unsafe { pvq_search_full_neon_inner(x, iy, y, signx, n, k) }
+    }
+
+    fn pvq_search_full_scalar(
+        x: &mut [f32],
+        iy: &mut [i32],
+        y: &mut [f32],
+        signx: &mut [u8],
+        n: usize,
+        k: usize,
+    ) -> f32 {
+        for j in 0..n {
+            signx[j] = u8::from(x[j] < 0.0);
+            x[j] = x[j].abs();
+        }
+        let mut xy = 0.0f32;
+        let mut yy = 0.0f32;
+        let mut pulses_left = k as i32;
+        if k > (n >> 1) {
+            let mut sum = 0.0f32;
+            for &v in &x[..n] {
+                sum += v;
+            }
+            if !(sum > 1e-15 && sum < 64.0) {
+                x[0] = 1.0;
+                x[1..n].fill(0.0);
+                sum = 1.0;
+            }
+            let rcp = (k as f32 + 0.8) / sum;
+            for j in 0..n {
+                let q = (rcp * x[j]) as i32;
+                iy[j] = q;
+                let yf = q as f32;
+                yy += yf * yf;
+                xy += x[j] * yf;
+                y[j] = yf * 2.0;
+                pulses_left -= q;
+            }
+        } else {
+            iy[..n].fill(0);
+            y[..n].fill(0.0);
+        }
+        if pulses_left > n as i32 + 3 {
+            let tmp = pulses_left as f32;
+            yy += tmp * tmp;
+            yy += tmp * y[0];
+            iy[0] += pulses_left;
+            pulses_left = 0;
+        }
+        for _ in 0..pulses_left {
+            yy += 1.0;
+            let best_id = pvq_best_candidate_scalar(x, y, xy, yy, n);
+            xy += x[best_id];
+            yy += y[best_id];
+            y[best_id] += 2.0;
+            iy[best_id] += 1;
+        }
+        for j in 0..n {
+            if signx[j] != 0 {
+                iy[j] = -iy[j];
+            }
+        }
+        yy
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn pvq_search_full_neon_inner(
+        x: &mut [f32],
+        iy: &mut [i32],
+        y: &mut [f32],
+        signx: &mut [u8],
+        n: usize,
+        k: usize,
+    ) -> f32 {
+        use core::arch::aarch64::{
+            vabsq_f32, vaddvq_s32, vcltq_f32, vcvtq_f32_s32, vcvtq_s32_f32, veorq_s32, vld1q_s32,
+            vreinterpretq_s32_u32, vsubq_s32,
+        };
+        let xp = x.as_mut_ptr();
+        let yp = y.as_mut_ptr();
+        let iyp = iy.as_mut_ptr();
+        let sp = signx.as_mut_ptr();
+        let zero_f = vdupq_n_f32(0.0);
+
+        // Extract sign bits and take `abs(x)` in 4-wide NEON. Keep exact
+        // left-to-right `sum` when `k > (n >> 1)` so `rcp` and `iy` are
+        // bit-identical to scalar.
+        let mut sum = 0.0f32;
+        let do_project = k > (n >> 1);
+        let mut j = 0usize;
+        while j + 4 <= n {
+            // SAFETY: `j + 4 <= n` validated by wrapper.
+            let xv = unsafe { vld1q_f32(xp.add(j)) };
+            let neg = vcltq_f32(xv, zero_f);
+            let ax = vabsq_f32(xv);
+            // SAFETY: `j + 4 <= n` validated by wrapper.
+            unsafe { vst1q_f32(xp.add(j), ax) };
+            let mut neg_lanes = [0u32; 4];
+            unsafe { vst1q_u32(neg_lanes.as_mut_ptr(), neg) };
+            unsafe {
+                *sp.add(j) = u8::from(neg_lanes[0] != 0);
+                *sp.add(j + 1) = u8::from(neg_lanes[1] != 0);
+                *sp.add(j + 2) = u8::from(neg_lanes[2] != 0);
+                *sp.add(j + 3) = u8::from(neg_lanes[3] != 0);
+            }
+            if do_project {
+                let mut ax_lanes = [0.0f32; 4];
+                unsafe { vst1q_f32(ax_lanes.as_mut_ptr(), ax) };
+                sum = (((sum + ax_lanes[0]) + ax_lanes[1]) + ax_lanes[2]) + ax_lanes[3];
+            }
+            j += 4;
+        }
+        while j < n {
+            // SAFETY: `j < n`.
+            let v = unsafe { *xp.add(j) };
+            unsafe {
+                *sp.add(j) = u8::from(v < 0.0);
+                let av = v.abs();
+                *xp.add(j) = av;
+                if do_project {
+                    sum += av;
+                }
+            }
+            j += 1;
+        }
+
+        let mut xy = 0.0f32;
+        let mut yy = 0.0f32;
+        let mut pulses_left = k as i32;
+
+        if do_project {
+            if !(sum > 1e-15 && sum < 64.0) {
+                // SAFETY: `n > 0`.
+                unsafe {
+                    *xp = 1.0;
+                    for idx in 1..n {
+                        *xp.add(idx) = 0.0;
+                    }
+                }
+                sum = 1.0;
+            }
+            let rcp = (k as f32 + 0.8) / sum;
+            let rcp4 = vdupq_n_f32(rcp);
+            let two4 = vdupq_n_f32(2.0);
+            let mut jj = 0usize;
+            while jj + 4 <= n {
+                // SAFETY: `jj + 4 <= n`.
+                let xv = unsafe { vld1q_f32(xp.add(jj)) };
+                let qv = vcvtq_s32_f32(vmulq_f32(rcp4, xv));
+                let yfv = vcvtq_f32_s32(qv);
+                let y2v = vmulq_f32(yfv, two4);
+                let yyv = vmulq_f32(yfv, yfv);
+                let xyv = vmulq_f32(xv, yfv);
+                // SAFETY: `jj + 4 <= n`.
+                unsafe {
+                    vst1q_s32(iyp.add(jj), qv);
+                    vst1q_f32(yp.add(jj), y2v);
+                }
+                pulses_left -= vaddvq_s32(qv);
+                let mut yya = [0.0f32; 4];
+                let mut xya = [0.0f32; 4];
+                unsafe {
+                    vst1q_f32(yya.as_mut_ptr(), yyv);
+                    vst1q_f32(xya.as_mut_ptr(), xyv);
+                }
+                yy = (((yy + yya[0]) + yya[1]) + yya[2]) + yya[3];
+                xy = (((xy + xya[0]) + xya[1]) + xya[2]) + xya[3];
+                jj += 4;
+            }
+            while jj < n {
+                // SAFETY: `jj < n`.
+                unsafe {
+                    let xv = *xp.add(jj);
+                    let q = (rcp * xv) as i32;
+                    *iyp.add(jj) = q;
+                    let yf = q as f32;
+                    yy += yf * yf;
+                    xy += xv * yf;
+                    *yp.add(jj) = yf * 2.0;
+                    pulses_left -= q;
+                }
+                jj += 1;
+            }
+        } else {
+            // SAFETY: `n` elements validated on `iy` and `y`.
+            unsafe {
+                core::ptr::write_bytes(iyp, 0, n);
+                core::ptr::write_bytes(yp, 0, n);
+            }
+        }
+
+        if pulses_left > n as i32 + 3 {
+            let tmp = pulses_left as f32;
+            yy += tmp * tmp;
+            // SAFETY: `n > 0`.
+            unsafe {
+                yy += tmp * *yp;
+                *iyp += pulses_left;
+            }
+            pulses_left = 0;
+        }
+
+        if pulses_left > 0 {
+            let (_new_xy, new_yy) =
+                unsafe { pvq_search_pulses_neon_inner(x, y, iy, xy, yy, n, pulses_left) };
+            yy = new_yy;
+        }
+
+        // Branchless sign restore (`(iy ^ mask) - mask`).
+        let mut jj = 0usize;
+        while jj + 4 <= n {
+            // SAFETY: `jj + 4 <= n`.
+            unsafe {
+                let iv = vld1q_s32(iyp.add(jj));
+                let m_arr = [
+                    -(*sp.add(jj) as i32) as u32,
+                    -(*sp.add(jj + 1) as i32) as u32,
+                    -(*sp.add(jj + 2) as i32) as u32,
+                    -(*sp.add(jj + 3) as i32) as u32,
+                ];
+                let mv = vreinterpretq_s32_u32(vld1q_u32(m_arr.as_ptr()));
+                let out = vsubq_s32(veorq_s32(iv, mv), mv);
+                vst1q_s32(iyp.add(jj), out);
+            }
+            jj += 4;
+        }
+        while jj < n {
+            // SAFETY: `jj < n`.
+            unsafe {
+                let m = -(*sp.add(jj) as i32);
+                *iyp.add(jj) = (*iyp.add(jj) ^ m).wrapping_sub(m);
+            }
+            jj += 1;
+        }
+        yy
+    }
+
+    /// Runs the full CELT PVQ pulse-placement loop (`pulses_left` iterations)
+    /// using completely branchless 4-lane / 8-lane NEON scans (`vcgtq_f32` +
+    /// `vbslq_f32`/`vbslq_u32`) with exact cross-multiplied ratio comparisons
+    /// and smallest-index-wins tie-breaking. Returns updated `(xy, yy)`.
+    #[inline]
+    pub fn pvq_search_pulses_neon(
+        x: &[f32],
+        y: &mut [f32],
+        iy: &mut [i32],
+        mut xy: f32,
+        mut yy: f32,
+        n: usize,
+        pulses_left: i32,
+    ) -> (f32, f32) {
+        assert!(n > 0);
+        assert!(x.len() >= n);
+        assert!(y.len() >= n);
+        assert!(iy.len() >= n);
+        if pulses_left <= 0 {
+            return (xy, yy);
+        }
+        if !has_neon() {
+            for _ in 0..pulses_left {
+                yy += 1.0;
+                let best_id = pvq_best_candidate_scalar(x, y, xy, yy, n);
+                xy += x[best_id];
+                yy += y[best_id];
+                y[best_id] += 2.0;
+                iy[best_id] += 1;
+            }
+            return (xy, yy);
+        }
+        // SAFETY: Assertions above validate `x[..n]`, `y[..n]`, and `iy[..n]`
+        // with `n > 0`, and `has_neon()` confirms NEON support.
+        unsafe { pvq_search_pulses_neon_inner(x, y, iy, xy, yy, n, pulses_left) }
+    }
+
+    #[target_feature(enable = "neon")]
+    unsafe fn pvq_search_pulses_neon_inner(
+        x: &[f32],
+        y: &mut [f32],
+        iy: &mut [i32],
+        mut xy: f32,
+        mut yy: f32,
+        n: usize,
+        pulses_left: i32,
+    ) -> (f32, f32) {
+        let xp = x.as_ptr();
+        let yp = y.as_mut_ptr();
+        let iyp = iy.as_mut_ptr();
+        let init_idx0_arr = [0u32, 1, 2, 3];
+        let init_idx1_arr = [4u32, 5, 6, 7];
+        // SAFETY: Local 4-element arrays.
+        let init_idx0 = unsafe { vld1q_u32(init_idx0_arr.as_ptr()) };
+        let init_idx1 = unsafe { vld1q_u32(init_idx1_arr.as_ptr()) };
+        let four4 = vdupq_n_u32(4);
+        let eight4 = vdupq_n_u32(8);
+
+        if n >= 16 {
+            for _ in 0..pulses_left {
+                yy += 1.0;
+                let xy4 = vdupq_n_f32(xy);
+                let yy4 = vdupq_n_f32(yy);
+                // SAFETY: `n >= 16` covers `[0..8)` on both `xp` and `yp`.
+                let (x0, y0, x1, y1) = unsafe {
+                    (
+                        vld1q_f32(xp),
+                        vld1q_f32(yp),
+                        vld1q_f32(xp.add(4)),
+                        vld1q_f32(yp.add(4)),
+                    )
+                };
+                let s0 = vaddq_f32(xy4, x0);
+                let mut bn0 = vmulq_f32(s0, s0);
+                let mut bd0 = vaddq_f32(yy4, y0);
+                let mut bi0 = init_idx0;
+
+                let s1 = vaddq_f32(xy4, x1);
+                let mut bn1 = vmulq_f32(s1, s1);
+                let mut bd1 = vaddq_f32(yy4, y1);
+                let mut bi1 = init_idx1;
+
+                let mut idx0 = vaddq_u32(init_idx0, eight4);
+                let mut idx1 = vaddq_u32(init_idx1, eight4);
+                let mut j = 8usize;
+                while j + 8 <= n {
+                    // SAFETY: `j + 8 <= n <= x.len(), y.len()`.
+                    let (vx0, vy0, vx1, vy1) = unsafe {
+                        (
+                            vld1q_f32(xp.add(j)),
+                            vld1q_f32(yp.add(j)),
+                            vld1q_f32(xp.add(j + 4)),
+                            vld1q_f32(yp.add(j + 4)),
+                        )
+                    };
+                    let n0 = vaddq_f32(xy4, vx0);
+                    let n0 = vmulq_f32(n0, n0);
+                    let d0 = vaddq_f32(yy4, vy0);
+                    let m0 = vcgtq_f32(vmulq_f32(bd0, n0), vmulq_f32(d0, bn0));
+                    bn0 = vbslq_f32(m0, n0, bn0);
+                    bd0 = vbslq_f32(m0, d0, bd0);
+                    bi0 = vbslq_u32(m0, idx0, bi0);
+
+                    let n1 = vaddq_f32(xy4, vx1);
+                    let n1 = vmulq_f32(n1, n1);
+                    let d1 = vaddq_f32(yy4, vy1);
+                    let m1 = vcgtq_f32(vmulq_f32(bd1, n1), vmulq_f32(d1, bn1));
+                    bn1 = vbslq_f32(m1, n1, bn1);
+                    bd1 = vbslq_f32(m1, d1, bd1);
+                    bi1 = vbslq_u32(m1, idx1, bi1);
+
+                    idx0 = vaddq_u32(idx0, eight4);
+                    idx1 = vaddq_u32(idx1, eight4);
+                    j += 8;
+                }
+                if j + 4 <= n {
+                    // SAFETY: `j + 4 <= n`.
+                    let (vx0, vy0) = unsafe { (vld1q_f32(xp.add(j)), vld1q_f32(yp.add(j))) };
+                    let n0 = vaddq_f32(xy4, vx0);
+                    let n0 = vmulq_f32(n0, n0);
+                    let d0 = vaddq_f32(yy4, vy0);
+                    let m0 = vcgtq_f32(vmulq_f32(bd0, n0), vmulq_f32(d0, bn0));
+                    bn0 = vbslq_f32(m0, n0, bn0);
+                    bd0 = vbslq_f32(m0, d0, bd0);
+                    bi0 = vbslq_u32(m0, idx0, bi0);
+                    j += 4;
+                }
+
+                // Merge group 1 into group 0; exact ties prefer smaller index (`bi1 < bi0`).
+                let lhs = vmulq_f32(bd0, bn1);
+                let rhs = vmulq_f32(bd1, bn0);
+                let gt = vcgtq_f32(lhs, rhs);
+                let eq = vceqq_f32(lhs, rhs);
+                let tie_win = core::arch::aarch64::vandq_u32(
+                    eq,
+                    core::arch::aarch64::vcltq_u32(bi1, bi0),
+                );
+                let take1 = core::arch::aarch64::vorrq_u32(gt, tie_win);
+                bn0 = vbslq_f32(take1, bn1, bn0);
+                bd0 = vbslq_f32(take1, bd1, bd0);
+                bi0 = vbslq_u32(take1, bi1, bi0);
+
+                let (mut best_num, mut best_den, mut best_id) = reduce_4_best(bn0, bd0, bi0);
+                while j < n {
+                    // SAFETY: `j < n`.
+                    let (xv, yv) = unsafe { (*xp.add(j), *yp.add(j)) };
+                    let rxy = (xy + xv) * (xy + xv);
+                    let ryy = yy + yv;
+                    let better = best_den * rxy > ryy * best_num;
+                    best_den = if better { ryy } else { best_den };
+                    best_num = if better { rxy } else { best_num };
+                    best_id = if better { j } else { best_id };
+                    j += 1;
+                }
+                // SAFETY: `best_id < n <= x.len(), y.len(), iy.len()`.
+                unsafe {
+                    xy += *xp.add(best_id);
+                    yy += *yp.add(best_id);
+                    *yp.add(best_id) += 2.0;
+                    *iyp.add(best_id) += 1;
+                }
+            }
+        } else if n >= 8 {
+            for _ in 0..pulses_left {
+                yy += 1.0;
+                let xy4 = vdupq_n_f32(xy);
+                let yy4 = vdupq_n_f32(yy);
+                // SAFETY: `n >= 8` covers `[0..4)`.
+                let (x0, y0) = unsafe { (vld1q_f32(xp), vld1q_f32(yp)) };
+                let s0 = vaddq_f32(xy4, x0);
+                let mut bn0 = vmulq_f32(s0, s0);
+                let mut bd0 = vaddq_f32(yy4, y0);
+                let mut bi0 = init_idx0;
+                let mut idx0 = init_idx1;
+                let mut j = 4usize;
+                while j + 4 <= n {
+                    // SAFETY: `j + 4 <= n`.
+                    let (vx0, vy0) = unsafe { (vld1q_f32(xp.add(j)), vld1q_f32(yp.add(j))) };
+                    let n0 = vaddq_f32(xy4, vx0);
+                    let n0 = vmulq_f32(n0, n0);
+                    let d0 = vaddq_f32(yy4, vy0);
+                    let m0 = vcgtq_f32(vmulq_f32(bd0, n0), vmulq_f32(d0, bn0));
+                    bn0 = vbslq_f32(m0, n0, bn0);
+                    bd0 = vbslq_f32(m0, d0, bd0);
+                    bi0 = vbslq_u32(m0, idx0, bi0);
+                    idx0 = vaddq_u32(idx0, four4);
+                    j += 4;
+                }
+                let (mut best_num, mut best_den, mut best_id) = reduce_4_best(bn0, bd0, bi0);
+                while j < n {
+                    // SAFETY: `j < n`.
+                    let (xv, yv) = unsafe { (*xp.add(j), *yp.add(j)) };
+                    let rxy = (xy + xv) * (xy + xv);
+                    let ryy = yy + yv;
+                    let better = best_den * rxy > ryy * best_num;
+                    best_den = if better { ryy } else { best_den };
+                    best_num = if better { rxy } else { best_num };
+                    best_id = if better { j } else { best_id };
+                    j += 1;
+                }
+                // SAFETY: `best_id < n`.
+                unsafe {
+                    xy += *xp.add(best_id);
+                    yy += *yp.add(best_id);
+                    *yp.add(best_id) += 2.0;
+                    *iyp.add(best_id) += 1;
+                }
+            }
+        } else {
+            for _ in 0..pulses_left {
+                yy += 1.0;
+                let mut best_id = 0usize;
+                // SAFETY: `n > 0`.
+                let mut best_num = unsafe { xy + *xp };
+                best_num *= best_num;
+                let mut best_den = unsafe { yy + *yp };
+                for j in 1..n {
+                    // SAFETY: `j < n`.
+                    let (xv, yv) = unsafe { (*xp.add(j), *yp.add(j)) };
+                    let rxy = (xy + xv) * (xy + xv);
+                    let ryy = yy + yv;
+                    let better = best_den * rxy > ryy * best_num;
+                    best_den = if better { ryy } else { best_den };
+                    best_num = if better { rxy } else { best_num };
+                    best_id = if better { j } else { best_id };
+                }
+                // SAFETY: `best_id < n`.
+                unsafe {
+                    xy += *xp.add(best_id);
+                    yy += *yp.add(best_id);
+                    *yp.add(best_id) += 2.0;
+                    *iyp.add(best_id) += 1;
+                }
+            }
+        }
+        (xy, yy)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn reduce_4_best(
+        bn: float32x4_t,
+        bd: float32x4_t,
+        bi: core::arch::aarch64::uint32x4_t,
+    ) -> (f32, f32, usize) {
+        let mut nums = [0.0f32; 4];
+        let mut dens = [0.0f32; 4];
+        let mut ids = [0u32; 4];
+        // SAFETY: Local 4-element arrays.
+        unsafe {
+            vst1q_f32(nums.as_mut_ptr(), bn);
+            vst1q_f32(dens.as_mut_ptr(), bd);
+            vst1q_u32(ids.as_mut_ptr(), bi);
+        }
+        let mut best_num = nums[0];
+        let mut best_den = dens[0];
+        let mut best_id = ids[0] as usize;
+        for lane in 1..4 {
+            let rxy = nums[lane];
+            let ryy = dens[lane];
+            let id = ids[lane] as usize;
+            let lhs = best_den * rxy;
+            let rhs = ryy * best_num;
+            let better = (lhs > rhs) | ((lhs == rhs) & (id < best_id));
+            best_den = if better { ryy } else { best_den };
+            best_num = if better { rxy } else { best_num };
+            best_id = if better { id } else { best_id };
+        }
+        (best_num, best_den, best_id)
+    }
+
+    #[inline]
+    fn pvq_best_candidate_scalar(x: &[f32], y: &[f32], xy: f32, yy: f32, n: usize) -> usize {
+        let mut best_id = 0usize;
+        let mut best_num = xy + x[0];
+        best_num *= best_num;
+        let mut best_den = yy + y[0];
+        for j in 1..n {
+            let rxy = (xy + x[j]) * (xy + x[j]);
+            let ryy = yy + y[j];
+            let better = best_den * rxy > ryy * best_num;
+            best_den = if better { ryy } else { best_den };
+            best_num = if better { rxy } else { best_num };
+            best_id = if better { j } else { best_id };
+        }
+        best_id
     }
 
     #[target_feature(enable = "neon")]
@@ -1029,7 +3032,11 @@ mod aarch64 {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub use aarch64::{dual_inner_prod_f32, fft_radix5_neon, pitch_xcorr_4};
+pub use aarch64::{
+    convert_i24_to_f32_neon, dual_inner_prod_f32, fft_radix2_m4_neon, fft_radix3_neon,
+    fft_radix4_m1_neon, fft_radix4_neon, fft_radix5_neon, fft_radix5_trunk_neon, pitch_xcorr_4,
+    pitch_xcorr_8_exact, pvq_search_full_neon, pvq_search_pulses_neon, round_f32_to_i32_even,
+};
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64 {
@@ -2553,6 +4560,54 @@ mod tests {
                     "imag, m={m}, index={index}"
                 );
             }
+
+            let mut actual_trunk = (0..5 * m).map(sample).collect::<Vec<_>>();
+            let mut expected_trunk = actual_trunk.clone();
+            for u in 0..m {
+                let s0 = expected_trunk[u];
+                let s1 = mul(expected_trunk[m + u], twiddles[u]);
+                let s2 = mul(expected_trunk[2 * m + u], twiddles[m + u]);
+                let s3 = mul(expected_trunk[3 * m + u], twiddles[2 * m + u]);
+                let s4 = mul(expected_trunk[4 * m + u], twiddles[3 * m + u]);
+                let s7 = add(s1, s4);
+                let s10 = sub(s1, s4);
+                let s8 = add(s2, s3);
+                let s9 = sub(s2, s3);
+                expected_trunk[u] = Complex32::new(s0.r + (s7.r + s8.r), s0.i + (s7.i + s8.i));
+                let s5 = Complex32::new(
+                    s0.r + (s7.r * ya.r + s8.r * yb.r),
+                    s0.i + (s7.i * ya.r + s8.i * yb.r),
+                );
+                let s6 = Complex32::new(s10.i * ya.i + s9.i * yb.i, -(s10.r * ya.i + s9.r * yb.i));
+                expected_trunk[m + u] = sub(s5, s6);
+                expected_trunk[4 * m + u] = add(s5, s6);
+                let s11 = Complex32::new(
+                    s0.r + (s7.r * yb.r + s8.r * ya.r),
+                    s0.i + (s7.i * yb.r + s8.i * ya.r),
+                );
+                let s12 = Complex32::new(s9.i * ya.i - s10.i * yb.i, s10.r * yb.i - s9.r * ya.i);
+                expected_trunk[2 * m + u] = add(s11, s12);
+                expected_trunk[3 * m + u] = sub(s11, s12);
+            }
+            assert!(super::fft_radix5_trunk_neon(
+                &mut actual_trunk,
+                &twiddles,
+                ya,
+                yb,
+                m
+            ));
+            for (index, (got, want)) in actual_trunk.iter().zip(&expected_trunk).enumerate() {
+                assert_eq!(
+                    got.r.to_bits(),
+                    want.r.to_bits(),
+                    "trunk real, m={m}, index={index}"
+                );
+                assert_eq!(
+                    got.i.to_bits(),
+                    want.i.to_bits(),
+                    "trunk imag, m={m}, index={index}"
+                );
+            }
         }
 
         assert!(!super::fft_radix5_neon(
@@ -2871,5 +4926,431 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cwrs_table_roundtrips_small_and_large_magnitudes_and_rejects_invalid_inputs() {
+        const N_MAX: usize = 6;
+        const K_MAX: usize = 10;
+        let mut rect = vec![0u32; (N_MAX + 1) * (K_MAX + 2)];
+        let stride = K_MAX + 2;
+        for k in 1..=K_MAX + 1 {
+            rect[stride + k] = 1;
+        }
+        for n in 2..=N_MAX {
+            rect[n * stride + 1] = 1;
+            for k in 2..=K_MAX + 1 {
+                rect[n * stride + k] = rect[(n - 1) * stride + k]
+                    + rect[n * stride + (k - 1)]
+                    + rect[(n - 1) * stride + (k - 1)];
+            }
+        }
+        let mut data = [0u32; (N_MAX + 1) * (K_MAX + 2)];
+        let mut offsets = [0u16; N_MAX + 2];
+        let mut pos = 0usize;
+        for n in 0..=N_MAX {
+            offsets[n] = pos as u16;
+            if n >= 2 {
+                for k in 0..=K_MAX + 1 {
+                    data[pos] = rect[n * stride + k];
+                    pos += 1;
+                }
+            }
+        }
+        offsets[N_MAX + 1] = pos as u16;
+        let table = super::CwrsTable::new(data, offsets);
+
+        for n in 2..=4usize {
+            let max_k = if n == 2 { 10 } else if n == 3 { 8 } else { 5 };
+            for k in 1..=max_k {
+                let total = rect[n * stride + k] + rect[n * stride + k + 1];
+                for idx in 0..total {
+                    let mut pulses = [99i32; 4];
+                    let energy = table.decode_index(n, k, idx, &mut pulses[..n]).unwrap();
+                    let l1: usize = pulses[..n].iter().map(|v| v.unsigned_abs() as usize).sum();
+                    let l2: i32 = pulses[..n].iter().map(|v| v * v).sum();
+                    assert_eq!(l1, k, "n={n}, k={k}, idx={idx}");
+                    assert_eq!(energy, l2, "n={n}, k={k}, idx={idx}");
+                    let (re_idx, re_total) = table.encode_index(n, k, &pulses[..n]).unwrap();
+                    assert_eq!(re_idx, idx, "n={n}, k={k}, pulses={:?}", &pulses[..n]);
+                    assert_eq!(re_total, total, "n={n}, k={k}");
+                }
+            }
+        }
+
+        // Invalid dimensions, k, and buffer lengths are rejected cleanly.
+        assert_eq!(table.decode_index(0, 1, 0, &mut []), None);
+        assert_eq!(table.decode_index(1, 1, 0, &mut [0]), None);
+        assert_eq!(table.decode_index(2, 0, 0, &mut [0; 2]), None);
+        assert_eq!(table.decode_index(N_MAX + 1, 1, 0, &mut [0; 7]), None);
+        assert_eq!(table.decode_index(3, K_MAX + 2, 0, &mut [0; 3]), None);
+        assert_eq!(table.decode_index(3, 2, 0, &mut [0; 2]), None);
+        assert_eq!(table.encode_index(0, 1, &[]), None);
+        assert_eq!(table.encode_index(1, 1, &[1]), None);
+        assert_eq!(table.encode_index(2, 0, &[0, 0]), None);
+        assert_eq!(table.encode_index(N_MAX + 1, 1, &[0; N_MAX + 1]), None);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_fft_radix2_3_4_match_scalar_butterflies_bit_exactly() {
+        let add = |a: Complex32, b: Complex32| Complex32::new(a.r + b.r, a.i + b.i);
+        let sub = |a: Complex32, b: Complex32| Complex32::new(a.r - b.r, a.i - b.i);
+        let mul = |a: Complex32, b: Complex32| {
+            Complex32::new(a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r)
+        };
+        let sample = |i: usize| {
+            Complex32::new(
+                ((i * 19 + 7) as f32 * 0.063).sin(),
+                ((i * 31 + 11) as f32 * 0.047).cos(),
+            )
+        };
+
+        // Radix-2 m == 4
+        for n in [1usize, 3, 15] {
+            let mut actual = (0..8 * n).map(sample).collect::<Vec<_>>();
+            let mut expected = actual.clone();
+            let tw = 0.707_106_77f32;
+            for block in expected.chunks_exact_mut(8) {
+                let t0 = block[4];
+                block[4] = sub(block[0], t0);
+                block[0] = add(block[0], t0);
+
+                let g1 = block[5];
+                let t1 = Complex32::new((g1.r + g1.i) * tw, (g1.i - g1.r) * tw);
+                block[5] = sub(block[1], t1);
+                block[1] = add(block[1], t1);
+
+                let g2 = block[6];
+                let t2 = Complex32::new(g2.i, -g2.r);
+                block[6] = sub(block[2], t2);
+                block[2] = add(block[2], t2);
+
+                let g3 = block[7];
+                let t3 = Complex32::new((g3.i - g3.r) * tw, -((g3.r + g3.i) * tw));
+                block[7] = sub(block[3], t3);
+                block[3] = add(block[3], t3);
+            }
+            assert!(super::fft_radix2_m4_neon(&mut actual, n));
+            for (idx, (g, w)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(g.r.to_bits(), w.r.to_bits(), "r2m4 real n={n} idx={idx}");
+                assert_eq!(g.i.to_bits(), w.i.to_bits(), "r2m4 imag n={n} idx={idx}");
+            }
+        }
+        assert!(!super::fft_radix2_m4_neon(&mut [Complex32::default(); 7], 1));
+
+        // Radix-3
+        let epi3_i = -0.866_025_4f32;
+        for m in [4usize, 8, 12] {
+            let mut actual = (0..3 * m).map(sample).collect::<Vec<_>>();
+            let twiddles = (0..2 * m).map(|i| sample(i + 500)).collect::<Vec<_>>();
+            let mut expected = actual.clone();
+            for u in 0..m {
+                let s1 = mul(expected[m + u], twiddles[u]);
+                let s2 = mul(expected[2 * m + u], twiddles[m + u]);
+                let s3 = add(s1, s2);
+                let s0 = sub(s1, s2);
+                let f0 = expected[u];
+                expected[u] = add(f0, s3);
+                let half = Complex32::new(f0.r - s3.r * 0.5, f0.i - s3.i * 0.5);
+                let s0_scaled = Complex32::new(s0.r * epi3_i, s0.i * epi3_i);
+                expected[2 * m + u] = Complex32::new(half.r + s0_scaled.i, half.i - s0_scaled.r);
+                expected[m + u] = Complex32::new(half.r - s0_scaled.i, half.i + s0_scaled.r);
+            }
+            assert!(super::fft_radix3_neon(&mut actual, &twiddles, epi3_i, m));
+            for (idx, (g, w)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(g.r.to_bits(), w.r.to_bits(), "r3 real m={m} idx={idx}");
+                assert_eq!(g.i.to_bits(), w.i.to_bits(), "r3 imag m={m} idx={idx}");
+            }
+        }
+        assert!(!super::fft_radix3_neon(
+            &mut [Complex32::default(); 12],
+            &[Complex32::default(); 8],
+            epi3_i,
+            3,
+        ));
+
+        // Radix-4 (m >= 4)
+        for m in [4usize, 8, 12] {
+            let mut actual = (0..4 * m).map(sample).collect::<Vec<_>>();
+            let twiddles = (0..3 * m).map(|i| sample(i + 900)).collect::<Vec<_>>();
+            let mut expected = actual.clone();
+            for u in 0..m {
+                let s0 = mul(expected[m + u], twiddles[u]);
+                let s1 = mul(expected[2 * m + u], twiddles[m + u]);
+                let s2 = mul(expected[3 * m + u], twiddles[2 * m + u]);
+                let s5 = sub(expected[u], s1);
+                let f0 = add(expected[u], s1);
+                let s3 = add(s0, s2);
+                let s4 = sub(s0, s2);
+                expected[2 * m + u] = sub(f0, s3);
+                expected[u] = add(f0, s3);
+                expected[m + u] = Complex32::new(s5.r + s4.i, s5.i - s4.r);
+                expected[3 * m + u] = Complex32::new(s5.r - s4.i, s5.i + s4.r);
+            }
+            assert!(super::fft_radix4_neon(&mut actual, &twiddles, m));
+            for (idx, (g, w)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(g.r.to_bits(), w.r.to_bits(), "r4 real m={m} idx={idx}");
+                assert_eq!(g.i.to_bits(), w.i.to_bits(), "r4 imag m={m} idx={idx}");
+            }
+        }
+        assert!(!super::fft_radix4_neon(
+            &mut [Complex32::default(); 16],
+            &[Complex32::default(); 12],
+            3,
+        ));
+
+        // Radix-4 m == 1
+        for n in [1usize, 5, 15] {
+            let mut actual = (0..4 * n).map(sample).collect::<Vec<_>>();
+            let mut expected = actual.clone();
+            for quad in expected.chunks_exact_mut(4) {
+                let s0 = add(quad[0], quad[2]);
+                let s1 = sub(quad[0], quad[2]);
+                let s2 = add(quad[1], quad[3]);
+                let s3 = sub(quad[1], quad[3]);
+                quad[0] = add(s0, s2);
+                quad[2] = sub(s0, s2);
+                quad[1] = Complex32::new(s1.r + s3.i, s1.i - s3.r);
+                quad[3] = Complex32::new(s1.r - s3.i, s1.i + s3.r);
+            }
+            assert!(super::fft_radix4_m1_neon(&mut actual, n));
+            for (idx, (g, w)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(g.r.to_bits(), w.r.to_bits(), "r4m1 real n={n} idx={idx}");
+                assert_eq!(g.i.to_bits(), w.i.to_bits(), "r4m1 imag n={n} idx={idx}");
+            }
+        }
+        assert!(!super::fft_radix4_m1_neon(&mut [Complex32::default(); 3], 1));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_pitch_xcorr_8_exact_matches_avx2_lane_order_bit_exactly() {
+        let mut seed = 0xA1B2_C3D4u32;
+        for len in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 31, 60, 61] {
+            for max_pitch in [8usize, 16, 240] {
+                let mut next_sample = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed as i32 as f32) * (0.75 / i32::MAX as f32)
+                };
+                let x = (0..len).map(|_| next_sample()).collect::<Vec<_>>();
+                let y = (0..len + max_pitch - 1)
+                    .map(|_| next_sample())
+                    .collect::<Vec<_>>();
+
+                let mut expected = vec![0.0f32; max_pitch];
+                for lag in 0..max_pitch {
+                    let mut lanes = [0.0f32; 8];
+                    for i in 0..len {
+                        let lane = i % 8;
+                        lanes[lane] = x[i].mul_add(y[lag + i], lanes[lane]);
+                    }
+                    let s0 = lanes[0] + lanes[4];
+                    let s1 = lanes[1] + lanes[5];
+                    let s2 = lanes[2] + lanes[6];
+                    let s3 = lanes[3] + lanes[7];
+                    expected[lag] = (s0 + s1) + (s2 + s3);
+                }
+
+                let mut actual = vec![f32::NAN; max_pitch];
+                assert!(super::pitch_xcorr_8_exact(&x, &y, len, max_pitch, &mut actual));
+                for lag in 0..max_pitch {
+                    assert_eq!(
+                        actual[lag].to_bits(),
+                        expected[lag].to_bits(),
+                        "len={len}, max_pitch={max_pitch}, lag={lag}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_pvq_search_kernels_match_scalar_bit_exactly() {
+        let mut seed = 0x51A7_9001u32;
+        for n in [2usize, 4, 6, 8, 12, 16, 24, 32, 48] {
+            for k in [1usize, 2, 3, (n / 2).max(1), n / 2 + 1, 2 * n] {
+                let mut next_sample = || {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed as i32 as f32) * (1.2 / i32::MAX as f32)
+                };
+                let mut orig_x = (0..n).map(|_| next_sample()).collect::<Vec<_>>();
+                // Force an exact tie between two lanes to verify smallest-index-wins.
+                if n >= 6 {
+                    orig_x[4] = orig_x[1];
+                }
+
+                let mut x_neon = orig_x.clone();
+                let mut iy_neon = vec![0i32; n];
+                let mut y_neon = vec![0.0f32; n];
+                let mut sign_neon = vec![0u8; n];
+                let yy_neon = super::pvq_search_full_neon(
+                    &mut x_neon,
+                    &mut iy_neon,
+                    &mut y_neon,
+                    &mut sign_neon,
+                    n,
+                    k,
+                );
+
+                // Scalar reference
+                let mut x_ref = orig_x.clone();
+                let mut iy_ref = vec![0i32; n];
+                let mut y_ref = vec![0.0f32; n];
+                let mut sign_ref = vec![0u8; n];
+                for j in 0..n {
+                    sign_ref[j] = u8::from(x_ref[j] < 0.0);
+                    x_ref[j] = x_ref[j].abs();
+                }
+                let mut xy = 0.0f32;
+                let mut yy_ref = 0.0f32;
+                let mut pulses_left = k as i32;
+                if k > (n >> 1) {
+                    let mut sum = 0.0f32;
+                    for &v in &x_ref {
+                        sum += v;
+                    }
+                    if !(sum > 1e-15 && sum < 64.0) {
+                        x_ref[0] = 1.0;
+                        x_ref[1..].fill(0.0);
+                        sum = 1.0;
+                    }
+                    let rcp = (k as f32 + 0.8) / sum;
+                    for j in 0..n {
+                        let q = (rcp * x_ref[j]) as i32;
+                        iy_ref[j] = q;
+                        let yf = q as f32;
+                        yy_ref += yf * yf;
+                        xy += x_ref[j] * yf;
+                        y_ref[j] = yf * 2.0;
+                        pulses_left -= q;
+                    }
+                }
+                if pulses_left > n as i32 + 3 {
+                    let tmp = pulses_left as f32;
+                    yy_ref += tmp * tmp;
+                    yy_ref += tmp * y_ref[0];
+                    iy_ref[0] += pulses_left;
+                    pulses_left = 0;
+                }
+
+                // Also test `pvq_search_pulses_neon` from the same post-projection state.
+                let mut iy_pulses = iy_ref.clone();
+                let mut y_pulses = y_ref.clone();
+                let (xy_pulses, yy_pulses) = super::pvq_search_pulses_neon(
+                    &x_ref,
+                    &mut y_pulses,
+                    &mut iy_pulses,
+                    xy,
+                    yy_ref,
+                    n,
+                    pulses_left,
+                );
+
+                for _ in 0..pulses_left {
+                    yy_ref += 1.0;
+                    let mut best_id = 0usize;
+                    let mut best_num = (xy + x_ref[0]) * (xy + x_ref[0]);
+                    let mut best_den = yy_ref + y_ref[0];
+                    for j in 1..n {
+                        let rxy = (xy + x_ref[j]) * (xy + x_ref[j]);
+                        let ryy = yy_ref + y_ref[j];
+                        if best_den * rxy > ryy * best_num {
+                            best_den = ryy;
+                            best_num = rxy;
+                            best_id = j;
+                        }
+                    }
+                    xy += x_ref[best_id];
+                    yy_ref += y_ref[best_id];
+                    y_ref[best_id] += 2.0;
+                    iy_ref[best_id] += 1;
+                }
+                assert_eq!(xy_pulses.to_bits(), xy.to_bits(), "pulses xy n={n} k={k}");
+                assert_eq!(yy_pulses.to_bits(), yy_ref.to_bits(), "pulses yy n={n} k={k}");
+                assert_eq!(iy_pulses, iy_ref, "pulses iy n={n} k={k}");
+
+                for j in 0..n {
+                    if sign_ref[j] != 0 {
+                        iy_ref[j] = -iy_ref[j];
+                    }
+                }
+                assert_eq!(yy_neon.to_bits(), yy_ref.to_bits(), "full yy n={n} k={k}");
+                assert_eq!(iy_neon, iy_ref, "full iy n={n} k={k}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_i24_conversion_and_round_even_match_scalar_and_edge_cases() {
+        for n in [0usize, 1, 3, 4, 7, 8, 9, 17] {
+            let input = (0..n)
+                .map(|i| match i % 5 {
+                    0 => -8_388_608,
+                    1 => 8_388_607,
+                    2 => 0,
+                    3 => -123_456,
+                    _ => 765_432,
+                })
+                .collect::<Vec<_>>();
+            let mut actual = vec![f32::NAN; n];
+            assert_eq!(super::convert_i24_to_f32_neon(&input, &mut actual), Some(true));
+            for (got, &src) in actual.iter().zip(&input) {
+                let want = src as f32 * (1.0 / 8_388_608.0);
+                assert_eq!(got.to_bits(), want.to_bits(), "n={n} src={src}");
+            }
+        }
+        let mut out = [0.0f32; 9];
+        assert_eq!(
+            super::convert_i24_to_f32_neon(&[0, 0, 0, 0, 0, 0, 0, 0, 8_388_608], &mut out),
+            Some(false)
+        );
+        assert_eq!(
+            super::convert_i24_to_f32_neon(&[-8_388_609, 0, 0, 0, 0, 0, 0, 0, 0], &mut out),
+            Some(false)
+        );
+        assert_eq!(super::convert_i24_to_f32_neon(&[0; 4], &mut out[..3]), None);
+
+        let samples = [
+            0.0f32,
+            -0.0,
+            0.5,
+            1.5,
+            2.5,
+            -0.5,
+            -1.5,
+            -2.5,
+            1.4999,
+            -1.4999,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            9_000_000.0,
+            -9_000_000.0,
+            8_388_607.0,
+            -8_388_608.0,
+        ];
+        let mut actual_i32 = vec![0i32; samples.len()];
+        assert!(super::round_f32_to_i32_even(
+            &samples,
+            &mut actual_i32,
+            1.0,
+            -8_388_608.0,
+            8_388_607.0,
+        ));
+        let expected_i32 = [
+            0, 0, 0, 2, 2, 0, -2, -2, 1, -1, 0, 8_388_607, -8_388_608, 8_388_607, -8_388_608,
+            8_388_607, -8_388_608,
+        ];
+        assert_eq!(actual_i32, expected_i32);
+        assert!(!super::round_f32_to_i32_even(
+            &samples[..4],
+            &mut actual_i32[..3],
+            1.0,
+            -8_388_608.0,
+            8_388_607.0,
+        ));
     }
 }

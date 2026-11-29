@@ -86,6 +86,11 @@ fn convert_i24_to_f32(input: &[i32], output: &mut [f32]) -> bool {
         return false;
     }
 
+    #[cfg(target_arch = "aarch64")]
+    if let Some(ok) = crate::kernels::convert_i24_to_f32_neon(input, &mut output[..input.len()]) {
+        return ok;
+    }
+
     let minimum = i32x8::splat(PCM_I24_MIN);
     let maximum = i32x8::splat(PCM_I24_MAX);
     let scale = wide::f32x8::splat(I24_TO_F32_SCALE);
@@ -136,6 +141,7 @@ struct SpreadAnalysisScratch {
 
 #[derive(Clone, Debug, Default)]
 struct EncoderFrameScratch {
+    faded_pcm: Vec<f32>,
     inputs: Vec<Vec<f32>>,
     freq: Vec<f32>,
     long_freq: Vec<f32>,
@@ -560,27 +566,49 @@ impl Encoder {
     }
 
     pub fn reset(&mut self) -> std::result::Result<(), String> {
-        let mut encoder = Self::with_application(self.sample_rate, self.channels, self.application)
-            .map_err(|error| error.to_string())?;
-        if self.is_custom() || !std::ptr::eq(self.mode, encoder.mode) {
-            let mode = self.mode;
-            encoder.mode = mode;
-            encoder.old_band_e = vec![0.0; self.channels * mode.nb_ebands];
-            encoder.energy_error = vec![0.0; self.channels * mode.nb_ebands];
-            encoder.overlap_mem = vec![vec![0.0; mode.overlap]; self.channels];
-            encoder.end = self.end;
+        let band_len = self.channels * self.mode.nb_ebands;
+        self.old_band_e.resize(band_len, 0.0);
+        self.old_band_e.fill(0.0);
+        self.energy_error.resize(band_len, 0.0);
+        self.energy_error.fill(0.0);
+        self.preemph_mem.resize(self.channels, 0.0);
+        self.preemph_mem.fill(0.0);
+        self.hp_mem.resize(self.channels * 2, 0.0);
+        self.hp_mem.fill(0.0);
+        for channel in &mut self.overlap_mem {
+            channel.resize(self.mode.overlap, 0.0);
+            channel.fill(0.0);
         }
-        encoder.framing = self.framing;
-        encoder.max_packet_bytes = self.max_packet_bytes;
-        encoder.decisions = self.decisions;
-        encoder.portable_pvq = self.portable_pvq;
-        encoder.experimental_direct_cubic = self.experimental_direct_cubic;
-        encoder.vbr_constraint = self.vbr_constraint;
-        encoder.bits_per_sample = self.bits_per_sample;
-        encoder.packet_frame_size = self.packet_frame_size;
-        encoder.bitrate = self.bitrate;
-        encoder.vbr = self.vbr;
-        *self = encoder;
+        self.prefilter_history.reset();
+        self.prefilter_period = 0;
+        self.prefilter_gain = 0.0;
+        self.prefilter_tapset = 0;
+        self.tonal_average = 256;
+        self.hf_average = 0;
+        self.tapset_decision = 0;
+        self.spread_decision = SPREAD_NORMAL;
+        self.seed = 0;
+        self.intensity = 0;
+        self.delayed_intra = 1.0;
+        self.stream_channels = self.channels;
+        self.hybrid_stereo_width_q14 = 1 << 14;
+        self.stereo_saving = 0.0;
+        self.consec_transient = 0;
+        self.last_coded_bands = 0;
+        self.dual_stereo_ratio = 1.0;
+        #[cfg(feature = "trace")]
+        {
+            self.trace_frame = 0;
+        }
+        self.vbr_reservoir = 0;
+        self.vbr_drift = 0;
+        self.vbr_offset = 0;
+        self.vbr_count = 0;
+        self.spec_avg = 0.0;
+        self.analysis.reset();
+        self.analysis_info = AnalysisInfo::default();
+        self.overlap_max = 0.0;
+        self.clip_overlap_max = 0.0;
         Ok(())
     }
 
@@ -852,56 +880,143 @@ impl Encoder {
         let mut mask_metric = 0i32;
         let mut tf_chan = 0usize;
 
-        for (c, input) in inputs.iter().take(channels).enumerate() {
-            scratch.resize(len, 0.0);
-            let tmp = &mut scratch[..len];
-            let mut mem0 = 0.0f32;
-            let mut mem1 = 0.0f32;
-            for i in 0..len {
-                let x = input[i];
-                let y = mem0 + x;
-                let mem00 = mem0;
-                mem0 = mem0 - x + 0.5 * mem1;
-                mem1 = x - mem00;
-                tmp[i] = y;
+        if channels == 2 {
+            // Process both stereo channels simultaneously in independent scalar
+            // registers so the 2-pole HPF and forward/backward energy IIR
+            // dependency chains execute in parallel on out-of-order pipelines,
+            // preserving exact per-channel float operation order.
+            if scratch.len() < 2 * len {
+                scratch.resize(2 * len, 0.0);
             }
-            tmp.iter_mut().take(12).for_each(|sample| *sample = 0.0);
+            let (tmp_l, tmp_r) = scratch[..2 * len].split_at_mut(len);
+            let in_l = &inputs[0][..len];
+            let in_r = &inputs[1][..len];
+            let (mut mem0_l, mut mem1_l) = (0.0f32, 0.0f32);
+            let (mut mem0_r, mut mem1_r) = (0.0f32, 0.0f32);
+            for i in 0..len {
+                let xl = in_l[i];
+                let xr = in_r[i];
+                let yl = mem0_l + xl;
+                let yr = mem0_r + xr;
+                let mem00_l = mem0_l;
+                let mem00_r = mem0_r;
+                mem0_l = mem0_l - xl + 0.5 * mem1_l;
+                mem0_r = mem0_r - xr + 0.5 * mem1_r;
+                mem1_l = xl - mem00_l;
+                mem1_r = xr - mem00_r;
+                tmp_l[i] = yl;
+                tmp_r[i] = yr;
+            }
+            tmp_l.iter_mut().take(12).for_each(|sample| *sample = 0.0);
+            tmp_r.iter_mut().take(12).for_each(|sample| *sample = 0.0);
 
-            let mut mean = 0.0f32;
-            mem0 = 0.0;
+            let (mut mean_l, mut mean_r) = (0.0f32, 0.0f32);
+            mem0_l = 0.0;
+            mem0_r = 0.0;
             let forward_decay = 0.0625f32;
             for i in 0..len2 {
-                let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
-                mean += x2;
-                mem0 = x2 + (1.0 - forward_decay) * mem0;
-                tmp[i] = forward_decay * mem0;
+                let x2_l = tmp_l[2 * i] * tmp_l[2 * i] + tmp_l[2 * i + 1] * tmp_l[2 * i + 1];
+                let x2_r = tmp_r[2 * i] * tmp_r[2 * i] + tmp_r[2 * i + 1] * tmp_r[2 * i + 1];
+                mean_l += x2_l;
+                mean_r += x2_r;
+                mem0_l = x2_l + (1.0 - forward_decay) * mem0_l;
+                mem0_r = x2_r + (1.0 - forward_decay) * mem0_r;
+                tmp_l[i] = forward_decay * mem0_l;
+                tmp_r[i] = forward_decay * mem0_r;
             }
 
-            mem0 = 0.0;
-            let mut max_e = 0.0f32;
+            mem0_l = 0.0;
+            mem0_r = 0.0;
+            let (mut max_e_l, mut max_e_r) = (0.0f32, 0.0f32);
             for i in (0..len2).rev() {
-                mem0 = tmp[i] + 0.875 * mem0;
-                tmp[i] = 0.125 * mem0;
-                max_e = max_e.max(tmp[i]);
+                mem0_l = tmp_l[i] + 0.875 * mem0_l;
+                mem0_r = tmp_r[i] + 0.875 * mem0_r;
+                tmp_l[i] = 0.125 * mem0_l;
+                tmp_r[i] = 0.125 * mem0_r;
+                max_e_l = max_e_l.max(tmp_l[i]);
+                max_e_r = max_e_r.max(tmp_r[i]);
             }
 
-            mean = if exact {
-                ((mean * max_e) as f64 * 0.5 * len2 as f64).sqrt() as f32
-            } else {
-                celt_sqrt(mean * max_e * 0.5 * len2 as f32)
-            };
-            let norm = len2 as f32 / (1e-15f32 + mean);
-            let mut unmask = 0i32;
-            for i in (12..len2.saturating_sub(5)).step_by(4) {
-                let id = (64.0 * norm * (tmp[i] + 1e-15f32))
-                    .floor()
-                    .clamp(0.0, 127.0) as usize;
-                unmask += i32::from(TRANSIENT_INV_TABLE[id]);
+            for (c, (tmp, mean_raw, max_e)) in [
+                (&tmp_l[..len2], mean_l, max_e_l),
+                (&tmp_r[..len2], mean_r, max_e_r),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mean = if exact {
+                    ((mean_raw * max_e) as f64 * 0.5 * len2 as f64).sqrt() as f32
+                } else {
+                    celt_sqrt(mean_raw * max_e * 0.5 * len2 as f32)
+                };
+                let norm = len2 as f32 / (1e-15f32 + mean);
+                let mut unmask = 0i32;
+                for i in (12..len2.saturating_sub(5)).step_by(4) {
+                    let id = (64.0 * norm * (tmp[i] + 1e-15f32))
+                        .floor()
+                        .clamp(0.0, 127.0) as usize;
+                    unmask += i32::from(TRANSIENT_INV_TABLE[id]);
+                }
+                unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+                if unmask > mask_metric {
+                    mask_metric = unmask;
+                    tf_chan = c;
+                }
             }
-            unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
-            if unmask > mask_metric {
-                mask_metric = unmask;
-                tf_chan = c;
+        } else {
+            for (c, input) in inputs.iter().take(channels).enumerate() {
+                if scratch.len() < len {
+                    scratch.resize(len, 0.0);
+                }
+                let tmp = &mut scratch[..len];
+                let mut mem0 = 0.0f32;
+                let mut mem1 = 0.0f32;
+                for i in 0..len {
+                    let x = input[i];
+                    let y = mem0 + x;
+                    let mem00 = mem0;
+                    mem0 = mem0 - x + 0.5 * mem1;
+                    mem1 = x - mem00;
+                    tmp[i] = y;
+                }
+                tmp.iter_mut().take(12).for_each(|sample| *sample = 0.0);
+
+                let mut mean = 0.0f32;
+                mem0 = 0.0;
+                let forward_decay = 0.0625f32;
+                for i in 0..len2 {
+                    let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
+                    mean += x2;
+                    mem0 = x2 + (1.0 - forward_decay) * mem0;
+                    tmp[i] = forward_decay * mem0;
+                }
+
+                mem0 = 0.0;
+                let mut max_e = 0.0f32;
+                for i in (0..len2).rev() {
+                    mem0 = tmp[i] + 0.875 * mem0;
+                    tmp[i] = 0.125 * mem0;
+                    max_e = max_e.max(tmp[i]);
+                }
+
+                mean = if exact {
+                    ((mean * max_e) as f64 * 0.5 * len2 as f64).sqrt() as f32
+                } else {
+                    celt_sqrt(mean * max_e * 0.5 * len2 as f32)
+                };
+                let norm = len2 as f32 / (1e-15f32 + mean);
+                let mut unmask = 0i32;
+                for i in (12..len2.saturating_sub(5)).step_by(4) {
+                    let id = (64.0 * norm * (tmp[i] + 1e-15f32))
+                        .floor()
+                        .clamp(0.0, 127.0) as usize;
+                    unmask += i32::from(TRANSIENT_INV_TABLE[id]);
+                }
+                unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+                if unmask > mask_metric {
+                    mask_metric = unmask;
+                    tf_chan = c;
+                }
             }
         }
 
@@ -1282,7 +1397,7 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn encode_filtered_f32_with_frame_bytes_into(
         &mut self,
-        pcm: &mut [f32],
+        pcm: &[f32],
         frame_size: usize,
         frame_bytes: usize,
         allow_vbr_shrink: bool,
@@ -1315,7 +1430,7 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn encode_filtered_f32_with_frame_bytes_inner(
         &mut self,
-        pcm: &mut [f32],
+        pcm: &[f32],
         frame_size: usize,
         frame_bytes: usize,
         allow_vbr_shrink: bool,
@@ -1379,18 +1494,23 @@ impl Encoder {
         let overlap = self.mode.overlap;
         let target_stereo_width_q14 = Self::target_stereo_width_q14(equiv_rate);
         let previous_stereo_width_q14 = self.hybrid_stereo_width_q14;
-        if custom.is_none()
+        let pcm: &[f32] = if custom.is_none()
             && self.channels == 2
             && (previous_stereo_width_q14 < (1 << 14) || target_stereo_width_q14 < (1 << 14))
         {
+            scratch.faded_pcm.clear();
+            scratch.faded_pcm.extend_from_slice(&pcm[..self.channels * n]);
             Self::apply_stereo_width_fade(
                 &self.mode,
                 frame_size,
                 previous_stereo_width_q14,
                 target_stereo_width_q14,
-                pcm,
+                &mut scratch.faded_pcm,
             );
-        }
+            &scratch.faded_pcm
+        } else {
+            pcm
+        };
         self.hybrid_stereo_width_q14 = target_stereo_width_q14;
 
         // libopus clips the input to twice full scale when any sample of the
@@ -1428,24 +1548,53 @@ impl Encoder {
             // The tone and transient analyses see the unfiltered history, as
             // in libopus. The prefilter gets the filtered overlap below.
             input[..overlap].copy_from_slice(self.prefilter_history.tail(c, overlap));
-            let coef = self.mode.preemph[0];
-            let mut mem = self.preemph_mem[c];
-            let samples = pcm[c..self.channels * n].iter().step_by(self.channels);
-            // Two loops, so the common unclipped case has no per-sample test.
+        }
+        let coef = self.mode.preemph[0];
+        if self.channels == 2 {
+            let (left_vec, right_vec) = scratch.inputs.split_at_mut(1);
+            let left_out = &mut left_vec[0][overlap..overlap + n];
+            let right_out = &mut right_vec[0][overlap..overlap + n];
+            let mut mem0 = self.preemph_mem[0];
+            let mut mem1 = self.preemph_mem[1];
+            let pairs = pcm[..2 * n].chunks_exact(2);
             if need_clip {
-                for (out, &value) in input[overlap..overlap + n].iter_mut().zip(samples) {
+                for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
+                    let s0 = (pair[0] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
+                    let s1 = (pair[1] * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
+                    *lo = s0 - mem0;
+                    *ro = s1 - mem1;
+                    mem0 = coef * s0;
+                    mem1 = coef * s1;
+                }
+            } else {
+                for ((lo, ro), pair) in left_out.iter_mut().zip(right_out.iter_mut()).zip(pairs) {
+                    let s0 = pair[0] * CELT_SIG_SCALE;
+                    let s1 = pair[1] * CELT_SIG_SCALE;
+                    *lo = s0 - mem0;
+                    *ro = s1 - mem1;
+                    mem0 = coef * s0;
+                    mem1 = coef * s1;
+                }
+            }
+            self.preemph_mem[0] = mem0;
+            self.preemph_mem[1] = mem1;
+        } else {
+            let mut mem = self.preemph_mem[0];
+            let out_slice = &mut scratch.inputs[0][overlap..overlap + n];
+            if need_clip {
+                for (out, &value) in out_slice.iter_mut().zip(&pcm[..n]) {
                     let sample = (value * CELT_SIG_SCALE).clamp(-65_536.0, 65_536.0);
                     *out = sample - mem;
                     mem = coef * sample;
                 }
             } else {
-                for (out, &value) in input[overlap..overlap + n].iter_mut().zip(samples) {
+                for (out, &value) in out_slice.iter_mut().zip(&pcm[..n]) {
                     let sample = value * CELT_SIG_SCALE;
                     *out = sample - mem;
                     mem = coef * sample;
                 }
             }
-            self.preemph_mem[c] = mem;
+            self.preemph_mem[0] = mem;
         }
 
         let tone = tone_detect_mode(
@@ -1587,11 +1736,11 @@ impl Encoder {
         } else {
             0.0
         };
-        scratch.long_freq.resize(self.channels * n, 0.0);
-        scratch.band_e2.resize(band_count, 0.0);
-        scratch.long_band_log_e.resize(band_count, 0.0);
         let mut band_log_e2 = None;
         if config.is_transient {
+            scratch.long_freq.resize(self.channels * n, 0.0);
+            scratch.band_e2.resize(band_count, 0.0);
+            scratch.long_band_log_e.resize(band_count, 0.0);
             scratch.long_freq[..self.channels * n].fill(0.0);
             Self::compute_mdcts(
                 &self.mode,
@@ -1643,6 +1792,7 @@ impl Encoder {
             config.tf_estimate = 0.2;
             #[cfg(feature = "trace")]
             crate::trace::count(2);
+            scratch.long_band_log_e.resize(band_count, 0.0);
             let mut long_band_log_e = std::mem::take(&mut scratch.long_band_log_e);
             long_band_log_e[..band_count].copy_from_slice(&scratch.band_log_e[..band_count]);
             for c in 0..stream_channels {
@@ -1837,6 +1987,12 @@ impl Encoder {
             });
         }
 
+        let header_byte = match custom {
+            Some(control) => control.header,
+            None => Some(packet::make_celt_only_fullband_toc(lm, stream_channels)?),
+        };
+        let prefix_bytes = usize::from(header_byte.is_some());
+
         let encoded = if stream_channels == 1 {
             encode_spectral_frame_reusing_buffer(
                 &self.mode,
@@ -1851,6 +2007,7 @@ impl Encoder {
                 &mut self.seed,
                 &mut self.spectral_scratch,
                 packet_buffer,
+                prefix_bytes,
             )
         } else {
             let (left, right) = scratch.norm.split_at_mut(n);
@@ -1867,6 +2024,7 @@ impl Encoder {
                 &mut self.seed,
                 &mut self.spectral_scratch,
                 packet_buffer,
+                prefix_bytes,
             )
         };
         if let Some(long_band_log_e) = config.band_log_e2.take() {
@@ -1909,13 +2067,8 @@ impl Encoder {
         }
 
         let mut packet = encoded.data;
-        match custom {
-            Some(control) => {
-                if let Some(header) = control.header {
-                    packet.insert(0, header);
-                }
-            }
-            None => packet.insert(0, packet::make_celt_only_fullband_toc(lm, stream_channels)?),
+        if let Some(header) = header_byte {
+            packet[0] = header;
         }
         Ok(packet)
     }
@@ -1958,7 +2111,7 @@ impl Encoder {
         frame_size: usize,
         packet: &mut Vec<u8>,
     ) -> Result<usize> {
-        let required = frame_size * self.channels;
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
         if pcm.len() < required {
             return Err(Error::BadArg);
         }
@@ -1991,7 +2144,7 @@ impl Encoder {
         frame_bytes: usize,
         packet: &mut Vec<u8>,
     ) -> Result<usize> {
-        let required = frame_size * self.channels;
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
         if pcm.len() < required {
             return Err(Error::BadArg);
         }
@@ -2030,7 +2183,7 @@ impl Encoder {
         frame_size: usize,
         packet: &mut Vec<u8>,
     ) -> Result<usize> {
-        let required = frame_size * self.channels;
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
         if pcm.len() < required {
             return Err(Error::BadArg);
         }
@@ -2072,7 +2225,7 @@ impl Encoder {
         frame_bytes: usize,
         packet: &mut Vec<u8>,
     ) -> Result<usize> {
-        let required = frame_size * self.channels;
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
         if pcm.len() < required {
             return Err(Error::BadArg);
         }
@@ -2119,7 +2272,8 @@ impl Encoder {
         if self.sample_rate != 48_000 {
             return Err(Error::Unimplemented);
         }
-        if pcm.len() < frame_size * self.channels {
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
+        if pcm.len() < required {
             return Err(Error::BadArg);
         }
         if let Framing::Custom { signalling, .. } = self.framing {
@@ -2137,7 +2291,7 @@ impl Encoder {
             self.frame_bytes_for_bitrate(frame_size)
         };
         let result = self.encode_filtered_f32_with_frame_bytes_into(
-            &mut filtered,
+            &filtered,
             frame_size,
             frame_bytes,
             true,
@@ -2235,11 +2389,8 @@ impl Encoder {
             vbr_rate,
         };
         self.analysis_info = AnalysisInfo::default();
-        let mut frame = std::mem::take(&mut self.filtered_scratch);
-        frame.clear();
-        frame.extend_from_slice(&pcm[..self.channels * n]);
         let result = self.encode_filtered_f32_with_frame_bytes_into(
-            &mut frame,
+            &pcm[..self.channels * n],
             frame_size,
             nb_compressed as usize,
             vbr_rate > 0,
@@ -2247,7 +2398,6 @@ impl Encoder {
             input,
             packet,
         );
-        self.filtered_scratch = frame;
         // A range coder that runs out of room is `OPUS_INTERNAL_ERROR` in
         // libopus (`ec_get_error` after `ec_enc_done`). It happens when a
         // 2-byte packet limit with signalling leaves 1 byte for silence.
@@ -2297,7 +2447,8 @@ impl Encoder {
         if self.sample_rate != 48_000 {
             return Err(Error::Unimplemented);
         }
-        if pcm.len() < frame_size * self.channels {
+        let required = frame_size.checked_mul(self.channels).ok_or(Error::BadArg)?;
+        if pcm.len() < required {
             return Err(Error::BadArg);
         }
         if self.is_custom() {
@@ -2307,7 +2458,7 @@ impl Encoder {
         let mut filtered = std::mem::take(&mut self.filtered_scratch);
         self.dc_reject_frame_into(pcm, frame_size, &mut filtered);
         let result = self.encode_filtered_f32_with_frame_bytes_into(
-            &mut filtered,
+            &filtered,
             frame_size,
             frame_bytes,
             false,
