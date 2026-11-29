@@ -1,9 +1,9 @@
 {
   "name": "@wavey-ai/soundkit-raw",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Camera RAW decoding and linear image processing with LibRaw WebAssembly.",
-  "license": "MIT AND CDDL-1.0",
+  "description": "Pure-Rust camera RAW decoding (rawler WebAssembly) and linear photographic development.",
+  "license": "MIT AND LGPL-2.1",
   "exports": {
     ".": "./dist/index.mjs",
     "./develop": "./src/develop.mjs",
@@ -13,6 +13,7 @@
     "dist",
     "src",
     "scripts",
+    "Cargo.toml",
     "README.md",
     "LICENSE",
     "test/dng.mjs"

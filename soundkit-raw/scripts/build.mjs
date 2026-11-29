@@ -1,58 +1,126 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { availableParallelism } from 'node:os';
-import { spawn } from 'node:child_process';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const version = '0.22.0';
-const checksum = '1071e6e8011593c366ffdadc3d3513f57c90202d526e133174945ec1dd53f2a1';
-const build = join(root, 'build'), dist = join(root, 'dist'), source = join(build, `LibRaw-${version}`);
-mkdirSync(build, { recursive: true }); mkdirSync(dist, { recursive: true });
-const archive = join(build, `LibRaw-${version}.tar.gz`);
-if (!existsSync(archive)) {
-    const response = await fetch(`https://www.libraw.org/data/LibRaw-${version}.tar.gz`);
-    if (!response.ok) throw new Error(`LibRaw download: ${response.status}`);
-    writeFileSync(archive, Buffer.from(await response.arrayBuffer()));
-}
-if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== checksum) throw new Error('LibRaw source checksum mismatch');
-if (!existsSync(source)) execFileSync('tar', ['-xzf', archive, '-C', build]);
-const env = { ...process.env, EM_NODE_JS: process.execPath };
-const compiler = process.env.EMXX || 'em++';
-const flags = ['-O2', '-std=c++17', '-fexceptions', '-DLIBRAW_NOTHREADS', '-DUSE_ZLIB', '-DUSE_JPEG', '-sUSE_ZLIB=1', '-sUSE_LIBJPEG=1', `-I${source}`];
-const sources = directory => readdirSync(directory, { withFileTypes: true }).flatMap(entry => entry.isDirectory()
-    ? sources(join(directory, entry.name)) : entry.name.endsWith('.cpp') ? [join(directory, entry.name)] : []);
-const files = [...sources(join(source, 'src')).filter(file => !file.endsWith('_ph.cpp')), join(root, 'src/raw.cpp')];
-const objects = files.map(file => join(build, file.replace(source, '').replace(root, '').replace(/[^a-zA-Z0-9]/g, '_') + '.o'));
-// Prepare Emscripten ports once before parallel compiles touch their cache.
-if (!existsSync(objects[0])) execFileSync(compiler, [...flags, '-c', files[0], '-o', objects[0]], { env, stdio: 'inherit' });
-let next = 0, compiled = 0;
-await Promise.all(Array.from({ length: Math.min(6, availableParallelism()) }, async () => {
-    while (next < files.length) {
-        const index = next++, file = files[index], object = objects[index];
-        if (existsSync(object) && statSync(object).mtimeMs >= statSync(file).mtimeMs) continue;
-        await new Promise((accept, reject) => {
-            const child = spawn(compiler, [...flags, '-c', file, '-o', object], { env, stdio: 'inherit' });
-            child.on('error', reject); child.on('exit', code => code === 0 ? accept() : reject(new Error(`Compilation failed: ${file}`)));
-        });
-        compiled++;
+const workspace = resolve(root, '..');
+const dist = join(root, 'dist');
+const targetDir = process.env.CARGO_TARGET_DIR || join(homedir(), '.cache/cargo-target-wasm/soundkit-raw');
+const sha256 = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+function resolveCommand(name) {
+    const dirs = [
+        join(homedir(), '.cargo/bin'),
+        ...(process.env.PATH || '').split(':').filter(Boolean),
+    ];
+    for (const dir of dirs) {
+        const full = join(dir, name);
+        if (existsSync(full)) return full;
     }
-}));
-const output = join(dist, 'raw.mjs');
-if (compiled || !existsSync(output) || !existsSync(join(dist, 'raw.wasm'))) {
-    execFileSync(compiler, [...flags, ...objects, '-sMODULARIZE=1', '-sEXPORT_ES6=1', '-sENVIRONMENT=web,worker,node',
-        '-sALLOW_MEMORY_GROWTH=1', '-sMAXIMUM_MEMORY=2147483648', '-sFILESYSTEM=0', '-sDISABLE_EXCEPTION_CATCHING=0',
-        '-sEXPORTED_FUNCTIONS=["_malloc","_free","_raw_open","_raw_decode","_raw_close","_raw_error","_raw_metadata","_raw_pixels","_raw_size","_raw_width","_raw_height","_raw_thumbnail","_raw_thumbnail_size"]',
-        '-sEXPORTED_RUNTIME_METHODS=["HEAPU8","HEAPU16","UTF8ToString"]', '-o', output], { env, stdio: 'inherit' });
+    return name;
 }
+
+function findWasmBindgen() {
+    if (process.env.WASM_BINDGEN && existsSync(process.env.WASM_BINDGEN)) return process.env.WASM_BINDGEN;
+    const cargoToml = readFileSync(join(root, 'Cargo.toml'), 'utf8');
+    const match = cargoToml.match(/(?:^|\n)\s*wasm-bindgen\s*=\s*"=?([0-9.]+)"/);
+    const wanted = match ? match[1] : null;
+    const cacheDirs = [
+        join(homedir(), 'Library/Caches/worker-build'),
+        join(homedir(), '.cache/worker-build'),
+    ];
+    if (wanted) {
+        for (const dir of cacheDirs) {
+            if (!existsSync(dir)) continue;
+            for (const entry of readdirSync(dir)) {
+                if (entry.startsWith('wasm-bindgen-') && entry.endsWith(`-${wanted}`)) {
+                    const bin = join(dir, entry, 'wasm-bindgen');
+                    if (existsSync(bin)) return bin;
+                }
+            }
+        }
+    }
+    return resolveCommand('wasm-bindgen');
+}
+
+function findWasmOpt() {
+    if (process.env.WASM_OPT && existsSync(process.env.WASM_OPT)) return process.env.WASM_OPT;
+    const cacheDirs = [
+        join(homedir(), 'Library/Caches/worker-build'),
+        join(homedir(), '.cache/worker-build'),
+    ];
+    for (const dir of cacheDirs) {
+        if (!existsSync(dir)) continue;
+        for (const entry of readdirSync(dir)) {
+            if (entry.startsWith('wasm-opt-')) {
+                const bin = join(dir, entry, 'wasm-opt');
+                if (existsSync(bin)) return bin;
+            }
+        }
+    }
+    const fromPath = resolveCommand('wasm-opt');
+    return existsSync(fromPath) ? fromPath : null;
+}
+
+const cargo = resolveCommand('cargo');
+const rustc = resolveCommand('rustc');
+const env = { ...process.env, CARGO_TARGET_DIR: targetDir };
+const run = (command, args) => execFileSync(command, args, { cwd: workspace, env, stdio: 'inherit' });
+
+rmSync(dist, { recursive: true, force: true });
+mkdirSync(dist, { recursive: true });
+
+run(cargo, [
+    'build',
+    '--release',
+    '--target', 'wasm32-unknown-unknown',
+    '-p', 'soundkit-raw',
+]);
+
+const wasmIn = join(targetDir, 'wasm32-unknown-unknown/release/soundkit_raw.wasm');
+run(findWasmBindgen(), [
+    '--target', 'web',
+    '--out-dir', dist,
+    '--out-name', 'raw',
+    '--no-typescript',
+    wasmIn,
+]);
+
+const wasmOut = join(dist, 'raw_bg.wasm');
+const wasmOpt = findWasmOpt();
+if (wasmOpt) {
+    run(wasmOpt, [
+        '-O3',
+        '--enable-simd',
+        '--enable-bulk-memory',
+        '--enable-nontrapping-float-to-int',
+        '--enable-sign-ext',
+        '--enable-mutable-globals',
+        '--enable-reference-types',
+        wasmOut,
+        '-o', wasmOut,
+    ]);
+}
+
 cpSync(join(root, 'src/index.mjs'), join(dist, 'index.mjs'));
 cpSync(join(root, 'src/develop.mjs'), join(dist, 'develop.mjs'));
 cpSync(join(root, 'LICENSE'), join(dist, 'LICENSE'));
-cpSync(join(source, 'LICENSE.CDDL'), join(dist, 'LICENSE.LibRaw'));
-cpSync(join(source, 'COPYRIGHT'), join(dist, 'COPYRIGHT.LibRaw'));
-cpSync(archive, join(dist, 'LibRaw-source.tar.gz'));
-writeFileSync(join(dist, 'NOTICE'), `LibRaw ${version}: https://www.libraw.org/ (CDDL-1.0). Source SHA256 ${checksum}.\nThis software is based in part on the work of the Independent JPEG Group.\nzlib: Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler.\nEmscripten JPEG and zlib ports are used unmodified.\n`);
-writeFileSync(join(dist, 'provenance.json'), JSON.stringify({ libraw: version, sourceSha256: checksum, compiler: execFileSync(compiler, ['--version'], { env, encoding: 'utf8' }).split('\n')[0] }, null, 2));
-console.log(`RAW WASM: ${(statSync(join(dist, 'raw.wasm')).size / 1048576).toFixed(2)} MB; LibRaw ${version}`);
+cpSync(join(workspace, 'vendor/rawler/LICENSE'), join(dist, 'LICENSE.rawler'));
+
+const rustcVersion = execFileSync(rustc, ['--version'], { env, encoding: 'utf8' }).trim();
+writeFileSync(
+    join(dist, 'NOTICE'),
+    `soundkit-raw pure-Rust WebAssembly decoder.\nWrapper and linear development kernel: MIT (LICENSE).\nrawler 0.8.0: https://github.com/dnglab/dnglab (LGPL-2.1, LICENSE.rawler).\n`,
+);
+writeFileSync(
+    join(dist, 'provenance.json'),
+    JSON.stringify({
+        backend: 'pure-rust (rawler 0.8.0 + soundkit-raw)',
+        wasmSha256: sha256(wasmOut),
+        compiler: rustcVersion,
+    }, null, 2) + '\n',
+);
+console.log(`RAW WASM (pure Rust): ${(statSync(wasmOut).size / 1048576).toFixed(2)} MB`);
