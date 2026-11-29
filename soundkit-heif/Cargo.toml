@@ -1,0 +1,17 @@
+[package]
+name = "soundkit-heif"
+version = "0.13.3"
+edition = "2021"
+license = "MIT"
+description = "Pure-Rust HEIC/HEIF still-image decoder (ISOBMFF/MIAF + rust_h265) for native and WebAssembly."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rust_h265 = { path = "../vendor/rust_h265", version = "0.1.0" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "=0.2.128"

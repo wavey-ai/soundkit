@@ -1,4 +1,4 @@
-import createModule from './heif.mjs';
+import initWasm, { decodeHeif as wasmDecodeHeif } from './heif.js';
 
 const HEVC_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'hevm', 'hevs']);
 const AV1_BRANDS = new Set(['avif', 'avis']);
@@ -17,34 +17,42 @@ export function isHeif(bytes) {
     return brands.some(brand => GENERIC_BRANDS.has(brand)) && !brands.some(brand => AV1_BRANDS.has(brand));
 }
 
-// One decoder per worker. Each decode releases its buffers before it returns.
+async function resolveWasmInput(options) {
+    if (options.wasmBinary) return options.wasmBinary;
+    const url = options.locateFile
+        ? options.locateFile('heif_bg.wasm', new URL('./', import.meta.url).href)
+        : new URL('./heif_bg.wasm', import.meta.url);
+    const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
+    if (isNode && (url instanceof URL ? url.protocol === 'file:' : !/^https?:/.test(String(url)))) {
+        const [{ readFile }, { fileURLToPath }] = await Promise.all([
+            import('node:fs/promises'),
+            import('node:url'),
+        ]);
+        const path = url instanceof URL ? fileURLToPath(url) : url.startsWith('file:') ? fileURLToPath(url) : url;
+        return await readFile(path);
+    }
+    return url;
+}
+
+// Pure-Rust HEIF/HEIC decoder (ISOBMFF/MIAF + rust_h265 WebAssembly).
+// One decoder per worker. Each decode releases its Rust allocations before returning.
 export async function createHeifDecoder(options = {}) {
-    let module = await createModule(options);
+    let instance = await initWasm({ module_or_path: await resolveWasmInput(options) });
     return {
         decode(bytes) {
-            if (!module) throw new Error('This decoder is closed.');
-            const input = module._malloc(bytes.byteLength);
-            if (!input) throw new Error('Not enough memory to open this photograph.');
+            if (!instance) throw new Error('This decoder is closed.');
+            const input = bytes instanceof Uint8Array
+                ? bytes
+                : ArrayBuffer.isView(bytes)
+                    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+                    : new Uint8Array(bytes);
             try {
-                module.HEAPU8.set(bytes, input);
-                if (!module._skheif_decode(input, bytes.byteLength)) throw new Error(module.UTF8ToString(module._skheif_error()) || 'This photograph could not be decoded.');
-                const width = module._skheif_width(), height = module._skheif_height(), bitDepth = module._skheif_depth();
-                const pointer = module._skheif_pixels(), stride = module._skheif_stride();
-                const row = width * 4;
-                let data;
-                if (bitDepth === 8) {
-                    data = new Uint8ClampedArray(row * height);
-                    for (let y = 0; y < height; y++) data.set(module.HEAPU8.subarray(pointer + y * stride, pointer + y * stride + row), y * row);
-                } else {
-                    data = new Uint16Array(row * height);
-                    for (let y = 0; y < height; y++) data.set(module.HEAPU16.subarray((pointer + y * stride) / 2, (pointer + y * stride) / 2 + row), y * row);
-                }
-                const profile = module._skheif_profile();
-                const icc = profile ? module.HEAPU8.slice(profile, profile + module._skheif_profile_size()) : null;
-                return { width, height, data, bitDepth, icc, ...JSON.parse(module.UTF8ToString(module._skheif_metadata())) };
-            } finally { module._skheif_close(); module._free(input); }
+                return wasmDecodeHeif(input);
+            } catch (err) {
+                if (err instanceof Error) throw err;
+                throw new Error(typeof err === 'string' && err ? err : 'This photograph could not be decoded.');
+            }
         },
-        // Drops the reference to the WebAssembly heap so that it can be collected.
-        close() { module = null; },
+        close() { instance = null; },
     };
 }

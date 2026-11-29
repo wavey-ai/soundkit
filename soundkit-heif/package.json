@@ -1,9 +1,9 @@
 {
   "name": "@wavey-ai/soundkit-heif",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "HEIC still-image decoding with libheif and libde265 WebAssembly.",
-  "license": "MIT AND LGPL-3.0-or-later",
+  "description": "Pure-Rust HEIC/HEIF still-image decoding (ISOBMFF/MIAF + rust_h265 WebAssembly).",
+  "license": "MIT",
   "exports": {
     ".": "./dist/index.mjs"
   },
@@ -11,7 +11,7 @@
     "dist",
     "src",
     "scripts",
-    "patches",
+    "Cargo.toml",
     "README.md",
     "LICENSE"
   ],
