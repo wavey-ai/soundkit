@@ -3,6 +3,8 @@ name = "soundkit-mp3"
 version = "0.14.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+description = "Pure-Rust MPEG Layer III (MP3) decoder for SoundKit with optional LAME encoding."
+repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
 default = ["encode"]

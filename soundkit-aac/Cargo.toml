@@ -2,6 +2,8 @@
 name = "soundkit-aac"
 version = "0.14.0"
 edition = "2021"
+license = "MIT"
+description = "Pure-Rust AAC-LC encoder and decoder facade for SoundKit (ADTS, raw access units, and M4A/MP4)."
 readme = "README.md"
 repository = "https://github.com/wavey-ai/soundkit"
 
