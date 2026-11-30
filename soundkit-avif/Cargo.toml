@@ -18,7 +18,7 @@ decode = ["dep:rusty_av1d", "dep:soundkit-heif"]
 [dependencies]
 soundkit-heif = { path = "../soundkit-heif", version = "0.14.0", optional = true }
 rav1e = { version = "0.8", default-features = false, optional = true }
-rusty_av1d = { path = "../vendor/rusty_av1d", version = "1.2.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
+rusty_av1d = { path = "../vendor/rusty_av1d", version = "=1.2.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
