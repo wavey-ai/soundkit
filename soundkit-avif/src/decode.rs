@@ -99,12 +99,12 @@ fn decode_av1_obus(obus: &[u8]) -> Result<AvifPlanar, String> {
     };
 
     let copy_plane = |comp: PlanarImageComponent, pw: usize, ph: usize| -> Result<Vec<u16>, String> {
-        let stride = picture.stride(comp) as usize;
+        let raw_stride = picture.stride(comp) as usize;
+        let src = picture.plane(comp);
         let mut out = Vec::with_capacity(pw * ph);
         if bit_depth <= 8 {
-            let src = picture.plane(comp);
             for row in 0..ph {
-                let start = row * stride;
+                let start = row * raw_stride;
                 let end = start + pw;
                 let slice = src
                     .get(start..end)
@@ -112,14 +112,23 @@ fn decode_av1_obus(obus: &[u8]) -> Result<AvifPlanar, String> {
                 out.extend(slice.iter().map(|&v| u16::from(v)));
             }
         } else {
-            let src = picture.plane16(comp);
+            // `vendor/rusty_av1d` reports `bit_depth() == 16` with pixel stride;
+            // upstream crates.io `rusty_av1d` reports `bpc` (10/12) with byte stride.
+            let byte_stride = if picture.bit_depth() == 16 {
+                raw_stride * 2
+            } else {
+                raw_stride
+            };
+            let row_bytes = pw * 2;
             for row in 0..ph {
-                let start = row * stride;
-                let end = start + pw;
+                let start = row * byte_stride;
+                let end = start + row_bytes;
                 let slice = src
                     .get(start..end)
                     .ok_or_else(|| "AV1 16-bit plane out of bounds.".to_string())?;
-                out.extend_from_slice(slice);
+                for pair in slice.chunks_exact(2) {
+                    out.push(u16::from_le_bytes([pair[0], pair[1]]));
+                }
             }
         }
         Ok(out)
