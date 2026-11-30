@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT"
 description = "Streaming audio decoder pipeline with automatic format detection"
 repository = "https://github.com/wavey-ai/soundkit"
+exclude = ["testdata/"]
 
 [features]
 default = ["amr", "g729"]
