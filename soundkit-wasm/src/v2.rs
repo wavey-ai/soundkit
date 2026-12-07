@@ -60,6 +60,8 @@ pub struct SoundKitV2Decoder {
     /// What the live decoder was built for. A frame naming anything else
     /// replaces it.
     encoding: Option<EncodingFlag>,
+    #[cfg(feature = "opus")]
+    opus_custom_frame_size: Option<usize>,
     sample_rate: u32,
     channels: u8,
     /// When set, a call that reads a frame of another encoding fails before
@@ -93,6 +95,8 @@ impl SoundKitV2Decoder {
             frames: SoundKitFrameStream::new(options),
             codec: None,
             encoding: None,
+            #[cfg(feature = "opus")]
+            opus_custom_frame_size: None,
             sample_rate: 0,
             channels: 0,
             required_encoding: None,
@@ -127,6 +131,10 @@ impl SoundKitV2Decoder {
         self.frames.reset();
         self.codec = None;
         self.encoding = None;
+        #[cfg(feature = "opus")]
+        {
+            self.opus_custom_frame_size = None;
+        }
     }
 
     /// Feeds the next slice of the stream and takes whatever it completes.
@@ -164,12 +172,28 @@ impl SoundKitV2Decoder {
             let rate = frame.header.sample_rate();
             let channels = frame.header.channels().max(1);
             let bits = frame.header.bits_per_sample();
+            #[cfg(feature = "opus")]
+            let next_opus_custom = (encoding == EncodingFlag::Opus)
+                .then(|| soundkit_opus::custom_frame_size(rate, frame.header.frame_count() as usize))
+                .flatten();
+            #[cfg(feature = "opus")]
+            let opus_mode_changed = encoding == EncodingFlag::Opus
+                && (self.opus_custom_frame_size != next_opus_custom
+                    || self.sample_rate != rate
+                    || self.channels != channels);
+            #[cfg(not(feature = "opus"))]
+            let opus_mode_changed = false;
             self.sample_rate = rate;
             self.channels = channels;
-            // A change of codec mid-stream is a new decoder, not an error.
-            if self.encoding != Some(encoding) {
+            // A change of codec (or Opus Custom mode / geometry) mid-stream is
+            // a new decoder, not an error.
+            if self.encoding != Some(encoding) || opus_mode_changed {
                 self.codec = Some(Self::build(encoding, rate, channels, bits, &frame)?);
                 self.encoding = Some(encoding);
+                #[cfg(feature = "opus")]
+                {
+                    self.opus_custom_frame_size = next_opus_custom;
+                }
             }
             let pcm = if float {
                 self.decode_float(&frame.payload, encoding, channels, bits, rate)?
@@ -239,14 +263,18 @@ impl SoundKitV2Decoder {
         rate: u32,
         channels: u8,
         _bits: u8,
-        _frame: &soundkit::frame_stream::SoundKitFrame,
+        frame: &soundkit::frame_stream::SoundKitFrame,
     ) -> Result<Codec, String> {
         match encoding {
             EncodingFlag::PCMSigned | EncodingFlag::PCMFloat => Ok(Codec::Pcm),
             #[cfg(feature = "opus")]
             EncodingFlag::Opus => {
-                let decoder = OpusPacketDecoder::new(rate as i32, usize::from(channels))
-                    .map_err(|error| error.to_string())?;
+                let decoder = OpusPacketDecoder::new_for_frame_count(
+                    rate as i32,
+                    usize::from(channels),
+                    frame.header.frame_count() as usize,
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(Codec::Opus(Box::new(decoder)))
             }
             #[cfg(feature = "flac")]
@@ -1257,5 +1285,61 @@ mod reference {
             }
         }
         assert!(errors > 10, "{errors} errors");
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn decodes_1ms_opus_custom_v2_stream() {
+        use soundkit_opus::Encoder as OpusEncoder;
+
+        let sample_rate = 48_000u32;
+        let channels = 2u8;
+        let frame_count = 48usize; // 1 ms @ 48 kHz (Opus Custom)
+        let mut encoder =
+            OpusEncoder::try_new(sample_rate, 16, u32::from(channels), frame_count as u32, 256_000)
+                .unwrap();
+        encoder.init().unwrap();
+
+        let mut wire = Vec::new();
+        for block in 0..8usize {
+            let pcm: Vec<i16> = (0..frame_count)
+                .flat_map(|n| {
+                    let t = (block * frame_count + n) as f64 / f64::from(sample_rate);
+                    let sample = ((t * 440.0 * std::f64::consts::TAU).sin() * 12_000.0) as i16;
+                    [sample, sample]
+                })
+                .collect();
+            let mut packet = vec![0u8; 4096];
+            let len = encoder.encode_i16(&pcm, &mut packet).unwrap();
+            wire.extend(v2_frame(
+                EncodingFlag::Opus,
+                &packet[..len],
+                frame_count as u32,
+                sample_rate,
+                channels,
+                16,
+                true,
+            ));
+        }
+
+        let mut i16_decoder = SoundKitV2Decoder::new();
+        let i16_batch = i16_decoder.push(&wire).expect("1ms Opus Custom i16 decode");
+        assert_eq!(i16_batch.frames.len(), 8);
+        for audio in &i16_batch.frames {
+            assert_eq!(audio.sampling_rate(), sample_rate);
+            assert_eq!(audio.channel_count(), channels);
+            assert_eq!(audio.data().len(), frame_count * usize::from(channels) * 2);
+        }
+
+        let mut f32_decoder = SoundKitV2Decoder::new();
+        let f32_batch = f32_decoder
+            .push_float(&wire)
+            .expect("1ms Opus Custom f32 decode");
+        assert_eq!(f32_batch.frames.len(), 8);
+        for audio in &f32_batch.frames {
+            assert_eq!(audio.sampling_rate(), sample_rate);
+            assert_eq!(audio.channel_count(), channels);
+            assert_eq!(audio.data().len(), frame_count * usize::from(channels) * 4);
+        }
     }
 }

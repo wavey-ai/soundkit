@@ -37,10 +37,9 @@ impl PacketEncoder {
 
     /// Returns whether this specialized core covers the configured geometry.
     pub(crate) fn supports(&self) -> bool {
-        matches!(
-            (self.config.sample_rate, self.config.frame_length),
-            (48_000, 240) | (96_000, 480)
-        ) && !matches!(self.config.profile, FlacProfile::Maximum)
+        matches!(self.config.sample_rate, 44_100 | 48_000 | 96_000)
+            && (64..=4096).contains(&self.config.frame_length)
+            && !matches!(self.config.profile, FlacProfile::Maximum)
     }
 
     pub(crate) fn encode(
@@ -909,9 +908,10 @@ fn write_header(
     output.extend_from_slice(&[0xff, 0xf8]);
     let block_tag = if block_size <= 256 { 6 } else { 7 };
     let sample_rate_tag = match sample_rate {
+        44_100 => 9,
         48_000 => 10,
         96_000 => 11,
-        _ => unreachable!("packet encoder only accepts 48/96 kHz"),
+        _ => unreachable!("packet encoder only accepts 44.1/48/96 kHz"),
     };
     output.push((block_tag << 4) | sample_rate_tag);
     let sample_size_tag = match bits_per_sample {
@@ -1196,10 +1196,57 @@ mod tests {
 
     #[test]
     fn target_geometries_fit_stack_rice_plan() {
-        for (block_size, expected_max_order) in [(240, 1), (480, 2)] {
+        for (block_size, expected_max_order) in [(64, 0), (96, 0), (240, 1), (480, 2), (4096, 3)] {
             assert_eq!(finest_partition_order(block_size, 4), expected_max_order);
             assert!((1usize << expected_max_order) <= MAX_TARGET_PARTITIONS);
         }
+    }
+
+    #[test]
+    fn packet_encoder_supports_general_block_sizes_including_2ms() {
+        use crate::frame::{FlacFrameDecoder, FlacFrameEncoder};
+
+        for &(sample_rate, frame_length) in &[
+            (48_000, 64),
+            (48_000, 96), // 2 ms @ 48 kHz
+            (48_000, 120),
+            (48_000, 240),
+            (44_100, 256),
+            (96_000, 480),
+            (48_000, 1024),
+            (48_000, 4096),
+        ] {
+            for profile in [FlacProfile::Realtime, FlacProfile::Balanced] {
+                let config =
+                    FlacFrameConfig::new(sample_rate, 2, 24, frame_length, profile).unwrap();
+                assert!(
+                    PacketEncoder::new(config).supports(),
+                    "expected PacketEncoder support for {sample_rate}Hz/{frame_length}/{profile:?}"
+                );
+                let mut encoder = FlacFrameEncoder::new(config).unwrap();
+                let mut decoder = FlacFrameDecoder::new(config).unwrap();
+                let samples: Vec<i32> = (0..frame_length as usize)
+                    .flat_map(|i| {
+                        let s = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(sample_rate))
+                            .sin()
+                            * 1_500_000.0) as i32;
+                        [s, s.wrapping_neg() / 2]
+                    })
+                    .collect();
+                let encoded = encoder.encode_i32(&samples).unwrap();
+                let decoded = decoder.decode(&encoded.payload).unwrap();
+                assert_eq!(decoded.samples, samples);
+            }
+        }
+        // Out-of-range block sizes and Maximum profile still fall back cleanly.
+        assert!(!PacketEncoder::new(
+            FlacFrameConfig::new(48_000, 2, 24, 32, FlacProfile::Realtime).unwrap()
+        )
+        .supports());
+        assert!(!PacketEncoder::new(
+            FlacFrameConfig::new(48_000, 2, 24, 96, FlacProfile::Maximum).unwrap()
+        )
+        .supports());
     }
 
     #[test]
