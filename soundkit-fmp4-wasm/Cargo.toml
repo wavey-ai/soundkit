@@ -1,0 +1,15 @@
+[package]
+name = "soundkit-fmp4-wasm"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "wasm-bindgen bindings for streaming zero-transcode MP4/MOV to CMAF fMP4 HLS packaging."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+soundkit-fmp4 = { version = "0.14.0", path = "../soundkit-fmp4" }
+wasm-bindgen = "0.2"

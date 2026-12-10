@@ -4,6 +4,8 @@
 //! objects and unwrap AEP1 before passing one contiguous, codec-homogeneous
 //! Soundkit v2 stream to this crate.
 
+pub mod hls;
+
 use access_unit::{AccessUnit, PSI_STREAM_AUDIO_OPUS, PSI_STREAM_PRIVATE_DATA};
 use boxer::fmp4::{
     box_fmp4_with_init_and_audio_config, opus_packet_info, AudioTrackConfig, Config,
