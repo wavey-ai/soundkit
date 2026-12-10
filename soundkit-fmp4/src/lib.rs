@@ -5,6 +5,7 @@
 //! Soundkit v2 stream to this crate.
 
 pub mod hls;
+pub mod remux;
 
 use access_unit::{AccessUnit, PSI_STREAM_AUDIO_OPUS, PSI_STREAM_PRIVATE_DATA};
 use boxer::fmp4::{
