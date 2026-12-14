@@ -1,13 +1,26 @@
-//! Pure-Rust typed image processing pipeline (replacing PIL/Pillow scripts).
+//! Pure-Rust image processing pipeline, linear-light print/dither FX, and OKLab
+//! perceptual palette extraction.
 
+#[cfg(feature = "pipeline")]
 pub mod image_ops;
+#[cfg(feature = "print-fx")]
+pub mod print_fx;
+#[cfg(feature = "tones")]
+pub mod tones;
 
+#[cfg(all(feature = "pipeline", feature = "tones"))]
+pub use image_ops::extract_tones;
+#[cfg(feature = "pipeline")]
 pub use image_ops::{
     ImageFit, ImageInfo, ImageOp, ImageOpResult, ImageOutputFormat, build_contact_sheet,
     image_info, run_image_ops,
 };
+#[cfg(feature = "print-fx")]
+pub use print_fx::{
+    GPU_MAX_INKS, PaperPlan, PrintEffectPlan, PrintInk, Raster, apply_channel_lut, apply_plans,
+    gpu_params_from_plans, linear_to_srgb_u8, srgb_to_linear_lut,
+};
 
-use serde_json::{Value, json};
 use thiserror::Error;
 
 /// Error returned by image decoding, transformation, or encoding operations.
@@ -20,10 +33,11 @@ pub enum ImageError {
 }
 
 /// Typed JSON-schema tool specification for AI agent tool callers.
-pub fn tool_spec() -> Value {
-    json!({
+#[cfg(feature = "pipeline")]
+pub fn tool_spec() -> serde_json::Value {
+    serde_json::json!({
         "name": "image_ops",
-        "description": "Inspect, resize, crop, rotate, flip, color-adjust, convert, composite, thumbnail, or build contact sheets from images natively in Rust.",
+        "description": "Inspect, resize, crop, rotate, flip, linear-light color-adjust, apply print/dither FX, convert, composite, thumbnail, or build contact sheets from images natively in Rust.",
         "input_schema": {
             "type": "object",
             "required": ["ops"],
@@ -41,7 +55,8 @@ pub fn tool_spec() -> Value {
                                     "info", "resize", "crop", "rotate",
                                     "flip_horizontal", "flip_vertical",
                                     "grayscale", "brighten", "contrast",
-                                    "convert", "thumbnail", "composite", "contact_sheet"
+                                    "convert", "thumbnail", "composite", "contact_sheet",
+                                    "print_fx"
                                 ]
                             }
                         }
@@ -52,7 +67,7 @@ pub fn tool_spec() -> Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pipeline"))]
 mod tests {
     use super::*;
     use image::{DynamicImage, Rgba, RgbaImage};
@@ -123,6 +138,48 @@ mod tests {
         let info = image_info(&sheet).expect("sheet info");
         assert_eq!(info.width, 2 * 64 + 3 * 8);
         assert_eq!(info.height, 64 + 2 * 8);
+    }
+
+    #[cfg(feature = "print-fx")]
+    #[test]
+    fn image_ops_print_fx_and_linear_grayscale() {
+        let red = sample_png(32, 32, [220, 40, 40, 255]);
+        let out = run_image_ops(
+            &red,
+            &[
+                ImageOp::Grayscale,
+                ImageOp::PrintFx {
+                    paper: Some(PaperPlan {
+                        amount: 0.6,
+                        grain: 0.4,
+                        variation: 0.2,
+                        soften: 0.0,
+                        brighten: 0.05,
+                    }),
+                    print: Some(PrintEffectPlan {
+                        mode: std::borrow::Cow::Borrowed("dither"),
+                        amount: 1.0,
+                        contrast: 1.0,
+                        ..Default::default()
+                    }),
+                    seed: 42,
+                },
+            ],
+        )
+        .expect("print_fx pipeline");
+        assert_eq!(out.info.width, 32);
+        assert_eq!(out.info.height, 32);
+    }
+
+    #[cfg(feature = "tones")]
+    #[test]
+    fn extract_tones_reads_oklab_palette_from_png() {
+        let teal = sample_png(64, 64, [24, 168, 156, 255]);
+        let reading = extract_tones(&teal, &tones::ToneSettings::default()).expect("extract_tones");
+        assert!(
+            !reading.tones.is_empty(),
+            "expected at least one dominant tone"
+        );
     }
 
     #[test]

@@ -99,10 +99,24 @@ pub enum ImageOp {
         #[serde(default = "default_padding")]
         padding: u32,
     },
+    #[cfg(feature = "print-fx")]
+    PrintFx {
+        #[serde(default)]
+        paper: Option<crate::print_fx::PaperPlan>,
+        #[serde(default)]
+        print: Option<crate::print_fx::PrintEffectPlan>,
+        #[serde(default = "default_seed")]
+        seed: u32,
+    },
 }
 
 fn default_padding() -> u32 {
     8
+}
+
+#[cfg(feature = "print-fx")]
+fn default_seed() -> u32 {
+    1
 }
 
 /// Result returned by [`run_image_ops`].
@@ -225,9 +239,9 @@ pub fn run_image_ops(input: &[u8], ops: &[ImageOp]) -> Result<ImageOpResult, Ima
             }
             ImageOp::FlipHorizontal => img = img.fliph(),
             ImageOp::FlipVertical => img = img.flipv(),
-            ImageOp::Grayscale => img = img.grayscale(),
-            ImageOp::Brighten { value } => img = img.brighten(*value),
-            ImageOp::Contrast { value } => img = img.adjust_contrast(*value),
+            ImageOp::Grayscale => img = linear_grayscale(&img),
+            ImageOp::Brighten { value } => img = apply_linear_brighten(&img, *value),
+            ImageOp::Contrast { value } => img = apply_linear_contrast(&img, *value),
             ImageOp::Convert { format, quality: q } => {
                 out_format = *format;
                 quality = *q;
@@ -282,6 +296,18 @@ pub fn run_image_ops(input: &[u8], ops: &[ImageOp]) -> Result<ImageOpResult, Ima
                 let bytes = build_contact_sheet(&all_imgs, *cols, *thumb_w, *thumb_h, *padding)?;
                 img = image::load_from_memory(&bytes)
                     .map_err(|e| ImageError::Image(e.to_string()))?;
+            }
+            #[cfg(feature = "print-fx")]
+            ImageOp::PrintFx { paper, print, seed } => {
+                let mut rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let mut raster = crate::print_fx::Raster {
+                    pixels: rgba.as_mut(),
+                    width: w as usize,
+                    height: h as usize,
+                };
+                crate::print_fx::apply_plans(&mut raster, paper.as_ref(), print.as_ref(), *seed);
+                img = DynamicImage::ImageRgba8(rgba);
             }
         }
     }
@@ -425,4 +451,111 @@ fn encode_image(
         }
     }
     Ok(buf)
+}
+
+fn srgb_to_linear_table() -> [f64; 256] {
+    let mut lut = [0.0; 256];
+    for (i, entry) in lut.iter_mut().enumerate() {
+        let s = i as f64 / 255.0;
+        *entry = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+}
+
+#[inline]
+fn linear_to_srgb_byte(linear: f64) -> u8 {
+    let l = linear.clamp(0.0, 1.0);
+    let s = if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Convert an image to grayscale using exact linear-light Rec. 709 luminance while
+/// preserving alpha.
+fn linear_grayscale(img: &DynamicImage) -> DynamicImage {
+    let lut = srgb_to_linear_table();
+    let mut rgba = img.to_rgba8();
+    for px in rgba.pixels_mut() {
+        if px[3] == 0 {
+            continue;
+        }
+        let lum = 0.2126 * lut[px[0] as usize]
+            + 0.7152 * lut[px[1] as usize]
+            + 0.0722 * lut[px[2] as usize];
+        let g = linear_to_srgb_byte(lum);
+        px[0] = g;
+        px[1] = g;
+        px[2] = g;
+    }
+    DynamicImage::ImageRgba8(rgba)
+}
+
+/// Adjust image brightness in linear light via a precomputed 256-entry LUT.
+fn apply_linear_brighten(img: &DynamicImage, value: i32) -> DynamicImage {
+    let lin = srgb_to_linear_table();
+    let shift = f64::from(value) / 255.0;
+    let mut lut = [0u8; 256];
+    for i in 0..256 {
+        lut[i] = linear_to_srgb_byte(lin[i] + shift);
+    }
+    apply_rgba_lut(img, &lut)
+}
+
+/// Adjust image contrast in linear light around perceptual middle gray (0.18) via a
+/// precomputed 256-entry LUT.
+fn apply_linear_contrast(img: &DynamicImage, value: f32) -> DynamicImage {
+    let lin = srgb_to_linear_table();
+    let factor = ((100.0 + f64::from(value)) / 100.0).max(0.0).powi(2);
+    let mut lut = [0u8; 256];
+    for i in 0..256 {
+        let adjusted = 0.18 + (lin[i] - 0.18) * factor;
+        lut[i] = linear_to_srgb_byte(adjusted);
+    }
+    apply_rgba_lut(img, &lut)
+}
+
+fn apply_rgba_lut(img: &DynamicImage, lut: &[u8; 256]) -> DynamicImage {
+    let mut rgba = img.to_rgba8();
+    for px in rgba.pixels_mut() {
+        if px[3] == 0 {
+            continue;
+        }
+        px[0] = lut[px[0] as usize];
+        px[1] = lut[px[1] as usize];
+        px[2] = lut[px[2] as usize];
+    }
+    DynamicImage::ImageRgba8(rgba)
+}
+
+/// Decode an encoded image buffer and extract its OKLab perceptual color reading.
+#[cfg(feature = "tones")]
+pub fn extract_tones(
+    input: &[u8],
+    settings: &crate::tones::ToneSettings,
+) -> Result<crate::tones::RegionReading, ImageError> {
+    let img = image::load_from_memory(input)
+        .map_err(|e| ImageError::Image(format!("decode failed: {e}")))?;
+    let (w, h) = img.dimensions();
+    let side = w.min(h).clamp(1, crate::tones::TONE_SIDE);
+    let square = if w == side && h == side {
+        img.to_rgba8()
+    } else {
+        resize_with_fit(img, side, side, ImageFit::Cover).to_rgba8()
+    };
+    Ok(crate::tones::read_region(
+        square.as_raw(),
+        side,
+        crate::tones::ToneRegion {
+            inner: 0.0,
+            outer: 1.0,
+        },
+        settings,
+    ))
 }
