@@ -1,0 +1,16 @@
+[package]
+name = "soundkit-image-ops"
+version = "0.14.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust typed image processing pipeline (resize, crop, rotate, flip, color adjust, composite, thumbnail, contact sheet)."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]
+base64 = "0.22"
+fast_image_resize = { version = "6.1", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

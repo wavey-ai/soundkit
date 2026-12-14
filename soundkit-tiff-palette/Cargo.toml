@@ -1,0 +1,10 @@
+[package]
+name = "soundkit-tiff-palette"
+version = "0.14.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust first-page indexed TIFF decoder and premultiplied-to-straight alpha converter."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]
+tiff = { version = "0.11", default-features = false, features = ["deflate", "fax", "lzw"] }

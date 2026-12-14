@@ -26,6 +26,8 @@ members = [
   "soundkit-heif",
   "soundkit-avif",
   "soundkit-raw",
+  "soundkit-image-ops",
+  "soundkit-tiff-palette",
   "soundkit-wasm",
   "soundkit-develop",
   "soundkit-decoder",
