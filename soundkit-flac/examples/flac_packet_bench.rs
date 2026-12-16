@@ -220,6 +220,9 @@ fn main() -> Result<(), AnyError> {
     }
 
     let mut decoder = FlacFrameDecoder::new(config)?;
+    let crc = env::var("SOUNDKIT_FLAC_VERIFY_CRC").as_deref() == Ok("1");
+    let bulk = env::var("SOUNDKIT_FLAC_BULK").as_deref() == Ok("1");
+    decoder.set_verify_checksums(crc);
     let mut decoded = vec![0_i32; samples_per_frame];
     for (index, (packet, expected)) in decode_packets.iter().zip(&pcm_frames).enumerate() {
         let written = decoder.decode_into(packet, &mut decoded)?;
@@ -237,12 +240,22 @@ fn main() -> Result<(), AnyError> {
             let frame = pcm_frames[iteration % pcm_frames.len()];
             black_box(encoder.encode_i32_into(black_box(frame), &mut packet)?);
         }
+        let start = Instant::now();
         for iteration in 0..arguments.iterations {
             let frame = pcm_frames[iteration % pcm_frames.len()];
-            let started = Instant::now();
+            let started = (!bulk).then(Instant::now);
             let written = encoder.encode_i32_into(black_box(frame), &mut packet)?;
-            encode_nanos.push(started.elapsed().as_nanos());
+            if let Some(started) = started {
+                encode_nanos.push(started.elapsed().as_nanos());
+            }
             encoded_bytes = encoded_bytes.saturating_add(black_box(written));
+        }
+        if bulk {
+            println!(
+                "soundkit encode ns_per_packet={:.3} calls={} bytes={encoded_bytes}",
+                start.elapsed().as_nanos() as f64 / arguments.iterations as f64,
+                arguments.iterations
+            );
         }
     }
 
@@ -254,16 +267,30 @@ fn main() -> Result<(), AnyError> {
             let packet = &decode_packets[iteration % decode_packets.len()];
             black_box(decoder.decode_into(black_box(packet), &mut decoded)?);
         }
+        let start = Instant::now();
         for iteration in 0..arguments.iterations {
             let packet = &decode_packets[iteration % decode_packets.len()];
-            let started = Instant::now();
+            let started = (!bulk).then(Instant::now);
             let written = decoder.decode_into(black_box(packet), &mut decoded)?;
-            decode_nanos.push(started.elapsed().as_nanos());
+            if let Some(started) = started {
+                decode_nanos.push(started.elapsed().as_nanos());
+            }
             decoded_samples = decoded_samples.saturating_add(black_box(written));
             decoded_packet_bytes = decoded_packet_bytes.saturating_add(packet.len());
+            black_box(&decoded);
+        }
+        if bulk {
+            println!(
+                "soundkit decode ns_per_packet={:.3} calls={} crc={crc} parity=ok",
+                start.elapsed().as_nanos() as f64 / arguments.iterations as f64,
+                arguments.iterations
+            );
         }
     }
 
+    if bulk {
+        return Ok(());
+    }
     let raw_bytes_per_frame = config.raw_pcm_bytes()?;
     println!(
         "soundkit corpus rate={} frame={} channels={} bits={} profile={:?} corpus_frames={} corpus_ms={:.1}",

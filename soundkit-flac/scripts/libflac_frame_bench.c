@@ -1,8 +1,7 @@
 // Persistent libFLAC reference over a sequence of 5 ms PCM frames.
 //
 // Build:
-//   cc -O3 scripts/libflac_frame_bench.c $(pkg-config --cflags --libs flac) \
-//      -lm -o target/release/libflac_frame_bench
+//   cc -O3 scripts/libflac_frame_bench.c $(pkg-config --cflags --libs flac) -lm -o target/release/libflac_frame_bench
 //
 // Usage:
 //   libflac_frame_bench RATE LEVEL ITERATIONS RUNS [PCM_S32LE [PACKET_BUNDLE]]
@@ -219,17 +218,23 @@ static int run_once(
         }
     }
     output.bytes = 0;
+    const char *option = getenv("SOUNDKIT_FLAC_BULK");
+    const int bulk = option && option[0] == '1' && !option[1];
+    const uint64_t start = benchmark_now_ticks();
     for (unsigned iteration = 0; iteration < iterations; iteration++) {
         const size_t frame = iteration % corpus_frames;
-        const uint64_t started = benchmark_now_ticks();
+        const uint64_t started = bulk ? 0 : benchmark_now_ticks();
         const int ok = FLAC__stream_encoder_process_interleaved(
             encoder, &pcm->samples[frame * samples_per_frame], frame_length);
-        timings[iteration] = benchmark_elapsed_us(started, benchmark_now_ticks());
+        if (!bulk)
+            timings[iteration] = benchmark_elapsed_us(started, benchmark_now_ticks());
         if (!ok) {
             FLAC__stream_encoder_delete(encoder);
             return 1;
         }
     }
+    if (bulk)
+        timings[0] = benchmark_elapsed_us(start, benchmark_now_ticks());
     *encoded_bytes += output.bytes;
     const int failed = !FLAC__stream_encoder_finish(encoder);
     FLAC__stream_encoder_delete(encoder);
@@ -284,6 +289,16 @@ int main(int argc, char **argv) {
             free(pcm.samples);
             return 1;
         }
+    }
+    const char *option = getenv("SOUNDKIT_FLAC_BULK");
+    if (option && option[0] == '1' && !option[1]) {
+        double us = 0;
+        for (unsigned run = 0; run < runs; run++)
+            us += timings[(size_t)run * iterations];
+        printf("libflac encode ns_per_packet=%.3f calls=%zu\n", us * 1000.0 / timing_count, timing_count);
+        free(timings);
+        free(pcm.samples);
+        return 0;
     }
     qsort(timings, timing_count, sizeof(*timings), compare_double);
     const double pcm_bytes =

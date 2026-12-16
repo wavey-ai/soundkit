@@ -76,6 +76,11 @@ compatibility functionality, not the latency-optimized usage model.
 
 ## Verification and benchmarks
 
+The [December packet comparison](BENCHMARK_PACKET_2026-12-16.md) measures
+SoundKit against libFLAC and FFmpeg on Apple M4 and AMD EPYC.
+It covers both directions with frame checksums enabled.
+The report includes packet sizes, raw timings and reproduction steps.
+
 Run the complete crate test suite with:
 
 ```sh
@@ -96,7 +101,7 @@ See [`BENCHMARK_WESTSIDE_2026-08-24.md`](BENCHMARK_WESTSIDE_2026-08-24.md) for
 the Apple M1, GCP x86-64, diverse-corpus, Node/Wasm, and Emscripten libFLAC
 results.
 
-### Apple Silicon (`arm64` / AArch64 NEON) packet benchmark
+### Earlier Apple Silicon (`arm64` / AArch64 NEON) packet benchmark
 
 With AArch64 NEON stereo decorrelation, 4-wide fixed-predictor order selection,
 fused fixed-residual + Rice partition analysis, and a 64-bit register-window

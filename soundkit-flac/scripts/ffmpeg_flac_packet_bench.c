@@ -1,12 +1,12 @@
 // Persistent FFmpeg reference over a bundle of raw 5 ms FLAC frames.
 //
 // Build:
-//   cc -O3 scripts/ffmpeg_flac_packet_bench.c \
-//      $(pkg-config --cflags --libs libavcodec libavutil) \
-//      -o target/release/ffmpeg_flac_packet_bench
+//   cc -O3 scripts/ffmpeg_flac_packet_bench.c $(pkg-config --cflags --libs libavcodec libavutil) -o target/release/ffmpeg_flac_packet_bench
 //
 // Usage:
-//   ffmpeg_flac_packet_bench PACKET_BUNDLE PCM_S32LE RATE ITERATIONS RUNS
+//   ffmpeg_flac_packet_bench PACKET_BUNDLE PCM_S32LE RATE ITERATIONS RUNS [--checked]
+// --checked measures a batch including CRC checks and conversion to right-aligned,
+// interleaved i32 samples. The default retains the original FFmpeg frame timings.
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
@@ -200,7 +200,7 @@ static int verify_pcm(
     return 0;
 }
 
-static AVCodecContext *new_decoder(unsigned sample_rate) {
+static AVCodecContext *new_decoder(unsigned sample_rate, int checked) {
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_FLAC);
     AVCodecContext *context = codec ? avcodec_alloc_context3(codec) : NULL;
     if (!context)
@@ -208,6 +208,10 @@ static AVCodecContext *new_decoder(unsigned sample_rate) {
     context->sample_rate = (int)sample_rate;
     context->bits_per_raw_sample = BITS_PER_SAMPLE;
     context->thread_count = 1;
+    if (checked) {
+        context->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
+        context->request_sample_fmt = AV_SAMPLE_FMT_S32;
+    }
 #if LIBAVUTIL_VERSION_MAJOR >= 57
     av_channel_layout_default(&context->ch_layout, CHANNELS);
 #else
@@ -221,6 +225,93 @@ static AVCodecContext *new_decoder(unsigned sample_rate) {
     return context;
 }
 
+static int decode_checked(
+    AVCodecContext *context, AVPacket *packet, AVFrame *frame,
+    unsigned rate, unsigned length, int32_t *restrict output
+) {
+    if (decode_one(context, packet, frame) < 0 ||
+        frame->nb_samples != (int)length || frame->sample_rate != (int)rate ||
+        context->bits_per_raw_sample != BITS_PER_SAMPLE ||
+        (frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
+        return 1;
+#if LIBAVUTIL_VERSION_MAJOR >= 57
+    if (frame->ch_layout.nb_channels != CHANNELS)
+        return 1;
+#else
+    if (frame->channels != CHANNELS)
+        return 1;
+#endif
+    // FFmpeg aligns S24 to the high bits of S32. Convert the entire frame
+    // to the same PCM layout as FlacFrameDecoder::decode_into.
+    const int32_t *a = (const int32_t *)frame->extended_data[0];
+    if (frame->format == AV_SAMPLE_FMT_S32) {
+        for (unsigned i = 0; i < length * CHANNELS; i++)
+            output[i] = a[i] >> 8;
+    } else if (frame->format == AV_SAMPLE_FMT_S32P) {
+        const int32_t *b = (const int32_t *)frame->extended_data[1];
+        for (unsigned i = 0; i < length; i++) {
+            output[2 * i] = a[i] >> 8;
+            output[2 * i + 1] = b[i] >> 8;
+        }
+    } else {
+        return 1;
+    }
+    // The next avcodec_receive_frame releases the previous frame.
+    return 0;
+}
+
+static int run_checked(
+    const Bundle *bundle, const int32_t *expected, unsigned rate,
+    unsigned length, unsigned iterations, unsigned runs
+) {
+    AVCodecContext *context = new_decoder(rate, 1);
+    AVFrame *frame = av_frame_alloc();
+    int32_t output[480 * CHANNELS];
+    const size_t samples = length * CHANNELS;
+    double elapsed_us = 0;
+    uint64_t checksum = 0;
+    int status = 1;
+    if (!context || !frame)
+        goto done;
+    for (size_t i = 0; i < bundle->count; i++) {
+        if (decode_checked(context, bundle->packets[i], frame, rate, length, output) ||
+            memcmp(output, expected + i * samples, samples * sizeof(*output))) {
+            fprintf(stderr, "FFmpeg decode or PCM mismatch at frame %zu\n", i);
+            goto done;
+        }
+    }
+    for (unsigned run = 0; run < runs; run++) {
+        for (unsigned i = 0; i < WARMUP; i++) {
+            if (decode_checked(context, bundle->packets[i % bundle->count], frame,
+                               rate, length, output))
+                goto done;
+        }
+        const uint64_t started = benchmark_now_ticks();
+        for (unsigned i = 0; i < iterations; i++) {
+            if (decode_checked(context, bundle->packets[i % bundle->count], frame,
+                               rate, length, output))
+                goto done;
+            // Require materialization of all samples in each reused buffer.
+            __asm__ volatile("" : : "m"(output) : "memory");
+            checksum += (uint32_t)output[0];
+        }
+        elapsed_us += benchmark_elapsed_us(started, benchmark_now_ticks());
+    }
+    const uint64_t calls = (uint64_t)iterations * runs;
+    const double mean_us = elapsed_us / (double)calls;
+    printf("ffmpeg decode rate=%u frame=%u corpus_frames=%zu ns_per_packet=%.3f "
+           "mean_us=%.6f calls=%llu runs=%u parity=ok channels=%u bits=%u "
+           "checksum=%llu\n",
+           rate, length, bundle->count, mean_us * 1000, mean_us,
+           (unsigned long long)calls, runs, CHANNELS, BITS_PER_SAMPLE,
+           (unsigned long long)checksum);
+    status = 0;
+done:
+    av_frame_free(&frame);
+    avcodec_free_context(&context);
+    return status;
+}
+
 static int run_once(
     const Bundle *bundle,
     unsigned sample_rate,
@@ -230,7 +321,7 @@ static int run_once(
     uint64_t *checksum,
     const char **sample_format
 ) {
-    AVCodecContext *context = new_decoder(sample_rate);
+    AVCodecContext *context = new_decoder(sample_rate, 0);
     AVFrame *frame = av_frame_alloc();
     if (!context || !frame) {
         avcodec_free_context(&context);
@@ -268,10 +359,11 @@ fail:
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6) {
+    const int checked = argc == 7 && strcmp(argv[6], "--checked") == 0;
+    if (argc != 6 && !checked) {
         fprintf(stderr,
                 "usage: ffmpeg_flac_packet_bench PACKET_BUNDLE PCM_S32LE "
-                "RATE ITERATIONS RUNS\n");
+                "RATE ITERATIONS RUNS [--checked]\n");
         return 2;
     }
     const unsigned sample_rate = (unsigned)atoi(argv[3]);
@@ -301,7 +393,15 @@ int main(int argc, char **argv) {
         expected[index] = (int32_t)read_u32le(&encoded_pcm.data[index * 4]);
     free(encoded_pcm.data);
 
-    AVCodecContext *verify_context = new_decoder(sample_rate);
+    if (checked) {
+        const int status = run_checked(&bundle, expected, sample_rate, frame_length,
+                                       iterations, runs);
+        free(expected);
+        free_bundle(&bundle);
+        return status;
+    }
+
+    AVCodecContext *verify_context = new_decoder(sample_rate, 0);
     AVFrame *verify_frame = av_frame_alloc();
     int sample_shift = -1;
     if (!verify_context || !verify_frame)
