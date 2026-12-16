@@ -331,6 +331,26 @@ fn select_fixed_order(signal: &[i32], max_order: usize) -> usize {
         return neon_select_fixed_order(signal);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available. The encoder clips source channels to
+        // 24 bits before stereo decorrelation, so even side fits in 25.
+        return best_fixed_order(unsafe { avx2_fixed_totals(signal) });
+    }
+    best_fixed_order(scalar_fixed_totals(signal))
+}
+
+#[inline]
+fn best_fixed_order(totals: [u64; MAX_FIXED_ORDER + 1]) -> usize {
+    totals
+        .iter()
+        .enumerate()
+        .min_by_key(|(order, total)| (**total, *order))
+        .map_or(0, |(order, _)| order)
+}
+
+#[inline]
+fn scalar_fixed_totals(signal: &[i32]) -> [u64; MAX_FIXED_ORDER + 1] {
     let mut totals = [0_u64; MAX_FIXED_ORDER + 1];
     let mut previous_first = signal[3].wrapping_sub(signal[2]);
     let mut previous_second = previous_first.wrapping_sub(signal[2].wrapping_sub(signal[1]));
@@ -357,10 +377,76 @@ fn select_fixed_order(signal: &[i32], max_order: usize) -> usize {
         previous_third = third;
     }
     totals
-        .iter()
-        .enumerate()
-        .min_by_key(|(order, total)| (**total, *order))
-        .map_or(0, |(order, _)| order)
+}
+
+// Compute each finite difference directly from overlapping input windows.
+// A constant order in the residual pass lets LLVM remove the other orders.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn avx2_differences<const ORDER: usize>(
+    ptr: *const i32,
+) -> [core::arch::x86_64::__m256i; 5] {
+    use core::arch::x86_64::*;
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(|back| {
+        if back <= ORDER {
+            // SAFETY: caller supplies ORDER samples of history plus eight
+            // samples beginning at ptr. Loads may be unaligned.
+            unsafe { _mm256_loadu_si256(ptr.sub(back).cast()) }
+        } else {
+            _mm256_setzero_si256()
+        }
+    });
+    let d1 = _mm256_sub_epi32(a, b);
+    let bc = _mm256_sub_epi32(b, c);
+    let d2 = _mm256_sub_epi32(d1, bc);
+    let d3 = _mm256_sub_epi32(
+        _mm256_sub_epi32(a, d),
+        _mm256_add_epi32(bc, _mm256_slli_epi32::<1>(bc)),
+    );
+    let d4 = _mm256_add_epi32(
+        _mm256_sub_epi32(
+            _mm256_add_epi32(a, e),
+            _mm256_slli_epi32::<2>(_mm256_add_epi32(b, d)),
+        ),
+        _mm256_mullo_epi32(c, _mm256_set1_epi32(6)),
+    );
+    [a, d1, d2, d3, d4]
+}
+
+// Horizontal sums use unsigned arithmetic. Even an alternating full-scale
+// 25-bit side channel gives |d4| <= 16*(2^24-1). Accumulate at most 16
+// samples per lane before widening, keeping every partial sum below 2^32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_fixed_totals(signal: &[i32]) -> [u64; MAX_FIXED_ORDER + 1] {
+    use core::arch::x86_64::*;
+    let mut totals = [0_u64; MAX_FIXED_ORDER + 1];
+    let mut i = MAX_FIXED_ORDER;
+    while i + 8 <= signal.len() {
+        let end = (i + 16 * 8).min(signal.len());
+        let mut lanes = [_mm256_setzero_si256(); MAX_FIXED_ORDER + 1];
+        while i + 8 <= end {
+            // SAFETY: i >= 4 and i + 8 <= signal.len().
+            let diffs = unsafe { avx2_differences::<4>(signal.as_ptr().add(i)) };
+            for (acc, diff) in lanes.iter_mut().zip(diffs) {
+                *acc = _mm256_add_epi32(*acc, _mm256_abs_epi32(diff));
+            }
+            i += 8;
+        }
+        for (total, vec) in totals.iter_mut().zip(lanes) {
+            // SAFETY: the vector and array have the same 256-bit layout.
+            let partials = unsafe { core::mem::transmute::<__m256i, [u32; 8]>(vec) };
+            *total += partials.into_iter().map(u64::from).sum::<u64>();
+        }
+    }
+    if i != signal.len() {
+        let tail = scalar_fixed_totals(&signal[i - MAX_FIXED_ORDER..]);
+        for (total, part) in totals.iter_mut().zip(tail) {
+            *total += part;
+        }
+    }
+    totals
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -376,12 +462,24 @@ fn neon_prepare_stereo(
     balanced: bool,
 ) -> bool {
     let n = left.len();
-    if right.len() < n || interleaved.len() < 2 * n || (balanced && (mid.len() < n || side.len() < n)) {
+    if right.len() < n
+        || interleaved.len() < 2 * n
+        || (balanced && (mid.len() < n || side.len() < n))
+    {
         return false;
     }
     // SAFETY: All slice bounds validated above; NEON is baseline on AArch64.
     unsafe {
-        neon_prepare_stereo_inner(interleaved, left, right, mid, side, minimum, maximum, balanced);
+        neon_prepare_stereo_inner(
+            interleaved,
+            left,
+            right,
+            mid,
+            side,
+            minimum,
+            maximum,
+            balanced,
+        );
     }
     true
 }
@@ -529,37 +627,12 @@ unsafe fn neon_select_fixed_order_inner(signal: &[i32]) -> usize {
     ];
 
     if i < n {
-        let mut previous_first = signal[i - 1].wrapping_sub(signal[i - 2]);
-        let mut previous_second =
-            previous_first.wrapping_sub(signal[i - 2].wrapping_sub(signal[i - 3]));
-        let mut previous_third = previous_second.wrapping_sub(
-            signal[i - 2]
-                .wrapping_sub(signal[i - 3])
-                .wrapping_sub(signal[i - 3].wrapping_sub(signal[i - 4])),
-        );
-        while i < n {
-            let sample = signal[i];
-            let first = sample.wrapping_sub(signal[i - 1]);
-            let second = first.wrapping_sub(previous_first);
-            let third = second.wrapping_sub(previous_second);
-            let fourth = third.wrapping_sub(previous_third);
-            totals[0] += u64::from(sample.unsigned_abs());
-            totals[1] += u64::from(first.unsigned_abs());
-            totals[2] += u64::from(second.unsigned_abs());
-            totals[3] += u64::from(third.unsigned_abs());
-            totals[4] += u64::from(fourth.unsigned_abs());
-            previous_first = first;
-            previous_second = second;
-            previous_third = third;
-            i += 1;
+        let tail = scalar_fixed_totals(&signal[i - MAX_FIXED_ORDER..]);
+        for (total, part) in totals.iter_mut().zip(tail) {
+            *total += part;
         }
     }
-
-    totals
-        .iter()
-        .enumerate()
-        .min_by_key(|(order, total)| (**total, *order))
-        .map_or(0, |(order, _)| order)
+    best_fixed_order(totals)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -653,10 +726,7 @@ unsafe fn neon_fill_fixed_residual_range(
                 let s1 = unsafe { vld1q_s32(sp.add(i - 1)) };
                 let s2 = unsafe { vld1q_s32(sp.add(i - 2)) };
                 let s3 = unsafe { vld1q_s32(sp.add(i - 3)) };
-                let e = vsubq_s32(
-                    vsubq_s32(s0, s3),
-                    vmulq_n_s32(vsubq_s32(s1, s2), 3),
-                );
+                let e = vsubq_s32(vsubq_s32(s0, s3), vmulq_n_s32(vsubq_s32(s1, s2), 3));
                 acc = vpadalq_u32(acc, vreinterpretq_u32_s32(vabsq_s32(e)));
                 let folded = veorq_u32(
                     vreinterpretq_u32_s32(vshlq_n_s32::<1>(e)),
@@ -713,6 +783,62 @@ unsafe fn neon_fill_fixed_residual_range(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_residuals<const ORDER: usize>(
+    signal: &[i32],
+    residual: &mut [u32],
+    start: usize,
+    end: usize,
+) -> u64 {
+    use core::arch::x86_64::*;
+    let mut i = start;
+    let mut sums = _mm256_setzero_si256();
+    let lo = _mm256_set1_epi64x(u32::MAX as i64);
+    while i + 8 <= end {
+        // SAFETY: the caller supplies ORDER <= start <= i and end within
+        // both slices. Each iteration reads its history and writes 8 lanes.
+        let diff = unsafe { avx2_differences::<ORDER>(signal.as_ptr().add(i)) }[ORDER];
+        let folded = _mm256_xor_si256(_mm256_slli_epi32::<1>(diff), _mm256_srai_epi32::<31>(diff));
+        unsafe { _mm256_storeu_si256(residual.as_mut_ptr().add(i).cast(), folded) };
+        let abs = _mm256_abs_epi32(diff);
+        let pairs = _mm256_add_epi64(_mm256_and_si256(abs, lo), _mm256_srli_epi64::<32>(abs));
+        sums = _mm256_add_epi64(sums, pairs);
+        i += 8;
+    }
+    // SAFETY: the vector and array have the same 256-bit layout.
+    let lanes = unsafe { core::mem::transmute::<__m256i, [u64; 4]>(sums) };
+    lanes.into_iter().sum::<u64>()
+        + scalar_fill_fixed_residual_range(signal, ORDER, residual, i, end)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn fill_fixed_residual_range(
+    signal: &[i32],
+    order: usize,
+    residual: &mut [u32],
+    start: usize,
+    end: usize,
+) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        assert!(start >= order && start <= end && end <= signal.len() && end <= residual.len());
+        // SAFETY: AVX2 and the two slice bounds were checked above.
+        return unsafe {
+            match order {
+                0 => avx2_residuals::<0>(signal, residual, start, end),
+                1 => avx2_residuals::<1>(signal, residual, start, end),
+                2 => avx2_residuals::<2>(signal, residual, start, end),
+                3 => avx2_residuals::<3>(signal, residual, start, end),
+                4 => avx2_residuals::<4>(signal, residual, start, end),
+                _ => unreachable!(),
+            }
+        };
+    }
+    scalar_fill_fixed_residual_range(signal, order, residual, start, end)
+}
+
 fn fill_fixed_residual_and_analyze_rice(
     signal: &[i32],
     order: usize,
@@ -733,7 +859,7 @@ fn fill_fixed_residual_and_analyze_rice(
         // SAFETY: `order <= start <= end <= signal.len() == residual.len()`; NEON is baseline on AArch64.
         let sum = unsafe { neon_fill_fixed_residual_range(signal, order, residual, start, end) };
         #[cfg(not(target_arch = "aarch64"))]
-        let sum = scalar_fill_fixed_residual_range(signal, order, residual, start, end);
+        let sum = fill_fixed_residual_range(signal, order, residual, start, end);
         sums[partition] = sum;
         counts[partition] = (end - start) as u64;
     }
@@ -741,7 +867,8 @@ fn fill_fixed_residual_and_analyze_rice(
     select_rice_plan_from_sums(&mut sums, &mut counts, finest_order)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
 fn scalar_fill_fixed_residual_range(
     signal: &[i32],
     order: usize,
@@ -945,9 +1072,7 @@ fn write_subframe(
         }
         ChannelCoding::Verbatim => {
             writer.write_bits(0x02, 8);
-            for &sample in samples {
-                writer.write_signed(sample, bits_per_sample);
-            }
+            writer.write_verbatim(samples, bits_per_sample);
         }
         ChannelCoding::Fixed {
             order,
@@ -1024,53 +1149,74 @@ impl BitWriter {
         self.write_bits(u64::from(value as u32) & mask, usize::from(bit_count));
     }
 
-    #[inline(always)]
-    fn write_rice_partition(&mut self, residual: &[u32], parameter: u8) {
-        let tail_bits = usize::from(parameter) + 1;
-        let remainder_mask = (1_u32 << parameter) - 1;
-        let terminator = 1_u32 << parameter;
-        let mut word = self.word;
-        let mut used = self.used;
-
-        for &folded in residual {
-            let quotient = (folded >> parameter) as usize;
-            let symbol_bits = quotient + tail_bits;
-            let available = (64 - used) as usize;
-            let tail = u64::from(terminator | (folded & remainder_mask));
-            if symbol_bits < available {
-                word |= tail << (available - symbol_bits);
-                used += symbol_bits as u32;
-                continue;
+    // Incompressible audio usually chooses two byte-aligned verbatim
+    // subframes. Write their PCM directly, bypassing the variable bit sink.
+    fn write_verbatim(&mut self, samples: &[i32], bits: u8) {
+        if self.used % 8 != 0 || !matches!(bits, 16 | 24) {
+            for &sample in samples {
+                self.write_signed(sample, bits);
             }
-
-            let remaining = symbol_bits - available;
-            if remaining < 64 {
-                if remaining < tail_bits {
-                    word |= tail >> remaining;
-                }
-                self.bytes.extend_from_slice(&word.to_be_bytes());
-                word = if remaining == 0 {
-                    0
-                } else {
-                    tail << (64 - remaining)
-                };
-                used = remaining as u32;
-                continue;
-            }
-
-            // Extremely long unary codes use the fully general writer.
-            self.word = word;
-            self.used = used;
-            self.write_rice(folded, parameter);
-            word = self.word;
-            used = self.used;
+            return;
         }
-
-        self.word = word;
-        self.used = used;
+        self.emit_full_bytes();
+        let start = self.bytes.len();
+        self.bytes
+            .resize(start + samples.len() * usize::from(bits / 8), 0);
+        let dest = &mut self.bytes[start..];
+        if bits == 16 {
+            for (out, &sample) in dest.chunks_exact_mut(2).zip(samples) {
+                out.copy_from_slice(&(sample as i16).to_be_bytes());
+            }
+        } else {
+            for (out, &sample) in dest.chunks_exact_mut(3).zip(samples) {
+                out.copy_from_slice(&sample.to_be_bytes()[1..]);
+            }
+        }
     }
 
-    #[inline(always)]
+    // Store one whole word and keep only its complete bytes. The following
+    // write overlaps the unused suffix, leaving a partial byte in word.
+    #[inline]
+    fn emit_full_bytes(&mut self) {
+        let whole = (self.used / 8) as usize;
+        let next_len = self.bytes.len() + whole;
+        self.bytes.extend_from_slice(&self.word.to_be_bytes());
+        self.bytes.truncate(next_len);
+        self.word <<= whole * 8;
+        self.used &= 7;
+    }
+
+    #[inline]
+    fn write_rice_partition(&mut self, residual: &[u32], parameter: u8) {
+        let tail_bits = u32::from(parameter) + 1;
+        let terminator = 1_u32 << parameter;
+        let mask = terminator - 1;
+        let mut pairs = residual.chunks_exact(2);
+        self.emit_full_bytes();
+        for pair in &mut pairs {
+            let a = pair[0];
+            let b = pair[1];
+            let right_width = (b >> parameter) + tail_bits;
+            let width = (a >> parameter) + tail_bits + right_width;
+            // 56 bits plus the previous partial byte always fit. The
+            // quotient is a run of zeros, already implicit in the shift.
+            if width <= 56 {
+                let left = u64::from((a & mask) | terminator);
+                let right = u64::from((b & mask) | terminator);
+                self.used += width;
+                self.word |= ((left << right_width) | right) << (64 - self.used);
+            } else {
+                self.write_rice(a, parameter);
+                self.write_rice(b, parameter);
+            }
+            self.emit_full_bytes();
+        }
+        if let [last] = pairs.remainder() {
+            self.write_rice(*last, parameter);
+        }
+    }
+
+    #[inline(never)]
     fn write_rice(&mut self, folded: u32, parameter: u8) {
         let quotient = (folded >> parameter) as usize;
         let tail_bits = usize::from(parameter) + 1;
@@ -1227,8 +1373,9 @@ mod tests {
                 let mut decoder = FlacFrameDecoder::new(config).unwrap();
                 let samples: Vec<i32> = (0..frame_length as usize)
                     .flat_map(|i| {
-                        let s = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(sample_rate))
-                            .sin()
+                        let s = ((i as f64 * 440.0 * std::f64::consts::TAU
+                            / f64::from(sample_rate))
+                        .sin()
                             * 1_500_000.0) as i32;
                         [s, s.wrapping_neg() / 2]
                     })
@@ -1247,6 +1394,135 @@ mod tests {
             FlacFrameConfig::new(48_000, 2, 24, 96, FlacProfile::Maximum).unwrap()
         )
         .supports());
+    }
+
+    #[test]
+    fn predictor_totals_match_scalar_at_chunk_boundaries() {
+        let mut seed = 0x91_77_4a_03_u32;
+        for size in [64, 65, 95, 96, 127, 131, 132, 133, 240, 480, 4095, 4096] {
+            for kind in 0..4 {
+                let mut signal = Vec::with_capacity(size);
+                for i in 0..size as i32 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    signal.push(match kind {
+                        0 => {
+                            if i % 2 == 0 {
+                                16_777_215
+                            } else {
+                                -16_777_215
+                            }
+                        }
+                        1 => i * i - i,
+                        2 => (seed as i32) >> 8,
+                        _ => (i * 23) ^ ((seed & 7) as i32),
+                    });
+                }
+                let expected = scalar_fixed_totals(&signal);
+                assert_eq!(
+                    select_fixed_order(&signal, MAX_FIXED_ORDER),
+                    best_fixed_order(expected)
+                );
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: checked AVX2 and all samples fit in the side channel.
+                    assert_eq!(unsafe { avx2_fixed_totals(&signal) }, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn residual_sums_and_folding_match_scalar() {
+        let mut seed = 0x1177_0312_u32;
+        let signal: Vec<_> = (0..4096)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                match i % 4 {
+                    0 => 16_777_215,
+                    1 => -16_777_215,
+                    _ => (seed as i32) >> 8,
+                }
+            })
+            .collect();
+        for order in 0..=MAX_FIXED_ORDER {
+            for end in [64, 65, 120, 131, 132, 133, 240, 480, 4096] {
+                let mut actual = vec![0; end];
+                let mut expected = vec![0; end];
+                let sum =
+                    scalar_fill_fixed_residual_range(&signal, order, &mut expected, order, end);
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: end fits both slices and NEON is baseline on AArch64.
+                let got = unsafe {
+                    neon_fill_fixed_residual_range(&signal, order, &mut actual, order, end)
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let got = fill_fixed_residual_range(&signal, order, &mut actual, order, end);
+                assert_eq!(got, sum);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn verbatim_matches_scalar_for_aligned_and_unaligned_samples() {
+        for bits in [16, 17, 24, 25] {
+            for offset in 0..64 {
+                let mut packed = BitWriter::from_aligned(Vec::new());
+                let mut scalar = BitWriter::from_aligned(Vec::new());
+                let samples = [-8_388_608, -32_768, -1, 0, 1, 32_767, 8_388_607];
+                packed.write_bits(0x45, offset);
+                scalar.write_bits(0x45, offset);
+                packed.write_verbatim(&samples, bits);
+                for sample in samples {
+                    scalar.write_signed(sample, bits);
+                }
+                packed.write_bits(5, 3);
+                scalar.write_bits(5, 3);
+                assert_eq!(packed.into_inner(), scalar.into_inner());
+            }
+        }
+    }
+
+    #[test]
+    fn rice_pairs_match_scalar_at_every_bit_offset() {
+        let mut seed = 0xa38c_9821_u32;
+        for offset in 0..64 {
+            let mut packed = BitWriter::from_aligned(Vec::new());
+            let mut reference = ByteSink::new();
+            packed.write_bits(u64::MAX, offset);
+            reference.write_lsbs(u64::MAX, offset).unwrap();
+            for parameter in 0..=MAX_RICE_PARAMETER {
+                let mut residual = Vec::new();
+                for i in 0..(32 + parameter % 2) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let mask = (1_u32 << parameter) - 1;
+                    let quotient = match i {
+                        0 => 200,
+                        1 => 55,
+                        2 => 56,
+                        3 => 64,
+                        _ => seed % 4,
+                    };
+                    let folded = (quotient << parameter) | (seed & mask);
+                    residual.push(folded);
+                    reference
+                        .write_zeros((folded >> parameter) as usize)
+                        .unwrap();
+                    reference.write_lsbs(1_u64, 1).unwrap();
+                    reference
+                        .write_lsbs(u64::from(folded), parameter as usize)
+                        .unwrap();
+                }
+                packed.write_rice_partition(&residual, parameter);
+            }
+            packed.align_to_byte();
+            reference.align_to_byte().unwrap();
+            assert_eq!(
+                packed.into_inner(),
+                reference.into_inner(),
+                "offset {offset}"
+            );
+        }
     }
 
     #[test]

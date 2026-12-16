@@ -153,13 +153,109 @@ fn crc16_slice_tables() -> &'static [[u16; 256]; 32] {
     })
 }
 
+/// Use carryless multiplication on long packets when available. Keep the
+/// table path for short data, other architectures and older processors.
+pub(crate) fn crc16_flac(data: &[u8]) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    if data.len() >= 64 && std::arch::is_aarch64_feature_detected!("aes") {
+        // SAFETY: the feature check enables PMULL on AArch64.
+        return unsafe { crc16_fold(data) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && std::arch::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: the processor supports PCLMULQDQ.
+        return unsafe { crc16_fold(data) };
+    }
+    crc16_table(data)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const fn power_mod(mut bits: usize) -> u64 {
+    let mut r = 1;
+    while bits > 0 {
+        r <<= 1;
+        if r & 0x10000 != 0 {
+            r ^= 0x18005;
+        }
+        bits -= 1;
+    }
+    r
+}
+
+// Advance the big-endian polynomial by N bits. Each half of the 128-bit
+// accumulator needs its own factor. Products fit in 80 bits, so the XOR
+// can feed the next fold without reducing it to 16 bits first.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
+#[inline]
+unsafe fn advance<const N: usize>(block: u128) -> u128 {
+    let lo = const { power_mod(N) };
+    let hi = const { power_mod(N + 64) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::vmull_p64;
+        vmull_p64(block as u64, lo) ^ vmull_p64((block >> 64) as u64, hi)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: both types contain exactly 128 bits with no padding.
+        let v: __m128i = unsafe { core::mem::transmute(block) };
+        let k = _mm_set_epi64x(hi as i64, lo as i64);
+        let xor = _mm_xor_si128(
+            _mm_clmulepi64_si128::<0>(v, k),
+            _mm_clmulepi64_si128::<0x11>(v, k),
+        );
+        unsafe { core::mem::transmute::<__m128i, u128>(xor) }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "aes"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "pclmulqdq"))]
+unsafe fn crc16_fold(data: &[u8]) -> u16 {
+    let read = |b: &[u8]| u128::from_be_bytes(b[..16].try_into().unwrap());
+    let mut groups = data.chunks_exact(64);
+    let first = groups.next().unwrap();
+    let mut a = read(first);
+    let mut b = read(&first[16..]);
+    let mut c = read(&first[32..]);
+    let mut d = read(&first[48..]);
+    // Four independent chains keep the multiplies off each other's critical path.
+    // SAFETY: advance uses the same target features as this function.
+    let mut v = unsafe {
+        for group in &mut groups {
+            a = advance::<512>(a) ^ read(group);
+            b = advance::<512>(b) ^ read(&group[16..]);
+            c = advance::<512>(c) ^ read(&group[32..]);
+            d = advance::<512>(d) ^ read(&group[48..]);
+        }
+        advance::<384>(a) ^ advance::<256>(b) ^ advance::<128>(c) ^ d
+    };
+    let mut rest = groups.remainder().chunks_exact(16);
+    for bytes in &mut rest {
+        v = unsafe { advance::<128>(v) } ^ read(bytes);
+    }
+    // Finish with the existing table. This includes the final x^16 factor.
+    let table = crc16_slice_tables();
+    let mut state = 0_u16;
+    for (i, byte) in v.to_le_bytes().into_iter().enumerate() {
+        state ^= table[i][byte as usize];
+    }
+    for &byte in rest.remainder() {
+        state = (state << 8) ^ CRC16_TABLE[((state >> 8) as u8 ^ byte) as usize];
+    }
+    state
+}
+
 /// Computes the FLAC CRC-16 over a byte range in a single pass.
 ///
 /// The hot loop is a slicing-by-32 implementation: it consumes thirty-two bytes
 /// per step through thirty-two independent table lookups, which removes most of
 /// the serial dependency chain that limits the byte-at-a-time form. The
 /// tail falls back to the byte-at-a-time loop.
-pub(crate) fn crc16_flac(data: &[u8]) -> u16 {
+fn crc16_table(data: &[u8]) -> u16 {
     let tables = crc16_slice_tables();
     let mut state = 0_u16;
     let mut chunks = data.chunks_exact(32);
@@ -403,4 +499,16 @@ fn crc16_flac_bulk_matches_scalar_across_lengths() {
         state
     };
     assert_eq!(whole, split);
+}
+
+#[test]
+fn folded_crc_matches_table_across_packet_tails_and_alignment() {
+    let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
+    let data: Vec<_> = (0..8192).map(|_| rng.next() as u8).collect();
+    for offset in 0..16 {
+        for len in (0..260).chain(900..970).chain([2048, 4095, 8103]) {
+            let slice = &data[offset..offset + len];
+            assert_eq!(crc16_flac(slice), crc16_table(slice), "{offset}/{len}");
+        }
+    }
 }

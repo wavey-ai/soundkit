@@ -1142,12 +1142,74 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Resolves multiple Rice symbols from a single 64-bit register window on
-    /// native 64-bit targets (arm64 and x86-64), avoiding a per-symbol L1 load
-    /// + byte-swap dependency chain and BitReader ahead-buffer bookkeeping.
-    /// Only window exhaustion (~once every 4–8 symbols) reloads the next
-    /// unaligned word, and only packet tails or >=57-bit unary runs fall back to
-    /// the cached reader.
+    /// Decode a group from one word while loading the next word. Every Rice
+    /// symbol consumes at least k+1 bits. That gives a lower bound on the
+    /// next byte position before any of the unary quotients are known.
+    /// The load can overlap the serial chain of leading-zero counts.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn decode_rice_groups<const N: usize, F: FnMut(u32) -> i32>(
+        &self,
+        k: u32,
+        bit_position: &mut usize,
+        output: &mut [i32],
+        map: &mut F,
+    ) -> usize {
+        let stride = N as u32 * (k + 1);
+        let mask = (1_u32 << k) - 1;
+        let mut byte = *bit_position >> 3;
+        let mut shift = (*bit_position & 7) as u32;
+        let ptr = self.bytes.as_ptr();
+        if output.len() < N || self.bytes.len().saturating_sub(byte) < 16 {
+            return 0;
+        }
+        // SAFETY: At least 16 readable bytes remain, including this word.
+        let mut window =
+            unsafe { u64::from_be(ptr.add(byte).cast::<u64>().read_unaligned()) } << shift;
+        let mut index = 0;
+        while output.len() - index >= N
+            && self.bytes.len().saturating_sub(byte) >= 16
+            && shift + stride <= 64
+        {
+            let advance = (shift + stride) >> 3;
+            // SAFETY: The checks above guarantee advance <= 8 and a 16-byte span.
+            let ahead = unsafe {
+                u64::from_be(
+                    ptr.add(byte + advance as usize)
+                        .cast::<u64>()
+                        .read_unaligned(),
+                )
+            };
+            let mut values = [0u32; N];
+            let mut used = shift;
+            for value in &mut values {
+                let q = window.leading_zeros();
+                let bits = q + k + 1;
+                used += bits;
+                // Rotating puts the remainder in the low k bits and leaves
+                // the next symbol at the top. Wrapped bits are never committed.
+                window = window.rotate_left(bits);
+                *value = (q << k) | (window as u32 & mask);
+            }
+            // A symbol crossed the word boundary. Discard the entire group
+            // before updating the predictor or cursor and retry it below.
+            if used > 64 {
+                break;
+            }
+            for value in values {
+                output[index] = map(value);
+                index += 1;
+            }
+            byte += advance as usize;
+            shift = used - (advance << 3);
+            window = ahead.wrapping_shl(shift);
+        }
+        *bit_position = (byte << 3) + shift as usize;
+        index
+    }
+
+    /// Use smaller groups for wide remainders. Decode short groups, long
+    /// unary runs and packet tails with the exact bounds of each symbol.
     #[cfg(not(target_arch = "wasm32"))]
     #[inline(always)]
     fn decode_rice_partition_direct<F>(
@@ -1163,67 +1225,67 @@ impl<'a> BitReader<'a> {
         let total_bytes = self.bytes.len();
         let ptr = self.bytes.as_ptr();
         let param_plus_1 = param_bits + 1;
-        let shift_back = 64 - param_bits;
-        let len = buffer.len();
-        let mut index = 0usize;
-
-        while index < len {
+        let rem_mask = (1u32 << param_bits) - 1;
+        let mut index = 0;
+        while index < buffer.len() {
+            let remaining = &mut buffer[index..];
+            index += match param_bits {
+                0..=10 => self.decode_rice_groups::<4, _>(
+                    param_bits,
+                    &mut bit_position,
+                    remaining,
+                    &mut map,
+                ),
+                11..=15 => self.decode_rice_groups::<3, _>(
+                    param_bits,
+                    &mut bit_position,
+                    remaining,
+                    &mut map,
+                ),
+                16..=23 => self.decode_rice_groups::<2, _>(
+                    param_bits,
+                    &mut bit_position,
+                    remaining,
+                    &mut map,
+                ),
+                _ => 0,
+            };
+            if index == buffer.len() {
+                break;
+            }
             let byte = bit_position >> 3;
-            if total_bytes.saturating_sub(byte) >= 8 {
-                let bit_shift = (bit_position & 7) as u32;
-                // SAFETY: `byte + 8 <= total_bytes == self.bytes.len()`.
-                let high = unsafe { u64::from_be((ptr.add(byte) as *const u64).read_unaligned()) };
-                let mut window = high << bit_shift;
-                let mut bits_left = 64 - bit_shift;
-                let window_end_bit = bit_position + bits_left as usize;
-
-                if param_bits == 0 {
-                    while index < len {
-                        let quotient = window.leading_zeros();
-                        let symbol_bits = quotient + 1;
-                        if symbol_bits >= bits_left {
-                            break;
-                        }
-                        window <<= symbol_bits;
-                        bits_left -= symbol_bits;
-                        // SAFETY: `index < len == buffer.len()`.
-                        unsafe { *buffer.get_unchecked_mut(index) = map(quotient) };
-                        index += 1;
-                    }
-                } else {
-                    while index < len {
-                        let quotient = window.leading_zeros();
-                        let symbol_bits = quotient + param_plus_1;
-                        if symbol_bits >= bits_left {
-                            break;
-                        }
-                        let remainder = ((window << (quotient + 1)) >> shift_back) as u32;
-                        window <<= symbol_bits;
-                        bits_left -= symbol_bits;
-                        // SAFETY: `index < len == buffer.len()`.
-                        unsafe {
-                            *buffer.get_unchecked_mut(index) =
-                                map((quotient << param_bits) | remainder);
-                        }
-                        index += 1;
-                    }
+            if total_bytes.saturating_sub(byte) < 8 {
+                self.seek_to_bit(bit_position)?;
+                for sample in &mut buffer[index..] {
+                    *sample = map(read_rice_unsigned_default(self, param_bits)?);
                 }
-
-                bit_position = window_end_bit - bits_left as usize;
-                if index == len {
+                return Ok(());
+            }
+            // SAFETY: Eight bytes starting at byte are readable.
+            let high = unsafe { u64::from_be(ptr.add(byte).cast::<u64>().read_unaligned()) };
+            let shift = (bit_position & 7) as u32;
+            let mut window = high << shift;
+            let mut used = shift;
+            while index < buffer.len() {
+                let q = window.leading_zeros();
+                let bits = q + param_plus_1;
+                if used + bits > 64 {
                     break;
                 }
-                if bits_left < 57 && total_bytes.saturating_sub(bit_position >> 3) >= 8 {
-                    continue;
-                }
+                used += bits;
+                window = window.rotate_left(bits);
+                buffer[index] = map((q << param_bits) | (window as u32 & rem_mask));
+                index += 1;
             }
-
-            // Near the end of a packet, or for an exceptionally long unary
-            // quotient (>= 57 bits), use the fully checked cached reader for one symbol.
-            self.seek_to_bit(bit_position)?;
-            buffer[index] = map(read_rice_unsigned_default(self, param_bits)?);
-            bit_position = self.bits_consumed();
-            index += 1;
+            if used > shift {
+                bit_position = (byte << 3) + used as usize;
+            } else {
+                // A single symbol spans more than the available word.
+                self.seek_to_bit(bit_position)?;
+                buffer[index] = map(read_rice_unsigned_default(self, param_bits)?);
+                bit_position = self.bits_consumed();
+                index += 1;
+            }
         }
         self.seek_to_bit(bit_position)
     }
@@ -1493,6 +1555,48 @@ impl BitSource for BitReader<'_> {
             i += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn grouped_rice_matches_scalar_across_offsets_widths_and_truncations() {
+    let mut state = 12345u32;
+    let mut data = [0u8; 256];
+    for byte in &mut data {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        *byte = (state >> 24) as u8;
+    }
+    // Exercise a long unary run and groups whose minimum required
+    // displacement is less than one byte.
+    data[6..16].fill(0);
+    data[24..32].fill(0xff);
+    for width in 0..=30 {
+        for start in 0..8 {
+            for len in [1, 7, 8, 9, 15, 16, 17, 25, 31, 32, 33, 63, 96, 256] {
+                let mut scalar = BitReader::new(&data[..len]);
+                let mut grouped = BitReader::new(&data[..len]);
+                scalar.seek_to_bit(start).unwrap();
+                grouped.seek_to_bit(start).unwrap();
+                let mut expected = [0; 47];
+                let mut decoded = [0; 47];
+                let reference = expected.iter_mut().try_for_each(|dst| {
+                    *dst = read_rice_unsigned_default(&mut scalar, width)? as i32;
+                    Ok::<_, io::Error>(())
+                });
+                let result = grouped.decode_rice_partition_into(width, &mut decoded, |x| x as i32);
+                let context = (width, start, len);
+                assert_eq!(result.is_ok(), reference.is_ok(), "{context:?}");
+                assert_eq!(decoded, expected, "{context:?}");
+                if result.is_ok() {
+                    assert_eq!(
+                        grouped.bits_consumed(),
+                        scalar.bits_consumed(),
+                        "{context:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

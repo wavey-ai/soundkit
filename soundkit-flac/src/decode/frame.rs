@@ -437,8 +437,9 @@ fn decode_mid_side(buffer: &mut [i32]) {
         // expected to exceed 25 bits, so the wrapping multiplication does not
         // actually wrap for valid files.
         let mid = mid.wrapping_mul(2) | (side & 1);
-        let left = mid.wrapping_add(side) / 2;
-        let right = mid.wrapping_sub(side) / 2;
+        // Both sums are even because mid and side share their low bit.
+        let left = mid.wrapping_add(side) >> 1;
+        let right = mid.wrapping_sub(side) >> 1;
 
         *fst = left;
         *snd = right;

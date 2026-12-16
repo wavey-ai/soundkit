@@ -661,6 +661,30 @@ fn verify_predict_fixed() {
     assert_eq!(&buffer, &[21877, 27482, 26574]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn integrated_fixed_prediction_matches_direct_formula() {
+    use crate::decode::bitstream::BitReader;
+    for order in 0..=4 {
+        let mut input = Vec::new();
+        let mut expected = [0; 257];
+        for (index, value) in expected[..order].iter_mut().enumerate() {
+            let sample = if index % 2 == 0 { i16::MAX } else { i16::MIN };
+            *value = i32::from(sample);
+            input.extend_from_slice(&sample.to_be_bytes());
+        }
+        // Rice coding, partition order 0, parameter 1. Each 11 pair
+        // represents -1. Long runs exercise wrapping prediction.
+        input.extend_from_slice(&[0, 0x7f]);
+        input.extend_from_slice(&[0xff; 80]);
+        expected[order..].fill(-1);
+        predict_fixed(order as u32, &mut expected).unwrap();
+        let mut decoded = [0; 257];
+        decode_fixed(&mut BitReader::new(&input), 16, order as u32, &mut decoded).unwrap();
+        assert_eq!(decoded, expected, "order {order}");
+    }
+}
+
 fn decode_fixed<S: BitSource>(
     input: &mut S,
     bps: u32,
@@ -699,50 +723,42 @@ fn decode_fixed<S: BitSource>(
                     value
                 })?;
             }
+            // The order-k residual is a kth finite difference. Integrate one
+            // difference at a time so the recurrence for each stage costs
+            // only one addition, even for fourth order.
             2 => {
-                let mut x2 = buffer[0];
-                let mut x1 = buffer[1];
+                let mut x = buffer[1];
+                let mut d1 = x.wrapping_sub(buffer[0]);
                 decode_residual_with(input, block_size, &mut buffer[2..], |delta| {
-                    let prediction = x1.wrapping_mul(2).wrapping_sub(x2);
-                    let value = prediction.wrapping_add(delta);
-                    x2 = x1;
-                    x1 = value;
-                    value
+                    d1 = d1.wrapping_add(delta);
+                    x = x.wrapping_add(d1);
+                    x
                 })?;
             }
             3 => {
-                let mut x3 = buffer[0];
-                let mut x2 = buffer[1];
-                let mut x1 = buffer[2];
+                let mut x = buffer[2];
+                let mut d1 = x.wrapping_sub(buffer[1]);
+                let mut d2 = d1.wrapping_sub(buffer[1].wrapping_sub(buffer[0]));
                 decode_residual_with(input, block_size, &mut buffer[3..], |delta| {
-                    let prediction = x1
-                        .wrapping_mul(3)
-                        .wrapping_sub(x2.wrapping_mul(3))
-                        .wrapping_add(x3);
-                    let value = prediction.wrapping_add(delta);
-                    x3 = x2;
-                    x2 = x1;
-                    x1 = value;
-                    value
+                    d2 = d2.wrapping_add(delta);
+                    d1 = d1.wrapping_add(d2);
+                    x = x.wrapping_add(d1);
+                    x
                 })?;
             }
             4 => {
-                let mut x4 = buffer[0];
-                let mut x3 = buffer[1];
-                let mut x2 = buffer[2];
-                let mut x1 = buffer[3];
+                let mut x = buffer[3];
+                let mut d1 = x.wrapping_sub(buffer[2]);
+                let prev_d1 = buffer[2].wrapping_sub(buffer[1]);
+                let mut d2 = d1.wrapping_sub(prev_d1);
+                let mut d3 =
+                    d2.wrapping_sub(prev_d1.wrapping_sub(buffer[1].wrapping_sub(buffer[0])));
                 decode_residual_with(input, block_size, &mut buffer[4..], |delta| {
-                    let prediction = x1
-                        .wrapping_mul(4)
-                        .wrapping_sub(x2.wrapping_mul(6))
-                        .wrapping_add(x3.wrapping_mul(4))
-                        .wrapping_sub(x4);
-                    let value = prediction.wrapping_add(delta);
-                    x4 = x3;
-                    x3 = x2;
-                    x2 = x1;
-                    x1 = value;
-                    value
+                    d3 = d3.wrapping_add(delta);
+                    d2 = d2.wrapping_add(d3);
+                    d1 = d1.wrapping_add(d2);
+                    x = x.wrapping_add(d1);
+                    x
                 })?;
             }
             _ => unreachable!(),
