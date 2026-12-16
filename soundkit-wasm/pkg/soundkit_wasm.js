@@ -28,12 +28,6 @@ export class Decoder {
         }
         return takeFromExternrefTable0(ret[0]);
     }
-    constructor() {
-        const ret = wasm.decoder_new();
-        this.__wbg_ptr = ret;
-        DecoderFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {Decoder}
      */
@@ -77,6 +71,12 @@ export class Decoder {
             throw takeFromExternrefTable0(ret[1]);
         }
         return Decoder.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.decoder_new();
+        this.__wbg_ptr = ret;
+        DecoderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Push arbitrary encoded bytes and receive all PCM frames currently available.
@@ -126,12 +126,6 @@ export class WasmAacDeboxer {
         }
         return takeFromExternrefTable0(ret[0]);
     }
-    constructor() {
-        const ret = wasm.wasmaacdeboxer_new();
-        this.__wbg_ptr = ret;
-        WasmAacDeboxerFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {WasmAacDeboxer}
      */
@@ -151,6 +145,12 @@ export class WasmAacDeboxer {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmAacDeboxer.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.wasmaacdeboxer_new();
+        this.__wbg_ptr = ret;
+        WasmAacDeboxerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Push arbitrary MP4/M4A bytes and receive AAC config/packet events.
@@ -172,6 +172,104 @@ export class WasmAacDeboxer {
 }
 if (Symbol.dispose) WasmAacDeboxer.prototype[Symbol.dispose] = WasmAacDeboxer.prototype.free;
 
+/**
+ * Pure-Rust streaming AAC-LC ADTS encoder for browser workers (replaces Emscripten FDK-AAC).
+ */
+export class WasmAacEncoder {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmAacEncoderFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmaacencoder_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    audioSpecificConfig() {
+        const ret = wasm.wasmaacencoder_audioSpecificConfig(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    get bitrate() {
+        const ret = wasm.wasmaacencoder_bitrate(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    get channels() {
+        const ret = wasm.wasmaacencoder_channels(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {Float32Array} interleaved
+     * @returns {Uint8Array}
+     */
+    encodeF32(interleaved) {
+        const ptr0 = passArrayF32ToWasm0(interleaved, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmaacencoder_encodeF32(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {Int16Array} interleaved
+     * @returns {Uint8Array}
+     */
+    encodeI16(interleaved) {
+        const ptr0 = passArray16ToWasm0(interleaved, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmaacencoder_encodeI16(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    flush() {
+        const ret = wasm.wasmaacencoder_flush(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {number} sample_rate
+     * @param {number} channels
+     * @param {number} bitrate_bps
+     */
+    constructor(sample_rate, channels, bitrate_bps) {
+        const ret = wasm.wasmaacencoder_new(sample_rate, channels, bitrate_bps);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmAacEncoderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    reset() {
+        wasm.wasmaacencoder_reset(this.__wbg_ptr);
+    }
+    /**
+     * @returns {number}
+     */
+    get sampleRate() {
+        const ret = wasm.wasmaacencoder_sampleRate(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+}
+if (Symbol.dispose) WasmAacEncoder.prototype[Symbol.dispose] = WasmAacEncoder.prototype.free;
+
 export class WasmAacLcDecoder {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -192,19 +290,6 @@ export class WasmAacLcDecoder {
     }
     /**
      * @param {Uint8Array} access_unit
-     * @returns {Float32Array}
-     */
-    decodeInterleaved(access_unit) {
-        const ptr0 = passArray8ToWasm0(access_unit, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmaaclcdecoder_decodeInterleaved(this.__wbg_ptr, ptr0, len0);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * @param {Uint8Array} access_unit
      * @param {Float32Array} output
      * @returns {number}
      */
@@ -216,6 +301,19 @@ export class WasmAacLcDecoder {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] >>> 0;
+    }
+    /**
+     * @param {Uint8Array} access_unit
+     * @returns {Float32Array}
+     */
+    decodeInterleaved(access_unit) {
+        const ptr0 = passArray8ToWasm0(access_unit, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmaaclcdecoder_decodeInterleaved(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * @param {Uint8Array} access_unit
@@ -618,12 +716,6 @@ export class WasmAudioTrackDemuxer {
         }
         return takeFromExternrefTable0(ret[0]);
     }
-    constructor() {
-        const ret = wasm.wasmaudiotrackdemuxer_new();
-        this.__wbg_ptr = ret;
-        WasmAudioTrackDemuxerFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {WasmAudioTrackDemuxer}
      */
@@ -643,6 +735,12 @@ export class WasmAudioTrackDemuxer {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmAudioTrackDemuxer.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.wasmaudiotrackdemuxer_new();
+        this.__wbg_ptr = ret;
+        WasmAudioTrackDemuxerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Push arbitrary container bytes and receive audio-track config/packet events.
@@ -737,6 +835,13 @@ export class WasmCafAlacIndex {
         return this;
     }
     /**
+     * @returns {number}
+     */
+    get packetCount() {
+        const ret = wasm.wasmcafalacindex_packetCount(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * Validate exactly one packet range before codec decode.
      * @param {number} index
      * @param {Uint8Array} source_bytes
@@ -754,8 +859,8 @@ export class WasmCafAlacIndex {
     /**
      * @returns {number}
      */
-    get packetCount() {
-        const ret = wasm.wasmcafalacindex_packetCount(this.__wbg_ptr);
+    get sampleRate() {
+        const ret = wasm.wasmcafalacindex_sampleRate(this.__wbg_ptr);
         return ret >>> 0;
     }
     /**
@@ -768,13 +873,6 @@ export class WasmCafAlacIndex {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * @returns {number}
-     */
-    get sampleRate() {
-        const ret = wasm.wasmcafalacindex_sampleRate(this.__wbg_ptr);
-        return ret >>> 0;
     }
     /**
      * @returns {any}
@@ -847,6 +945,13 @@ export class WasmCafAudioIndex {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * @returns {number}
+     */
+    get sampleCount() {
+        const ret = wasm.wasmcafaudioindex_sampleCount(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} index
      * @returns {object}
      */
@@ -856,13 +961,6 @@ export class WasmCafAudioIndex {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * @returns {number}
-     */
-    get sampleCount() {
-        const ret = wasm.wasmcafaudioindex_sampleCount(this.__wbg_ptr);
-        return ret >>> 0;
     }
 }
 if (Symbol.dispose) WasmCafAudioIndex.prototype[Symbol.dispose] = WasmCafAudioIndex.prototype.free;
@@ -1016,12 +1114,6 @@ export class WasmCanonicalPcmDecoder {
         }
         return takeFromExternrefTable0(ret[0]);
     }
-    constructor() {
-        const ret = wasm.wasmcanonicalpcmdecoder_new();
-        this.__wbg_ptr = ret;
-        WasmCanonicalPcmDecoderFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {WasmCanonicalPcmDecoder}
      */
@@ -1053,6 +1145,12 @@ export class WasmCanonicalPcmDecoder {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmCanonicalPcmDecoder.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.wasmcanonicalpcmdecoder_new();
+        this.__wbg_ptr = ret;
+        WasmCanonicalPcmDecoderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Decode one bounded source byte range.
@@ -1357,20 +1455,6 @@ export class WasmFlacFrameDecoder {
         return ret[0] >>> 0;
     }
     /**
-     * Decode exactly one raw FLAC frame into interleaved PCM.
-     * @param {Uint8Array} packet
-     * @returns {Int32Array}
-     */
-    decodeInterleavedI32(packet) {
-        const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmflacframedecoder_decodeInterleavedI32(this.__wbg_ptr, ptr0, len0);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
      * Decode one packet and return an ephemeral zero-copy PCM view.
      *
      * The view must be consumed before another call into WebAssembly that can
@@ -1383,6 +1467,20 @@ export class WasmFlacFrameDecoder {
         const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmflacframedecoder_decodeInterleavedI32View(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Decode exactly one raw FLAC frame into interleaved PCM.
+     * @param {Uint8Array} packet
+     * @returns {Int32Array}
+     */
+    decodeInterleavedI32(packet) {
+        const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmflacframedecoder_decodeInterleavedI32(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -1484,20 +1582,6 @@ export class WasmFlacFrameEncoder {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * Encode exactly one interleaved PCM block into one raw FLAC frame.
-     * @param {Int32Array} interleaved
-     * @returns {Uint8Array}
-     */
-    encodeInterleavedI32(interleaved) {
-        const ptr0 = passArray32ToWasm0(interleaved, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmflacframeencoder_encodeInterleavedI32(this.__wbg_ptr, ptr0, len0);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
      * Encode one block and return an ephemeral zero-copy view of the packet.
      *
      * The view must be consumed before another call into WebAssembly that can
@@ -1510,6 +1594,20 @@ export class WasmFlacFrameEncoder {
         const ptr0 = passArray32ToWasm0(interleaved, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmflacframeencoder_encodeInterleavedI32View(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Encode exactly one interleaved PCM block into one raw FLAC frame.
+     * @param {Int32Array} interleaved
+     * @returns {Uint8Array}
+     */
+    encodeInterleavedI32(interleaved) {
+        const ptr0 = passArray32ToWasm0(interleaved, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmflacframeencoder_encodeInterleavedI32(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -1683,11 +1781,11 @@ export class WasmMp4Keyframes {
     /**
      * @returns {string}
      */
-    get codec() {
+    get codecId() {
         let deferred1_0;
         let deferred1_1;
         try {
-            const ret = wasm.wasmmp4keyframes_codec(this.__wbg_ptr);
+            const ret = wasm.wasmmp4keyframes_codecId(this.__wbg_ptr);
             deferred1_0 = ret[0];
             deferred1_1 = ret[1];
             return getStringFromWasm0(ret[0], ret[1]);
@@ -1698,11 +1796,11 @@ export class WasmMp4Keyframes {
     /**
      * @returns {string}
      */
-    get codecId() {
+    get codec() {
         let deferred1_0;
         let deferred1_1;
         try {
-            const ret = wasm.wasmmp4keyframes_codecId(this.__wbg_ptr);
+            const ret = wasm.wasmmp4keyframes_codec(this.__wbg_ptr);
             deferred1_0 = ret[0];
             deferred1_1 = ret[1];
             return getStringFromWasm0(ret[0], ret[1]);
@@ -1731,6 +1829,14 @@ export class WasmMp4Keyframes {
         return ret;
     }
     /**
+     * How many timeline entries this track has (its keyframe count).
+     * @returns {number}
+     */
+    get keyframeCount() {
+        const ret = wasm.wasmmp4keyframes_keyframeCount(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * One entry of the timeline: where the keyframe sits in the film.
      * @param {number} index
      * @returns {object}
@@ -1741,14 +1847,6 @@ export class WasmMp4Keyframes {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * How many timeline entries this track has (its keyframe count).
-     * @returns {number}
-     */
-    get keyframeCount() {
-        const ret = wasm.wasmmp4keyframes_keyframeCount(this.__wbg_ptr);
-        return ret >>> 0;
     }
     /**
      * @param {Function} read
@@ -1968,6 +2066,13 @@ export class WasmMp4MediaIndex {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * @returns {number}
+     */
+    get sampleCount() {
+        const ret = wasm.wasmmp4mediaindex_sampleCount(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} index
      * @returns {object}
      */
@@ -1977,13 +2082,6 @@ export class WasmMp4MediaIndex {
             throw takeFromExternrefTable0(ret[1]);
         }
         return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * @returns {number}
-     */
-    get sampleCount() {
-        const ret = wasm.wasmmp4mediaindex_sampleCount(this.__wbg_ptr);
-        return ret >>> 0;
     }
     /**
      * @returns {Array<any>}
@@ -2072,12 +2170,6 @@ export class WasmOpusDeboxer {
         }
         return takeFromExternrefTable0(ret[0]);
     }
-    constructor() {
-        const ret = wasm.wasmopusdeboxer_new();
-        this.__wbg_ptr = ret;
-        WasmOpusDeboxerFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {WasmOpusDeboxer}
      */
@@ -2097,6 +2189,12 @@ export class WasmOpusDeboxer {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmOpusDeboxer.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.wasmopusdeboxer_new();
+        this.__wbg_ptr = ret;
+        WasmOpusDeboxerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Push arbitrary container bytes and receive Opus config/packet events.
@@ -2448,12 +2546,6 @@ export class WasmSoundKitFrameDecoder {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
-    constructor() {
-        const ret = wasm.wasmsoundkitframedecoder_new();
-        this.__wbg_ptr = ret;
-        WasmSoundKitFrameDecoderFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
     /**
      * @returns {WasmSoundKitFrameDecoder}
      */
@@ -2486,6 +2578,12 @@ export class WasmSoundKitFrameDecoder {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmSoundKitFrameDecoder.__wrap(ret[0]);
+    }
+    constructor() {
+        const ret = wasm.wasmsoundkitframedecoder_new();
+        this.__wbg_ptr = ret;
+        WasmSoundKitFrameDecoderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * @param {Uint8Array} bytes
@@ -2578,6 +2676,20 @@ export class WasmSoundKitV2Decoder {
         return this;
     }
     /**
+     * Decode interleaved float32 PCM without an intermediate PCM16 conversion.
+     * @param {Uint8Array} bytes
+     * @returns {Float32Array}
+     */
+    pushFloat(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmsoundkitv2decoder_pushFloat(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Feeds the next slice of the stream and takes whatever it completes.
      *
      * The stream may be cut anywhere; a frame split across two calls is
@@ -2590,20 +2702,6 @@ export class WasmSoundKitV2Decoder {
         const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmsoundkitv2decoder_push(this.__wbg_ptr, ptr0, len0);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * Decode interleaved float32 PCM without an intermediate PCM16 conversion.
-     * @param {Uint8Array} bytes
-     * @returns {Float32Array}
-     */
-    pushFloat(bytes) {
-        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmsoundkitv2decoder_pushFloat(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -2661,18 +2759,6 @@ export class WasmStreamingLibraryEncoder {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * @param {boolean} preserve_lossless
-     */
-    constructor(preserve_lossless) {
-        const ret = wasm.wasmstreaminglibraryencoder_new(preserve_lossless);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        this.__wbg_ptr = ret[0];
-        WasmStreamingLibraryEncoderFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
-    /**
      * Open the bounded output pipeline for seekable AAC-LC container samples.
      * @param {Uint8Array} audio_specific_config
      * @param {boolean} preserve_lossless
@@ -2705,18 +2791,16 @@ export class WasmStreamingLibraryEncoder {
         return WasmStreamingLibraryEncoder.__wrap(ret[0]);
     }
     /**
-     * Decode and encode one bounded source byte range.
-     * @param {Uint8Array} bytes
-     * @returns {any}
+     * @param {boolean} preserve_lossless
      */
-    push(bytes) {
-        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmstreaminglibraryencoder_push(this.__wbg_ptr, ptr0, len0);
+    constructor(preserve_lossless) {
+        const ret = wasm.wasmstreaminglibraryencoder_new(preserve_lossless);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
-        return takeFromExternrefTable0(ret[0]);
+        this.__wbg_ptr = ret[0];
+        WasmStreamingLibraryEncoderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
     }
     /**
      * Decode one indexed AAC-LC access unit and encode its selected frames.
@@ -2746,6 +2830,20 @@ export class WasmStreamingLibraryEncoder {
         const ptr0 = passArray8ToWasm0(packet, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmstreaminglibraryencoder_pushAlacPacket(this.__wbg_ptr, ptr0, len0, source_frame_start, frame_count);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Decode and encode one bounded source byte range.
+     * @param {Uint8Array} bytes
+     * @returns {any}
+     */
+    push(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmstreaminglibraryencoder_push(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -2782,6 +2880,21 @@ export class WasmVideoDecoder {
         wasm.__wbg_wasmvideodecoder_free(ptr, 0);
     }
     /**
+     * Decode a complete Annex-B elementary stream. This is intended for
+     * import validation; normal playback should use access-unit decoding.
+     * @param {Uint8Array} stream
+     * @returns {Array<any>}
+     */
+    decodeStream(stream) {
+        const ptr0 = passArray8ToWasm0(stream, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvideodecoder_decodeStream(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Decode one complete codec access unit. Non-finite timestamps mean
      * unknown and avoid JavaScript BigInt conversion at this boundary.
      * @param {Uint8Array} access_unit
@@ -2793,21 +2906,6 @@ export class WasmVideoDecoder {
         const ptr0 = passArray8ToWasm0(access_unit, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.wasmvideodecoder_decode(this.__wbg_ptr, ptr0, len0, pts, duration);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * Decode a complete Annex-B elementary stream. This is intended for
-     * import validation; normal playback should use access-unit decoding.
-     * @param {Uint8Array} stream
-     * @returns {Array<any>}
-     */
-    decodeStream(stream) {
-        const ptr0 = passArray8ToWasm0(stream, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.wasmvideodecoder_decodeStream(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -3162,7 +3260,7 @@ export function wasmMemoryBytes() {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
-        __wbg_Error_408e67f47ca7b58b: function(arg0, arg1) {
+        __wbg_Error_67e7344beaa85059: function(arg0, arg1) {
             const ret = Error(getStringFromWasm0(arg0, arg1));
             return ret;
         },
@@ -3173,154 +3271,154 @@ function __wbg_get_imports() {
             getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
             getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
         },
-        __wbg___wbindgen_debug_string_a57024b9c6e4a48b: function(arg0, arg1) {
+        __wbg___wbindgen_debug_string_0e68cf47c9cbd9b0: function(arg0, arg1) {
             const ret = debugString(arg1);
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
             getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
         },
-        __wbg___wbindgen_is_string_e6f02f0ea5f20a32: function(arg0) {
+        __wbg___wbindgen_is_string_c4f7cb494a2a21f1: function(arg0) {
             const ret = typeof(arg0) === 'string';
             return ret;
         },
-        __wbg___wbindgen_is_undefined_6cff064c44e0d823: function(arg0) {
+        __wbg___wbindgen_is_undefined_8c687d0b90d5b524: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
         },
-        __wbg___wbindgen_memory_5dc2a138835b0f8e: function() {
+        __wbg___wbindgen_memory_3f8442e22540244f: function() {
             const ret = wasm.memory;
             return ret;
         },
-        __wbg___wbindgen_throw_bb96b2010945f0bc: function(arg0, arg1) {
+        __wbg___wbindgen_throw_5d9e815e6fdf150f: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_buffer_8117fe4dab119813: function(arg0) {
+        __wbg_buffer_60eec204070b2802: function(arg0) {
             const ret = arg0.buffer;
             return ret;
         },
-        __wbg_byteLength_336bc7d303511ba0: function(arg0) {
+        __wbg_byteLength_0ddb1795e2c7e689: function(arg0) {
             const ret = arg0.byteLength;
             return ret;
         },
-        __wbg_call_0f2a9af232c18fd2: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+        __wbg_call_7bbd9cceba9949ad: function() { return handleError(function (arg0, arg1, arg2, arg3) {
             const ret = arg0.call(arg1, arg2, arg3);
             return ret;
         }, arguments); },
-        __wbg_get_971a0c45d172643f: function() { return handleError(function (arg0, arg1) {
+        __wbg_get_989d0a1309644f2b: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.get(arg0, arg1);
             return ret;
         }, arguments); },
-        __wbg_get_unchecked_e20b893aeafc3fca: function(arg0, arg1) {
+        __wbg_get_unchecked_363572bdd397d473: function(arg0, arg1) {
             const ret = arg0[arg1 >>> 0];
             return ret;
         },
-        __wbg_isArray_6339f732981044bf: function(arg0) {
+        __wbg_isArray_5674713bb7b79043: function(arg0) {
             const ret = Array.isArray(arg0);
             return ret;
         },
-        __wbg_length_1009454859bb3e03: function(arg0) {
+        __wbg_length_31bdaf014f5fbde2: function(arg0) {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_length_36bd29c6848c2144: function(arg0) {
+        __wbg_length_4e1adc0d42e23620: function(arg0) {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_length_ecfa2c63d3d0d82c: function(arg0) {
+        __wbg_length_8768c6f6941913e3: function(arg0) {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_new_116be93542d39019: function() {
-            const ret = new Array();
-            return ret;
-        },
-        __wbg_new_77cc4f4f472aeb81: function(arg0) {
+        __wbg_new_1da3429bc3c4541c: function(arg0) {
             const ret = new Uint8Array(arg0);
             return ret;
         },
-        __wbg_new_cdf041679ded4c5f: function() {
+        __wbg_new_8d36e20aa758e411: function() {
             const ret = new Map();
             return ret;
         },
-        __wbg_new_ebe3e0f6837f0879: function() {
+        __wbg_new_bebc3f4757acf305: function() {
             const ret = new Object();
             return ret;
         },
-        __wbg_new_from_slice_1f7a0d975f26baea: function(arg0, arg1) {
-            const ret = new Int32Array(getArrayI32FromWasm0(arg0, arg1));
+        __wbg_new_ffa92086ea89f79c: function() {
+            const ret = new Array();
             return ret;
         },
-        __wbg_new_from_slice_3eea173078478cfe: function(arg0, arg1) {
-            const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
-            return ret;
-        },
-        __wbg_new_from_slice_6fd7e6a4e2c9de83: function(arg0, arg1) {
-            const ret = new Int16Array(getArrayI16FromWasm0(arg0, arg1));
-            return ret;
-        },
-        __wbg_new_from_slice_709ab7061ebcc5da: function(arg0, arg1) {
+        __wbg_new_from_slice_2221cabb71753908: function(arg0, arg1) {
             const ret = new Float32Array(getArrayF32FromWasm0(arg0, arg1));
             return ret;
         },
-        __wbg_new_with_length_3ffc1c56427c525c: function(arg0) {
+        __wbg_new_from_slice_43250112768f8b7c: function(arg0, arg1) {
+            const ret = new Int16Array(getArrayI16FromWasm0(arg0, arg1));
+            return ret;
+        },
+        __wbg_new_from_slice_4ee02165f9de919e: function(arg0, arg1) {
+            const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
+            return ret;
+        },
+        __wbg_new_from_slice_ced81ae1cc9810d0: function(arg0, arg1) {
+            const ret = new Int32Array(getArrayI32FromWasm0(arg0, arg1));
+            return ret;
+        },
+        __wbg_new_with_length_5ffeddb9d9fbb96f: function(arg0) {
             const ret = new Uint8Array(arg0 >>> 0);
             return ret;
         },
-        __wbg_prototypesetcall_de8e0d9553586985: function(arg0, arg1, arg2) {
+        __wbg_prototypesetcall_ae9f5e7459250748: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },
-        __wbg_push_adb0107829f02d75: function(arg0, arg1) {
+        __wbg_push_bfdf956ba476f65b: function(arg0, arg1) {
             const ret = arg0.push(arg1);
             return ret;
         },
-        __wbg_set_014226dfeca53178: function(arg0, arg1, arg2) {
-            const ret = arg0.set(arg1, arg2);
-            return ret;
-        },
-        __wbg_set_577f5f7485b6744e: function(arg0, arg1, arg2) {
-            arg0.set(getArrayF32FromWasm0(arg1, arg2));
+        __wbg_set_13d25b81ab403f5e: function(arg0, arg1, arg2) {
+            arg0[arg1 >>> 0] = arg2;
         },
         __wbg_set_6be42768c690e380: function(arg0, arg1, arg2) {
             arg0[arg1] = arg2;
         },
-        __wbg_set_8155bb79a948541b: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_set_a377297433dfea63: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = Reflect.set(arg0, arg1, arg2);
             return ret;
         }, arguments); },
-        __wbg_set_a80955eb93b145c6: function(arg0, arg1, arg2) {
-            arg0[arg1 >>> 0] = arg2;
+        __wbg_set_bf6dde4923b9b059: function(arg0, arg1, arg2) {
+            const ret = arg0.set(arg1, arg2);
+            return ret;
         },
-        __wbg_subarray_095365bb46f94afd: function(arg0, arg1, arg2) {
+        __wbg_set_c41f8dbc07a2190f: function(arg0, arg1, arg2) {
+            arg0.set(getArrayF32FromWasm0(arg1, arg2));
+        },
+        __wbg_subarray_03833f2a8828b0c8: function(arg0, arg1, arg2) {
             const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
             return ret;
         },
-        __wbindgen_cast_0000000000000001: function(arg0) {
+        __wbindgen_generic_0000000000000001: function(arg0) {
             // Cast intrinsic for `F64 -> Externref`.
             const ret = arg0;
             return ret;
         },
-        __wbindgen_cast_0000000000000002: function(arg0) {
+        __wbindgen_generic_0000000000000002: function(arg0) {
             // Cast intrinsic for `I64 -> Externref`.
             const ret = arg0;
             return ret;
         },
-        __wbindgen_cast_0000000000000003: function(arg0, arg1) {
+        __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Ref(Slice(I32)) -> NamedExternref("Int32Array")`.
             const ret = getArrayI32FromWasm0(arg0, arg1);
             return ret;
         },
-        __wbindgen_cast_0000000000000004: function(arg0, arg1) {
+        __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Ref(Slice(U8)) -> NamedExternref("Uint8Array")`.
             const ret = getArrayU8FromWasm0(arg0, arg1);
             return ret;
         },
-        __wbindgen_cast_0000000000000005: function(arg0, arg1) {
+        __wbindgen_generic_0000000000000005: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
         },
-        __wbindgen_cast_0000000000000006: function(arg0) {
+        __wbindgen_generic_0000000000000006: function(arg0) {
             // Cast intrinsic for `U64 -> Externref`.
             const ret = BigInt.asUintN(64, arg0);
             return ret;
@@ -3347,6 +3445,9 @@ const DecoderFinalization = (typeof FinalizationRegistry === 'undefined')
 const WasmAacDeboxerFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmaacdeboxer_free(ptr, 1));
+const WasmAacEncoderFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmaacencoder_free(ptr, 1));
 const WasmAacLcDecoderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmaaclcdecoder_free(ptr, 1));

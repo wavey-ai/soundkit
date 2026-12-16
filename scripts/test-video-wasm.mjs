@@ -813,11 +813,11 @@ await inspectExplicitProfileGap("h264-high444-aac.mp4", {
 });
 await inspectExplicitProfileGap("hevc-main422-10-aac.mov", {
   codec: "hevc",
-  error: /only 4:2:0.*supported/i,
+  error: /only monochrome \(0\) and 4:2:0 \(1\) chroma_format_idc supported/i,
 });
 await inspectExplicitProfileGap("hevc-main444-10-aac.mov", {
   codec: "hevc",
-  error: /only 4:2:0.*supported/i,
+  error: /only monochrome \(0\) and 4:2:0 \(1\) chroma_format_idc supported/i,
 });
 
 for (const codec of ["h264", "hevc", "vp9", "av1", "prores", "dnxhr"]) {

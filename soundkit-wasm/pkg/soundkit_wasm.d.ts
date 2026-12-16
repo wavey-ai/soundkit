@@ -8,11 +8,11 @@ export class Decoder {
      * Final EOF/drain call. The decoder should not be reused after this.
      */
     flush(): Array<any>;
-    constructor();
     static newAuto(): Decoder;
     static newRawLinear16(sample_rate: number, channels: number): Decoder;
     static newRawLinear32(sample_rate: number, channels: number): Decoder;
     static newWithFormat(format: string): Decoder;
+    constructor();
     /**
      * Push arbitrary encoded bytes and receive all PCM frames currently available.
      *
@@ -29,9 +29,9 @@ export class WasmAacDeboxer {
      * Final drain call. The deboxer should not be reused after this.
      */
     flush(): Array<any>;
-    constructor();
     static newAuto(): WasmAacDeboxer;
     static newWithFormat(format: string): WasmAacDeboxer;
+    constructor();
     /**
      * Push arbitrary MP4/M4A bytes and receive AAC config/packet events.
      *
@@ -41,11 +41,28 @@ export class WasmAacDeboxer {
     push(bytes: Uint8Array): Array<any>;
 }
 
+/**
+ * Pure-Rust streaming AAC-LC ADTS encoder for browser workers (replaces Emscripten FDK-AAC).
+ */
+export class WasmAacEncoder {
+    free(): void;
+    [Symbol.dispose](): void;
+    audioSpecificConfig(): Uint8Array;
+    encodeF32(interleaved: Float32Array): Uint8Array;
+    encodeI16(interleaved: Int16Array): Uint8Array;
+    flush(): Uint8Array;
+    constructor(sample_rate: number, channels: number, bitrate_bps: number);
+    reset(): void;
+    readonly bitrate: number;
+    readonly channels: number;
+    readonly sampleRate: number;
+}
+
 export class WasmAacLcDecoder {
     free(): void;
     [Symbol.dispose](): void;
-    decodeInterleaved(access_unit: Uint8Array): Float32Array;
     decodeInterleavedInto(access_unit: Uint8Array, output: Float32Array): number;
+    decodeInterleaved(access_unit: Uint8Array): Float32Array;
     decodePlanar(access_unit: Uint8Array): Array<any>;
     constructor(audio_specific_config: Uint8Array);
     readonly channels: number;
@@ -118,9 +135,9 @@ export class WasmAudioTrackDemuxer {
      * Final drain call. The demuxer should not be reused after this.
      */
     flush(): Array<any>;
-    constructor();
     static newAuto(): WasmAudioTrackDemuxer;
     static newWithFormat(format: string): WasmAudioTrackDemuxer;
+    constructor();
     /**
      * Push arbitrary container bytes and receive audio-track config/packet events.
      */
@@ -194,10 +211,10 @@ export class WasmCanonicalPcmDecoder {
      * Drain decoder and normalizer tails and finalize the source identity.
      */
     finish(): any;
-    constructor();
     static newAuto(): WasmCanonicalPcmDecoder;
     static newRawLinear16(sample_rate: number, channels: number): WasmCanonicalPcmDecoder;
     static newWithFormat(format: string): WasmCanonicalPcmDecoder;
+    constructor();
     /**
      * Decode one bounded source byte range.
      */
@@ -265,10 +282,6 @@ export class WasmFlacFrameDecoder {
      */
     decodeBuffered(packet_length: number): number;
     /**
-     * Decode exactly one raw FLAC frame into interleaved PCM.
-     */
-    decodeInterleavedI32(packet: Uint8Array): Int32Array;
-    /**
      * Decode one packet and return an ephemeral zero-copy PCM view.
      *
      * The view must be consumed before another call into WebAssembly that can
@@ -276,6 +289,10 @@ export class WasmFlacFrameDecoder {
      * Use `decodeInterleavedI32` when the returned PCM must be retained.
      */
     decodeInterleavedI32View(packet: Uint8Array): Int32Array;
+    /**
+     * Decode exactly one raw FLAC frame into interleaved PCM.
+     */
+    decodeInterleavedI32(packet: Uint8Array): Int32Array;
     /**
      * Return the persistent decoded PCM output buffer.
      *
@@ -312,10 +329,6 @@ export class WasmFlacFrameEncoder {
      */
     encodeBufferedView(): Uint8Array;
     /**
-     * Encode exactly one interleaved PCM block into one raw FLAC frame.
-     */
-    encodeInterleavedI32(interleaved: Int32Array): Uint8Array;
-    /**
      * Encode one block and return an ephemeral zero-copy view of the packet.
      *
      * The view must be consumed before another call into WebAssembly that can
@@ -323,6 +336,10 @@ export class WasmFlacFrameEncoder {
      * `encodeInterleavedI32` when the returned packet must be retained.
      */
     encodeInterleavedI32View(interleaved: Int32Array): Uint8Array;
+    /**
+     * Encode exactly one interleaved PCM block into one raw FLAC frame.
+     */
+    encodeInterleavedI32(interleaved: Int32Array): Uint8Array;
     /**
      * Return the reusable PCM input block for the buffer-reusing API.
      *
@@ -409,8 +426,8 @@ export class WasmMp4Keyframes {
      */
     keyframe(index: number): object;
     constructor(read: Function, size: number);
-    readonly codec: string;
     readonly codecId: string;
+    readonly codec: string;
     readonly height: number;
     /**
      * How many timeline entries this track has (its keyframe count).
@@ -494,9 +511,9 @@ export class WasmOpusDeboxer {
      * Final drain call. The deboxer should not be reused after this.
      */
     flush(): Array<any>;
-    constructor();
     static newAuto(): WasmOpusDeboxer;
     static newWithFormat(format: string): WasmOpusDeboxer;
+    constructor();
     /**
      * Push arbitrary container bytes and receive Opus config/packet events.
      *
@@ -580,10 +597,10 @@ export class WasmSoundKitFrameDecoder {
     bufferedBytes(): number;
     clearKey(): void;
     finish(): void;
-    constructor();
     static newUnencrypted(): WasmSoundKitFrameDecoder;
     static newWithDecimalKey(key: string): WasmSoundKitFrameDecoder;
     static newWithKeyBytes(key: Uint8Array): WasmSoundKitFrameDecoder;
+    constructor();
     push(bytes: Uint8Array): Array<any>;
     reset(): void;
     setDecimalKey(key: string): void;
@@ -609,6 +626,10 @@ export class WasmSoundKitV2Decoder {
     finish(): void;
     constructor();
     /**
+     * Decode interleaved float32 PCM without an intermediate PCM16 conversion.
+     */
+    pushFloat(bytes: Uint8Array): Float32Array;
+    /**
      * Feeds the next slice of the stream and takes whatever it completes.
      *
      * The stream may be cut anywhere; a frame split across two calls is
@@ -616,10 +637,6 @@ export class WasmSoundKitV2Decoder {
      * empty when the slice completed no frame.
      */
     push(bytes: Uint8Array): Int16Array;
-    /**
-     * Decode interleaved float32 PCM without an intermediate PCM16 conversion.
-     */
-    pushFloat(bytes: Uint8Array): Float32Array;
     reset(): void;
     readonly channels: number;
     /**
@@ -644,7 +661,6 @@ export class WasmStreamingLibraryEncoder {
      * PCM in either Rust or JavaScript.
      */
     finish(): any;
-    constructor(preserve_lossless: boolean);
     /**
      * Open the bounded output pipeline for seekable AAC-LC container samples.
      */
@@ -655,10 +671,7 @@ export class WasmStreamingLibraryEncoder {
      * inside this object and feeds the shared Opus/FLAC encoders directly.
      */
     static newAlac(magic_cookie: Uint8Array, preserve_lossless: boolean): WasmStreamingLibraryEncoder;
-    /**
-     * Decode and encode one bounded source byte range.
-     */
-    push(bytes: Uint8Array): any;
+    constructor(preserve_lossless: boolean);
     /**
      * Decode one indexed AAC-LC access unit and encode its selected frames.
      */
@@ -668,6 +681,10 @@ export class WasmStreamingLibraryEncoder {
      * presentation-frame slice.
      */
     pushAlacPacket(packet: Uint8Array, source_frame_start: number, frame_count: number): any;
+    /**
+     * Decode and encode one bounded source byte range.
+     */
+    push(bytes: Uint8Array): any;
     /**
      * Hash a bounded source range without decoding it. Seekable container
      * adapters use this while scanning metadata and packet ranges once.
@@ -682,15 +699,15 @@ export class WasmVideoDecoder {
     free(): void;
     [Symbol.dispose](): void;
     /**
-     * Decode one complete codec access unit. Non-finite timestamps mean
-     * unknown and avoid JavaScript BigInt conversion at this boundary.
-     */
-    decode(access_unit: Uint8Array, pts: number, duration: number): Array<any>;
-    /**
      * Decode a complete Annex-B elementary stream. This is intended for
      * import validation; normal playback should use access-unit decoding.
      */
     decodeStream(stream: Uint8Array): Array<any>;
+    /**
+     * Decode one complete codec access unit. Non-finite timestamps mean
+     * unknown and avoid JavaScript BigInt conversion at this boundary.
+     */
+    decode(access_unit: Uint8Array, pts: number, duration: number): Array<any>;
     flush(): Array<any>;
     constructor(codec: string);
 }
@@ -763,6 +780,7 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_decoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmaacdeboxer_free: (a: number, b: number) => void;
+    readonly __wbg_wasmaacencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmaaclcdecoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmaiffencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmalacpacketdecoder_free: (a: number, b: number) => void;
@@ -771,6 +789,7 @@ export interface InitOutput {
     readonly __wbg_wasmaudiotrackdemuxer_free: (a: number, b: number) => void;
     readonly __wbg_wasmcafalacindex_free: (a: number, b: number) => void;
     readonly __wbg_wasmcafaudioindex_free: (a: number, b: number) => void;
+    readonly __wbg_wasmcafencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmcanonicalpcmdecoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmencodeccodes_free: (a: number, b: number) => void;
     readonly __wbg_wasmencodecdecoder_free: (a: number, b: number) => void;
@@ -785,6 +804,7 @@ export interface InitOutput {
     readonly __wbg_wasmmxfmediademuxer_free: (a: number, b: number) => void;
     readonly __wbg_wasmopusdeboxer_free: (a: number, b: number) => void;
     readonly __wbg_wasmopusdecoder_free: (a: number, b: number) => void;
+    readonly __wbg_wasmopusdecoderesult_free: (a: number, b: number) => void;
     readonly __wbg_wasmopusencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmpcm16wavelibraryencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmsha256_free: (a: number, b: number) => void;
@@ -792,12 +812,14 @@ export interface InitOutput {
     readonly __wbg_wasmsoundkitv2decoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmstreaminglibraryencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmvideodecoder_free: (a: number, b: number) => void;
+    readonly __wbg_wasmwavencoder_free: (a: number, b: number) => void;
     readonly __wbg_wasmwebmmediademuxer_free: (a: number, b: number) => void;
     readonly buildAudioGroupAssociatedData: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number];
     readonly buildSoundKitFrameHeaderV2: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly buildSoundKitFrameV2: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly decoder_flush: (a: number) => [number, number, number];
     readonly decoder_new: () => number;
+    readonly decoder_newAuto: () => number;
     readonly decoder_newRawLinear16: (a: number, b: number) => [number, number, number];
     readonly decoder_newRawLinear32: (a: number, b: number) => [number, number, number];
     readonly decoder_newWithFormat: (a: number, b: number) => [number, number, number];
@@ -810,8 +832,18 @@ export interface InitOutput {
     readonly wasmMemoryBytes: () => number;
     readonly wasmaacdeboxer_flush: (a: number) => [number, number, number];
     readonly wasmaacdeboxer_new: () => number;
+    readonly wasmaacdeboxer_newAuto: () => number;
     readonly wasmaacdeboxer_newWithFormat: (a: number, b: number) => [number, number, number];
     readonly wasmaacdeboxer_push: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmaacencoder_audioSpecificConfig: (a: number) => any;
+    readonly wasmaacencoder_bitrate: (a: number) => number;
+    readonly wasmaacencoder_channels: (a: number) => number;
+    readonly wasmaacencoder_encodeF32: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmaacencoder_encodeI16: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmaacencoder_flush: (a: number) => [number, number, number];
+    readonly wasmaacencoder_new: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmaacencoder_reset: (a: number) => void;
+    readonly wasmaacencoder_sampleRate: (a: number) => number;
     readonly wasmaaclcdecoder_channels: (a: number) => number;
     readonly wasmaaclcdecoder_decodeInterleaved: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmaaclcdecoder_decodeInterleavedInto: (a: number, b: number, c: number, d: any) => [number, number, number];
@@ -842,6 +874,7 @@ export interface InitOutput {
     readonly wasmaudiocontentkeyunwrapper_seal: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly wasmaudiotrackdemuxer_flush: (a: number) => [number, number, number];
     readonly wasmaudiotrackdemuxer_new: () => number;
+    readonly wasmaudiotrackdemuxer_newAuto: () => number;
     readonly wasmaudiotrackdemuxer_newWithFormat: (a: number, b: number) => [number, number, number];
     readonly wasmaudiotrackdemuxer_push: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmcafalacindex_bitDepth: (a: number) => number;
@@ -864,9 +897,13 @@ export interface InitOutput {
     readonly wasmcafencoder_encodePlanarI24: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmcafencoder_encodePlanarI32: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmcafencoder_finish: (a: number) => [number, number];
+    readonly wasmcafencoder_framesWritten: (a: number) => number;
+    readonly wasmcafencoder_header: (a: number) => any;
     readonly wasmcafencoder_new: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmcafencoder_totalFrames: (a: number) => number;
     readonly wasmcanonicalpcmdecoder_finish: (a: number) => [number, number, number];
     readonly wasmcanonicalpcmdecoder_new: () => number;
+    readonly wasmcanonicalpcmdecoder_newAuto: () => number;
     readonly wasmcanonicalpcmdecoder_newRawLinear16: (a: number, b: number) => [number, number, number];
     readonly wasmcanonicalpcmdecoder_newWithFormat: (a: number, b: number) => [number, number, number];
     readonly wasmcanonicalpcmdecoder_push: (a: number, b: number, c: number) => [number, number, number];
@@ -938,6 +975,7 @@ export interface InitOutput {
     readonly wasmmxfmediademuxer_push: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmopusdeboxer_flush: (a: number) => [number, number, number];
     readonly wasmopusdeboxer_new: () => number;
+    readonly wasmopusdeboxer_newAuto: () => number;
     readonly wasmopusdeboxer_newWithFormat: (a: number, b: number) => [number, number, number];
     readonly wasmopusdeboxer_push: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmopusdecoder_dec_frame: (a: number, b: number, c: number) => [number, number, number];
@@ -963,6 +1001,7 @@ export interface InitOutput {
     readonly wasmsoundkitframedecoder_clearKey: (a: number) => void;
     readonly wasmsoundkitframedecoder_finish: (a: number) => [number, number];
     readonly wasmsoundkitframedecoder_new: () => number;
+    readonly wasmsoundkitframedecoder_newUnencrypted: () => number;
     readonly wasmsoundkitframedecoder_newWithDecimalKey: (a: number, b: number) => [number, number, number];
     readonly wasmsoundkitframedecoder_newWithKeyBytes: (a: number, b: number) => [number, number, number];
     readonly wasmsoundkitframedecoder_push: (a: number, b: number, c: number) => [number, number, number];
@@ -993,26 +1032,14 @@ export interface InitOutput {
     readonly wasmwavencoder_encodePlanarI16: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmwavencoder_encodePlanarI32: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmwavencoder_finish: (a: number) => [number, number];
+    readonly wasmwavencoder_framesWritten: (a: number) => number;
+    readonly wasmwavencoder_header: (a: number) => any;
     readonly wasmwavencoder_isRf64: (a: number) => number;
     readonly wasmwavencoder_new: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly wasmwavencoder_totalFrames: (a: number) => number;
     readonly wasmwebmmediademuxer_flush: (a: number) => [number, number, number];
     readonly wasmwebmmediademuxer_new: () => number;
     readonly wasmwebmmediademuxer_push: (a: number, b: number, c: number) => [number, number, number];
-    readonly wasmaacdeboxer_newAuto: () => number;
-    readonly wasmaudiotrackdemuxer_newAuto: () => number;
-    readonly wasmopusdeboxer_newAuto: () => number;
-    readonly wasmcafencoder_framesWritten: (a: number) => number;
-    readonly wasmcafencoder_totalFrames: (a: number) => number;
-    readonly wasmwavencoder_framesWritten: (a: number) => number;
-    readonly wasmwavencoder_totalFrames: (a: number) => number;
-    readonly wasmsoundkitframedecoder_newUnencrypted: () => number;
-    readonly decoder_newAuto: () => number;
-    readonly wasmcanonicalpcmdecoder_newAuto: () => number;
-    readonly __wbg_wasmopusdecoderesult_free: (a: number, b: number) => void;
-    readonly wasmwavencoder_header: (a: number) => any;
-    readonly __wbg_wasmwavencoder_free: (a: number, b: number) => void;
-    readonly wasmcafencoder_header: (a: number) => any;
-    readonly __wbg_wasmcafencoder_free: (a: number, b: number) => void;
     readonly dav1d_apply_grain: (a: number, b: number, c: number) => number;
     readonly dav1d_close: (a: number) => void;
     readonly dav1d_data_create: (a: number, b: number) => number;
