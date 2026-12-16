@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod leading_id3;
 mod parser;
+pub use leading_id3::LeadingId3;
 pub use parser::extract_metadata;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

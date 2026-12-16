@@ -703,7 +703,7 @@ fn extended_header_length(version: u8, body: &[u8]) -> Result<usize, String> {
         .ok_or_else(|| "ID3v2 extended header exceeds tag".to_owned())
 }
 
-fn synchsafe(bytes: &[u8]) -> Result<usize, String> {
+pub(super) fn synchsafe(bytes: &[u8]) -> Result<usize, String> {
     if bytes.len() != 4 || bytes.iter().any(|byte| byte & 0x80 != 0) {
         return Err("invalid synchsafe integer".to_owned());
     }

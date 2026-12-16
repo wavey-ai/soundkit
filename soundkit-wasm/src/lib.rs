@@ -24,6 +24,7 @@ use soundkit::audio_pipeline::{
 use soundkit::audio_types::AudioData;
 use soundkit::crypto::ChaCha20Poly1305PacketCipher;
 use soundkit::frame_stream::{SoundKitFrame, SoundKitFrameStream, SoundKitFrameStreamOptions};
+use soundkit::media_metadata::LeadingId3;
 use soundkit::raw_pcm::{RawPcmFormat, RawPcmStreamProcessor};
 use soundkit::wav::{WavSampleFormat, WavStreamEncoder, WavStreamProcessor};
 use std::borrow::Cow;
@@ -605,6 +606,7 @@ pub struct WasmOpusDecodeResult {
 enum DecoderState {
     Detecting {
         buffer: Vec<u8>,
+        leading_id3: LeadingId3,
     },
     Decoding {
         decoder: FormatDecoder,
@@ -911,7 +913,10 @@ impl Decoder {
     #[wasm_bindgen(js_name = newAuto)]
     pub fn new_auto() -> Self {
         Self {
-            state: DecoderState::Detecting { buffer: Vec::new() },
+            state: DecoderState::Detecting {
+                buffer: Vec::new(),
+                leading_id3: LeadingId3::default(),
+            },
             scratch: DecoderScratch::default(),
         }
     }
@@ -4536,22 +4541,30 @@ impl Decoder {
         validate_stream_input_chunk(bytes)?;
         let state = std::mem::replace(&mut self.state, DecoderState::Finished);
         match state {
-            DecoderState::Detecting { mut buffer } => {
-                let probe_bytes = (MAX_DETECTION_BYTES - buffer.len()).min(bytes.len());
-                buffer.extend_from_slice(&bytes[..probe_bytes]);
+            DecoderState::Detecting {
+                mut buffer,
+                mut leading_id3,
+            } => {
+                let (prefix, input) = leading_id3.skip(bytes);
+                buffer.extend_from_slice(prefix);
+                let probe_bytes = (MAX_DETECTION_BYTES - buffer.len()).min(input.len());
+                buffer.extend_from_slice(&input[..probe_bytes]);
                 let new_bytes_collected = buffer.len();
 
                 if new_bytes_collected < MIN_DETECTION_BYTES {
-                    self.state = DecoderState::Detecting { buffer };
+                    self.state = DecoderState::Detecting {
+                        buffer,
+                        leading_id3,
+                    };
                     return Ok(Vec::new());
                 }
 
                 match detect_and_init(&buffer) {
                     Ok(DetectedDecoder::Codec(mut decoder)) => {
                         let mut frames = decoder.process(&buffer, &mut self.scratch)?;
-                        if probe_bytes < bytes.len() {
+                        if probe_bytes < input.len() {
                             frames
-                                .extend(decoder.process(&bytes[probe_bytes..], &mut self.scratch)?);
+                                .extend(decoder.process(&input[probe_bytes..], &mut self.scratch)?);
                         }
                         self.state = DecoderState::Decoding { decoder };
                         Ok(frames)
@@ -4559,14 +4572,17 @@ impl Decoder {
                     #[cfg(all(feature = "audio-demux", feature = "aac"))]
                     Ok(DetectedDecoder::Demux(mut demuxer)) => {
                         let mut frames = demuxer.process(&buffer, false)?;
-                        if probe_bytes < bytes.len() {
-                            frames.extend(demuxer.process(&bytes[probe_bytes..], false)?);
+                        if probe_bytes < input.len() {
+                            frames.extend(demuxer.process(&input[probe_bytes..], false)?);
                         }
                         self.state = DecoderState::Demuxing { demuxer };
                         Ok(frames)
                     }
                     Err(error) if new_bytes_collected < MAX_DETECTION_BYTES => {
-                        self.state = DecoderState::Detecting { buffer };
+                        self.state = DecoderState::Detecting {
+                            buffer,
+                            leading_id3,
+                        };
                         if bytes.is_empty() {
                             self.state = DecoderState::Finished;
                             Err(error)
@@ -4598,7 +4614,7 @@ impl Decoder {
     fn flush_frames(&mut self) -> Result<Vec<AudioData>, String> {
         let state = std::mem::replace(&mut self.state, DecoderState::Finished);
         match state {
-            DecoderState::Detecting { buffer } => {
+            DecoderState::Detecting { buffer, .. } => {
                 let detected = detect_and_init(&buffer)?;
                 match detected {
                     DetectedDecoder::Codec(mut decoder) => {
@@ -7033,6 +7049,61 @@ mod tests {
         assert_eq!(frames[0].bits_per_sample(), 16);
         assert_eq!(frames[0].channel_count(), 1);
         assert_eq!(frames[0].sampling_rate(), 16_000);
+    }
+
+    #[test]
+    fn auto_detection_preserves_audio_after_split_id3_headers_and_footers() {
+        let mut tagged = b"ID3\x04\0\x10\0\0\0\x03abc3DI\x04\0\x10\0\0\0\x03".to_vec();
+        // The reserved footer bit in v2.3 must not consume the FLAC magic.
+        tagged.extend_from_slice(b"ID3\x03\0\x10\0\0\0\x02xy");
+        let audio = b"fLaC\0\0\0\x22ID3\x04\0\0\0\0\0\0";
+        tagged.extend_from_slice(audio);
+
+        for size in 1..=tagged.len() {
+            let mut decoder = Decoder::new_auto();
+            for chunk in tagged.chunks(size) {
+                assert!(decoder.push_frames(chunk).unwrap().is_empty());
+            }
+            let DecoderState::Detecting { buffer, .. } = decoder.state else {
+                panic!("short probe should remain buffered");
+            };
+            assert_eq!(buffer, audio, "chunk size {size}");
+        }
+    }
+
+    #[cfg(all(feature = "mp3", feature = "detect"))]
+    #[test]
+    fn mp3_auto_detect_skips_multi_mb_id3v2_tag() {
+        let mp3 = fixture("mp3/A_Tusk_is_used_to_make_costly_gifts.mp3");
+        let expected: Vec<u8> = decode_all("mp3", &mp3, 16_384)
+            .into_iter()
+            .flat_map(|f| f.data().to_vec())
+            .collect();
+        assert!(!expected.is_empty());
+        let body_len = 5 * 1024 * 1024 + 512;
+        let mut tagged = Vec::with_capacity(10 + body_len + mp3.len());
+        tagged.extend_from_slice(&[b'I', b'D', b'3', 0x03, 0x00, 0x00]);
+        let sz = body_len as u32;
+        tagged.extend_from_slice(&[
+            ((sz >> 21) & 0x7f) as u8,
+            ((sz >> 14) & 0x7f) as u8,
+            ((sz >> 7) & 0x7f) as u8,
+            (sz & 0x7f) as u8,
+        ]);
+        tagged.resize(10 + body_len, 0x55);
+        tagged.extend_from_slice(&mp3);
+
+        let mut decoder = Decoder::new_auto();
+        let mut decoded = Vec::new();
+        for chunk in tagged.chunks(256 * 1024) {
+            for f in decoder.push_frames(chunk).expect("push 5MB ID3v2 MP3") {
+                decoded.extend_from_slice(f.data());
+            }
+        }
+        for f in decoder.flush_frames().expect("flush 5MB ID3v2 MP3") {
+            decoded.extend_from_slice(f.data());
+        }
+        assert_eq!(decoded, expected);
     }
 
     #[cfg(feature = "vorbis")]

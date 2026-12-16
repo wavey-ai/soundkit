@@ -5,6 +5,7 @@ use mp3lame_encoder::{
 use soundkit::audio_packet::Decoder;
 #[cfg(feature = "encode")]
 use soundkit::audio_packet::Encoder;
+use soundkit::media_metadata::LeadingId3;
 #[cfg(feature = "encode")]
 use std::mem::MaybeUninit;
 #[cfg(feature = "encode")]
@@ -211,9 +212,7 @@ pub struct Mp3Decoder {
     inner: Mp3FrameDecoder,
     buffer: Vec<u8>,
     buffer_start: usize,
-    /// Bytes after `buffer_start` that a frame search skips whatever data
-    /// follows. The search resumes here, at a byte that is not a header.
-    search_from: usize,
+    leading_id3: LeadingId3,
     input_ended: bool,
     pcm: [f32; MAX_SAMPLES_PER_FRAME],
     sample_rate: Option<u32>,
@@ -228,7 +227,7 @@ impl Mp3Decoder {
             inner: Mp3FrameDecoder::new(),
             buffer: Vec::with_capacity(16 * 1024),
             buffer_start: 0,
-            search_from: 0,
+            leading_id3: LeadingId3::default(),
             input_ended: false,
             pcm: [0.0; MAX_SAMPLES_PER_FRAME],
             sample_rate: None,
@@ -253,7 +252,7 @@ impl Mp3Decoder {
         self.inner = Mp3FrameDecoder::new();
         self.buffer.clear();
         self.buffer_start = 0;
-        self.search_from = 0;
+        self.leading_id3 = LeadingId3::default();
         self.input_ended = false;
         self.sample_rate = None;
         self.channels = None;
@@ -276,27 +275,25 @@ impl Mp3Decoder {
             }
             if !self.input_ended {
                 match decoder::next_frame(&self.inner.0, available) {
-                    decoder::NextFrame::Continues { .. } => {
-                        debug_assert_eq!(self.search_from, 0);
-                    }
+                    decoder::NextFrame::Continues { .. } => {}
                     decoder::NextFrame::NeedsData => return None,
                     decoder::NextFrame::Searches => {
-                        let searched = &available[self.search_from..];
-                        let (found, finality) = decoder::probe_frame(searched);
+                        let (found, finality) = decoder::probe_frame(available);
                         let ready = found.is_some_and(|(offset, _)| {
                             finality.accept_final && finality.first_open == offset
                         });
                         if !ready {
                             // Every position before `first_open` is skipped by
-                            // any later search. Resume at the last of them
-                            // that is not a header, so the search starts on a
-                            // byte it skips.
-                            let open = finality.first_open.min(searched.len());
+                            // any later search. Advance `buffer_start` to the
+                            // last of them that is not a header, so skipped
+                            // prefix bytes are reclaimed instead of pinning the
+                            // streaming buffer budget.
+                            let open = finality.first_open.min(available.len());
                             if let Some(skip) = (1..open)
                                 .rev()
-                                .find(|&at| decoder::starts_with_invalid_header(&searched[at..]))
+                                .find(|&at| decoder::starts_with_invalid_header(&available[at..]))
                             {
-                                self.search_from += skip;
+                                self.buffer_start += skip;
                             }
                             return None;
                         }
@@ -304,14 +301,11 @@ impl Mp3Decoder {
                 }
             }
 
-            let from = self.buffer_start + self.search_from;
-            let (frame_bytes, not_found, frame) =
-                self.inner.decode(&self.buffer[from..], &mut self.pcm);
+            let (frame_bytes, not_found, frame) = self.inner.decode(available, &mut self.pcm);
             if not_found || frame_bytes == 0 {
                 return None;
             }
-            self.buffer_start = from + frame_bytes;
-            self.search_from = 0;
+            self.buffer_start += frame_bytes;
             if frame.is_some() {
                 return frame;
             }
@@ -347,13 +341,22 @@ impl Mp3Decoder {
     }
 
     fn append_input(&mut self, input: &[u8]) -> Result<(), String> {
-        self.compact_buffer();
-        if self.buffer_len().saturating_add(input.len()) > MAX_MP3_STREAM_BUFFER_BYTES {
+        // Commit the tag cursor only after the size check. Callers can retry
+        // a rejected chunk in smaller pieces, even midway through a tag.
+        let mut tags = self.leading_id3;
+        let (prefix, audio) = tags.skip(input);
+        let added = prefix.len().saturating_add(audio.len());
+        if self.buffer_len().saturating_add(added) > MAX_MP3_STREAM_BUFFER_BYTES {
             return Err(format!(
                 "MP3 stream exceeds the {MAX_MP3_STREAM_BUFFER_BYTES} byte buffer budget"
             ));
         }
-        self.buffer.extend_from_slice(input);
+        if added != 0 {
+            self.compact_buffer();
+            self.buffer.extend_from_slice(prefix);
+            self.buffer.extend_from_slice(audio);
+        }
+        self.leading_id3 = tags;
         Ok(())
     }
 
@@ -1025,5 +1028,117 @@ mod tests {
             assert_eq!(decoder.decode_i16(&[], &mut out, false), Ok(0));
             assert_eq!(decoder.buffer_len(), bytes.len());
         }
+    }
+
+    fn make_id3v2_tag(body_len: usize, with_footer: bool) -> Vec<u8> {
+        let mut tag = Vec::with_capacity(10 + body_len + if with_footer { 10 } else { 0 });
+        let version = if with_footer { 4u8 } else { 3u8 };
+        let flags = if with_footer { 0x10u8 } else { 0x00u8 };
+        tag.extend_from_slice(&[b'I', b'D', b'3', version, 0x00, flags]);
+        let size = body_len as u32;
+        tag.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        // Fill with cover-art-like bytes including 0xff runs.
+        for i in 0..body_len {
+            tag.push(if i % 4093 < 4 { 0xff } else { (i & 0x7f) as u8 });
+        }
+        if with_footer {
+            tag.extend_from_slice(&[b'3', b'D', b'I', version, 0x00, flags]);
+            tag.extend_from_slice(&[
+                ((size >> 21) & 0x7f) as u8,
+                ((size >> 14) & 0x7f) as u8,
+                ((size >> 7) & 0x7f) as u8,
+                (size & 0x7f) as u8,
+            ]);
+        }
+        tag
+    }
+
+    #[test]
+    fn id3_footer_flag_only_applies_to_v24() {
+        for footer in [true, false] {
+            let mut tag = make_id3v2_tag(128, footer);
+            tag[5] |= 0x10;
+            tag.extend_from_slice(b"audio");
+            let mut decoder = Mp3Decoder::new();
+            decoder.append_input(&tag).unwrap();
+            assert_eq!(&decoder.buffer, b"audio");
+        }
+    }
+
+    #[test]
+    fn reset_clears_partial_tag_state() {
+        let tagged = make_id3v2_tag(128, true);
+        for split in [2, 10, tagged.len() - 1] {
+            let mut decoder = Mp3Decoder::new();
+            decoder.append_input(&tagged[..split]).unwrap();
+            decoder.reset();
+            decoder.append_input(&tagged).unwrap();
+            decoder.append_input(b"audio").unwrap();
+            assert_eq!(&decoder.buffer, b"audio");
+        }
+    }
+
+    #[test]
+    fn rejected_input_preserves_a_partial_id3_tag_for_retry() {
+        let mut input = make_id3v2_tag(32, true);
+        let audio = input.len();
+        input.resize(audio + MAX_MP3_STREAM_BUFFER_BYTES + 1, 0);
+        for split in [3, 15, audio - 1] {
+            let mut decoder = Mp3Decoder::new();
+            decoder.append_input(&input[..split]).unwrap();
+            assert!(decoder.append_input(&input[split..]).is_err());
+            decoder.append_input(&input[split..audio + 12]).unwrap();
+            assert_eq!(decoder.buffer_len(), 12, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn streams_past_multi_megabyte_id3v2_tags_within_buffer_budget() {
+        let fixture =
+            fs::read(testdata_path("mp3/A_Tusk_is_used_to_make_costly_gifts.mp3")).unwrap();
+        let expected = stream_decode(&fixture, &mut || usize::MAX);
+        assert!(!expected.is_empty());
+
+        // > 5 MB ID3v2 tag (larger than MAX_MP3_STREAM_BUFFER_BYTES = 4 MB)
+        let mut big_tagged = make_id3v2_tag(5 * 1024 * 1024 + 1234, false);
+        big_tagged.extend_from_slice(&fixture);
+
+        for chunk_size in [usize::MAX, 256 * 1024, 4_096] {
+            assert_eq!(
+                stream_decode(&big_tagged, &mut || chunk_size),
+                expected,
+                "5MB ID3v2 tag failed with chunk size {chunk_size}"
+            );
+        }
+
+        // Stacked ID3v2 tags (ID3v2.4 with footer + ID3v2.3) split across tiny chunks
+        let mut stacked = make_id3v2_tag(2 * 1024 * 1024 + 77, true);
+        let second_header = stacked.len();
+        stacked.extend_from_slice(&make_id3v2_tag(3 * 1024 * 1024 + 33, false));
+        stacked.extend_from_slice(&fixture);
+
+        // Split both headers and the footer, then stream the rest in 64 KiB chunks.
+        let mut chunks = [3, 3, 3, second_header - 14, 8, 3, 3].into_iter();
+        let decoded = stream_decode(&stacked, &mut || chunks.next().unwrap_or(64 * 1024));
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn reclaims_skipped_non_id3_prefix_bytes_beyond_buffer_budget() {
+        let fixture =
+            fs::read(testdata_path("mp3/A_Tusk_is_used_to_make_costly_gifts.mp3")).unwrap();
+        let expected = stream_decode(&fixture, &mut || usize::MAX);
+
+        // 5 MB of non-ID3 zero padding before the MP3 stream
+        let mut padded = vec![0u8; 5 * 1024 * 1024 + 512];
+        padded.extend_from_slice(&fixture);
+
+        let decoded = stream_decode(&padded, &mut || 64 * 1024);
+        assert_eq!(decoded, expected);
     }
 }
