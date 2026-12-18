@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "mpeg-ts")]
 use access_unit::{bluray::parse_lpcm_access_unit, dts::parse_core_access_unit};
 #[cfg(feature = "webm")]
@@ -6,6 +8,11 @@ use soundkit_webm::{WebmAudioDemuxEvent, WebmAudioDemuxer};
 use std::collections::HashMap;
 #[cfg(feature = "mp4")]
 use std::collections::VecDeque;
+
+#[cfg(feature = "mp4")]
+pub mod mp4_fast;
+#[cfg(feature = "mp4")]
+pub use mp4_fast::{Mp4FastIndex, Mp4FastTrack, Mp4FastTrackKind, Mp4SampleLocation};
 
 #[cfg(feature = "mxf")]
 mod mxf;

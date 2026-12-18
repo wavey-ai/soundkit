@@ -22,6 +22,8 @@ members = [
   "soundkit-webm",
   "soundkit-audio-demux",
   "soundkit-dnx",
+  "soundkit-prores",
+  "soundkit-gif",
   "soundkit-video",
   "soundkit-heif",
   "soundkit-avif",

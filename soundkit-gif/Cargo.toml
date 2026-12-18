@@ -1,0 +1,9 @@
+[package]
+name = "soundkit-gif"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room, zero-unsafe, high-throughput multi-threaded GIF87a/GIF89a decoder for SoundKit."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]

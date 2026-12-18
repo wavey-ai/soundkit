@@ -1,3 +1,8 @@
+#![forbid(unsafe_code)]
+
+pub mod fast_seek;
+pub use fast_seek::{MatroskaFastIndex, MkvCueEntry, MkvFastTrack, MkvSeekHit};
+
 #[cfg(any(feature = "opus", feature = "vorbis"))]
 use frame_header::{EncodingFlag, Endianness};
 #[cfg(feature = "opus")]

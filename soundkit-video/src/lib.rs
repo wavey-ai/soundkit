@@ -1,8 +1,17 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust video decoding for the shared SoundKit media pipeline.
 //!
 //! Container demuxers feed complete codec access units to [`VideoDecoder`].
 //! Decoded frames use one bounded, platform-neutral planar surface so native
 //! and WASM callers observe the same pixels and metadata.
+
+pub mod seek_filter;
+
+pub use seek_filter::{
+    Av2ObuSummary, FrameSurfacePool, SeekFrameDisposition, SeekPrerollFilter,
+    classify_h264_annex_b, classify_hevc_annex_b, inspect_av2_obu_stream,
+};
 
 const MAX_FRAME_PIXELS: usize = 7680 * 4320;
 
@@ -466,6 +475,8 @@ enum DecoderState {
 pub struct VideoDecoder {
     codec: VideoCodec,
     state: DecoderState,
+    threads: usize,
+    seek_filter: SeekPrerollFilter,
 }
 
 #[cfg(any(
@@ -500,11 +511,56 @@ impl VideoDecoder {
                 codec.as_str()
             ));
         }
-        Ok(Self { codec, state })
+        Ok(Self {
+            codec,
+            state,
+            threads: 1,
+            seek_filter: SeekPrerollFilter::new(),
+        })
+    }
+
+    /// Configure worker thread count for multi-threaded pure-Rust codecs (ProRes, DNxHR).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
+    }
+
+    /// Update worker thread count for multi-threaded pure-Rust codecs (ProRes, DNxHR).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
+    /// Current worker thread count.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Feed out-of-band AV1 configuration OBUs (e.g., from `av1C`) to the seek preroll filter.
+    pub fn feed_av1_config_obus(&mut self, obus: &[u8]) {
+        self.seek_filter.feed_av1_config_obus(obus);
     }
 
     pub fn codec(&self) -> VideoCodec {
         self.codec
+    }
+
+    /// Decode one access unit during seek preroll, automatically skipping droppable
+    /// non-reference frames (`H.264 nal_ref_idc==0`, `HEVC *_N`, `AV1 refresh_frame_flags==0`)
+    /// when `is_target` is `false`.
+    pub fn decode_seek_preroll(
+        &mut self,
+        access_unit: &[u8],
+        pts: Option<i64>,
+        duration: Option<u64>,
+        is_target: bool,
+    ) -> Result<Vec<VideoFrame>, String> {
+        if !is_target
+            && self.seek_filter.classify(self.codec, access_unit)
+                == SeekFrameDisposition::DroppableNonRef
+        {
+            return Ok(Vec::new());
+        }
+        self.decode(access_unit, pts, duration)
     }
 
     /// Decode one complete codec access unit in decode order.
@@ -554,20 +610,15 @@ impl VideoDecoder {
             #[cfg(feature = "av1")]
             DecoderState::Av1(decoder) => decode_av1(decoder, access_unit, pts, duration)?,
             #[cfg(feature = "prores")]
-            DecoderState::ProRes => {
-                let output = prores_output_format(access_unit)?;
-                let frame = oxideav_prores::decoder::decode_packet_with_format(
-                    access_unit,
-                    pts,
-                    Some(output.pixel_format),
-                    oxideav_prores::decoder::OutputRange::Full,
-                )
-                .map_err(|error| format!("ProRes decode failed: {error}"))?;
-                vec![prores_frame(frame, output.bit_depth, pts, duration)?]
-            }
+            DecoderState::ProRes => vec![prores_frame(
+                soundkit_prores::decode_frame_mt(access_unit, self.threads)
+                    .map_err(|error| format!("ProRes decode failed: {error}"))?,
+                pts,
+                duration,
+            )],
             #[cfg(feature = "dnx")]
             DecoderState::Dnx => vec![dnx_frame(
-                soundkit_dnx::decode_frame(access_unit)
+                soundkit_dnx::decode_frame_mt(access_unit, self.threads)
                     .map_err(|error| format!("DNx decode failed: {error}"))?,
                 pts,
                 duration,
@@ -955,70 +1006,41 @@ fn validate_source_plane(
 
 #[cfg(feature = "prores")]
 fn prores_frame(
-    frame: oxideav_core::VideoFrame,
-    bit_depth: u8,
+    frame: soundkit_prores::ProResFrame,
     pts: Option<i64>,
     duration: Option<u64>,
-) -> Result<VideoFrame, String> {
-    let planes = frame.image_planes();
-    let y = planes
-        .first()
-        .ok_or_else(|| "ProRes frame has no luma plane".to_string())?;
-    let u = planes
-        .get(1)
-        .ok_or_else(|| "ProRes frame has no chroma plane".to_string())?;
-    let v = planes
-        .get(2)
-        .ok_or_else(|| "ProRes frame has no chroma plane".to_string())?;
-    let bytes_per_sample = if bit_depth <= 8 { 1 } else { 2 };
-    let width = (y.stride / bytes_per_sample) as u32;
-    let height = (y.data.len() / y.stride) as u32;
-    let chroma_sampling = if u.stride * 2 == y.stride {
-        ChromaSampling::Cs422
-    } else {
-        ChromaSampling::Cs444
+) -> VideoFrame {
+    let chroma_sampling = match frame.chroma {
+        soundkit_prores::ProResChroma::Yuv422 => ChromaSampling::Cs422,
+        soundkit_prores::ProResChroma::Yuv444 => ChromaSampling::Cs444,
     };
-    let has_alpha = planes.len() == 4;
-    let strides = [y.stride, u.stride, v.stride];
-    let alpha_stride = planes.get(3).map(|alpha| alpha.stride);
-    // The decoded planes move into the output; the frame is not used after.
-    let image_planes = frame.image_plane_count();
-    let frame_pts = frame.pts;
-    let mut decoded = frame.planes;
-    decoded.truncate(image_planes);
-    let mut decoded = decoded.into_iter().map(|plane| plane.data);
-    let mut output_planes = Vec::with_capacity(4);
-    for (index, stride) in strides.into_iter().enumerate() {
-        output_planes.push(VideoPlane {
-            width: if index == 0 {
-                width
-            } else {
-                (stride / bytes_per_sample) as u32
-            },
-            height,
-            stride: (stride / bytes_per_sample) as u32,
-            data: decoded.next().unwrap_or_default(),
-        });
-    }
-    if let Some(stride) = alpha_stride {
-        output_planes.push(VideoPlane {
-            width: (stride / bytes_per_sample) as u32,
-            height,
-            stride: (stride / bytes_per_sample) as u32,
-            data: decoded.next().unwrap_or_default(),
-        });
-    }
-    Ok(VideoFrame {
-        width,
-        height,
-        bit_depth,
+    let planes = frame
+        .planes
+        .into_iter()
+        .map(|plane| {
+            let mut data = vec![0u8; plane.samples.len() * 2];
+            for (target, sample) in data.chunks_exact_mut(2).zip(&plane.samples) {
+                target.copy_from_slice(&sample.to_le_bytes());
+            }
+            VideoPlane {
+                width: plane.width,
+                height: plane.height,
+                stride: plane.stride as u32,
+                data,
+            }
+        })
+        .collect();
+    VideoFrame {
+        width: frame.width,
+        height: frame.height,
+        bit_depth: frame.bit_depth,
         color_model: VideoColorModel::Ycbcr,
         chroma_sampling,
-        has_alpha,
-        pts: frame_pts.or(pts),
+        has_alpha: frame.has_alpha,
+        pts,
         duration,
-        planes: output_planes,
-    })
+        planes,
+    }
 }
 
 #[cfg(feature = "dnx")]
@@ -1066,41 +1088,6 @@ fn dnx_frame(frame: soundkit_dnx::DnxFrame, pts: Option<i64>, duration: Option<u
         pts,
         duration,
         planes,
-    }
-}
-
-#[cfg(feature = "prores")]
-#[derive(Clone, Copy)]
-struct ProresOutput {
-    pixel_format: oxideav_core::PixelFormat,
-    bit_depth: u8,
-}
-
-#[cfg(feature = "prores")]
-fn prores_output_format(data: &[u8]) -> Result<ProresOutput, String> {
-    use oxideav_core::PixelFormat;
-    use oxideav_prores::frame::ChromaFormat;
-
-    let (header, _) = oxideav_prores::frame::parse_frame(data)
-        .map_err(|error| format!("ProRes header decode failed: {error}"))?;
-    let has_alpha = header.alpha_channel_type != 0;
-    match (header.chroma_format, has_alpha) {
-        (ChromaFormat::Y422, false) => Ok(ProresOutput {
-            pixel_format: PixelFormat::Yuv422P10Le,
-            bit_depth: 10,
-        }),
-        (ChromaFormat::Y422, true) => Ok(ProresOutput {
-            pixel_format: PixelFormat::Yuva422P10Le,
-            bit_depth: 10,
-        }),
-        (ChromaFormat::Y444, false) => Ok(ProresOutput {
-            pixel_format: PixelFormat::Yuv444P12Le,
-            bit_depth: 12,
-        }),
-        (ChromaFormat::Y444, true) => Ok(ProresOutput {
-            pixel_format: PixelFormat::Yuva444P12Le,
-            bit_depth: 12,
-        }),
     }
 }
 

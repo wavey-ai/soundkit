@@ -7,16 +7,18 @@ description = "Pure-Rust image processing pipeline, linear-light print/dither FX
 repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
-default = ["pipeline", "tones", "print-fx"]
-pipeline = ["dep:base64", "dep:fast_image_resize", "dep:image", "dep:png", "dep:serde_json"]
-tones = []
-print-fx = []
+default = ["pipeline", "tones", "print-fx", "yuv-scale"]
+pipeline = ["dep:base64", "dep:fast_image_resize", "dep:image", "dep:png", "dep:serde", "dep:serde_json", "dep:soundkit-gif"]
+tones = ["dep:serde"]
+print-fx = ["dep:serde"]
+yuv-scale = []
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
 fast_image_resize = { version = "6.1", features = ["image"], optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "ico"], optional = true }
 png = { version = "0.18", optional = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+soundkit-gif = { path = "../soundkit-gif", version = "0.14.0", optional = true }
 thiserror = "2"

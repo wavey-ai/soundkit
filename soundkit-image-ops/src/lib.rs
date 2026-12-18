@@ -1,5 +1,7 @@
-//! Pure-Rust image processing pipeline, linear-light print/dither FX, and OKLab
-//! perceptual palette extraction.
+#![forbid(unsafe_code)]
+
+//! Pure-Rust image processing pipeline, linear-light print/dither FX, OKLab
+//! perceptual palette extraction, and zero-unsafe 8/10/12-bit HDR planar YUV scaling.
 
 #[cfg(feature = "pipeline")]
 pub mod image_ops;
@@ -7,6 +9,8 @@ pub mod image_ops;
 pub mod print_fx;
 #[cfg(feature = "tones")]
 pub mod tones;
+#[cfg(feature = "yuv-scale")]
+pub mod yuv_scale;
 
 #[cfg(all(feature = "pipeline", feature = "tones"))]
 pub use image_ops::extract_tones;
@@ -185,5 +189,38 @@ mod tests {
     #[test]
     fn tool_spec_has_image_ops_name() {
         assert_eq!(tool_spec()["name"], "image_ops");
+    }
+
+    #[test]
+    fn gif_pipeline_routes_through_owned_soundkit_gif() {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.push(0x80);
+        gif.push(0);
+        gif.push(0);
+        gif.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        gif.push(0x2C);
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.push(0x00);
+        gif.push(2);
+        gif.extend_from_slice(&[3, 0x44, 0x02, 0x05, 0x00, 0x3B]);
+
+        let info = image_info(&gif).expect("gif info");
+        assert_eq!((info.width, info.height, info.format.as_str()), (2, 2, "gif"));
+        let res = run_image_ops(
+            &gif,
+            &[ImageOp::Resize {
+                width: 4,
+                height: 4,
+                fit: ImageFit::Exact,
+            }],
+        )
+        .expect("gif resize");
+        assert_eq!((res.info.width, res.info.height), (4, 4));
     }
 }

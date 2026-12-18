@@ -126,13 +126,63 @@ pub struct ImageOpResult {
     pub bytes: Vec<u8>,
 }
 
+#[inline]
+fn is_gif(input: &[u8]) -> bool {
+    input.len() >= 6 && (&input[..6] == b"GIF87a" || &input[..6] == b"GIF89a")
+}
+
+/// Decode an image buffer, routing GIFs through our owned zero-`unsafe` `soundkit-gif`.
+fn decode_image_from_memory(input: &[u8]) -> Result<DynamicImage, ImageError> {
+    if is_gif(input) {
+        let index = soundkit_gif::GifIndex::parse(input)
+            .map_err(|e| ImageError::Image(format!("GIF parse failed: {e}")))?;
+        let first = index
+            .frames
+            .first()
+            .ok_or_else(|| ImageError::Image("GIF contains no frames".into()))?;
+        let mut decoder = soundkit_gif::GifCanvasDecoder::new(index.width, index.height);
+        decoder
+            .decode_frame(&index, first)
+            .map_err(|e| ImageError::Image(format!("GIF decode failed: {e}")))?;
+        let bgra = decoder.canvas_bytes();
+        let mut rgba = vec![0u8; bgra.len()];
+        for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let img = RgbaImage::from_raw(u32::from(index.width), u32::from(index.height), rgba)
+            .ok_or_else(|| ImageError::Image("GIF buffer size mismatch".into()))?;
+        return Ok(DynamicImage::ImageRgba8(img));
+    }
+    image::load_from_memory(input).map_err(|e| ImageError::Image(format!("decode failed: {e}")))
+}
+
 /// Inspect an image buffer without re-encoding.
 pub fn image_info(input: &[u8]) -> Result<ImageInfo, ImageError> {
+    if is_gif(input) {
+        let index = soundkit_gif::GifIndex::parse(input)
+            .map_err(|e| ImageError::Image(format!("GIF parse failed: {e}")))?;
+        let w = u32::from(index.width);
+        let h = u32::from(index.height);
+        return Ok(ImageInfo {
+            width: w,
+            height: h,
+            format: "gif".into(),
+            color_type: "Rgba8".into(),
+            aspect_ratio: if h > 0 {
+                f64::from(w) / f64::from(h)
+            } else {
+                0.0
+            },
+            bytes: input.len(),
+        });
+    }
     let format = image::guess_format(input)
         .map(|f| format!("{f:?}").to_lowercase())
         .unwrap_or_else(|_| "unknown".into());
-    let img = image::load_from_memory(input)
-        .map_err(|e| ImageError::Image(format!("decode failed: {e}")))?;
+    let img = decode_image_from_memory(input)?;
     let (w, h) = img.dimensions();
     Ok(ImageInfo {
         width: w,
@@ -186,8 +236,7 @@ pub fn run_image_ops(input: &[u8], ops: &[ImageOp]) -> Result<ImageOpResult, Ima
     }
 
     let guessed = image::guess_format(input).ok();
-    let mut img = image::load_from_memory(input)
-        .map_err(|e| ImageError::Image(format!("decode failed: {e}")))?;
+    let mut img = decode_image_from_memory(input)?;
     let mut out_format = match guessed {
         Some(ImageFormat::Jpeg) => ImageOutputFormat::Jpeg,
         Some(ImageFormat::WebP) => ImageOutputFormat::Webp,
@@ -272,7 +321,7 @@ pub fn run_image_ops(input: &[u8], ops: &[ImageOp]) -> Result<ImageOpResult, Ima
                         "composite requires overlay_bytes or overlay_base64".into(),
                     ));
                 };
-                let overlay = image::load_from_memory(&raw)
+                let overlay = decode_image_from_memory(&raw)
                     .map_err(|e| ImageError::Image(format!("decode overlay failed: {e}")))?;
                 let mut base = img.to_rgba8();
                 imageops::overlay(&mut base, &overlay.to_rgba8(), *x, *y);
@@ -355,7 +404,7 @@ pub fn build_contact_sheet(
     let mut canvas = RgbaImage::from_pixel(sheet_w, sheet_h, Rgba([255, 255, 255, 255]));
 
     for (idx, raw) in images.iter().enumerate() {
-        let decoded = image::load_from_memory(raw)
+        let decoded = decode_image_from_memory(raw)
             .map_err(|e| ImageError::Image(format!("contact sheet image {idx}: {e}")))?;
         let fitted = resize_with_fit(decoded, thumb_w, thumb_h, ImageFit::Contain).to_rgba8();
         let col = (idx as u32) % cols;
@@ -540,8 +589,7 @@ pub fn extract_tones(
     input: &[u8],
     settings: &crate::tones::ToneSettings,
 ) -> Result<crate::tones::RegionReading, ImageError> {
-    let img = image::load_from_memory(input)
-        .map_err(|e| ImageError::Image(format!("decode failed: {e}")))?;
+    let img = decode_image_from_memory(input)?;
     let (w, h) = img.dimensions();
     let side = w.min(h).clamp(1, crate::tones::TONE_SIDE);
     let square = if w == side && h == side {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Memory-safe Rust VC-3/DNxHD/DNxHR decoder. The bitstream structure, codec
@@ -7,6 +9,7 @@
 mod tables;
 
 use std::fmt;
+use std::sync::OnceLock;
 
 const MAX_FRAME_PIXELS: usize = 7680 * 4320;
 const MIN_HEADER_BYTES: usize = 0x280;
@@ -64,6 +67,12 @@ impl std::error::Error for DnxError {}
 /// 1238, and 1253, plus interlaced 10-bit CID 1241. DNxHR 444, HQX, HQ, SQ,
 /// and LB are supported, including 12-bit 444 and HQX coding units.
 pub fn decode_frame(data: &[u8]) -> Result<DnxFrame, DnxError> {
+    decode_frame_mt(data, 1)
+}
+
+/// Decode one complete DNxHD or DNxHR frame using up to `threads` worker
+/// threads across independent macroblock rows (`threads <= 1` runs single-threaded).
+pub fn decode_frame_mt(data: &[u8], threads: usize) -> Result<DnxFrame, DnxError> {
     let cid = read_u32(data, 0x28)?;
     let profile = LegacyProfile::for_cid(cid);
     let first_unit = match profile.filter(|profile| profile.interlaced) {
@@ -108,7 +117,7 @@ pub fn decode_frame(data: &[u8]) -> Result<DnxFrame, DnxError> {
         0
     };
     let mut decoder = Decoder::new(first_unit, header, first_field)?;
-    decoder.decode_rows()?;
+    decoder.decode_rows_mt(threads)?;
 
     if header.interlaced {
         let field_bytes = profile
@@ -129,7 +138,7 @@ pub fn decode_frame(data: &[u8]) -> Result<DnxFrame, DnxError> {
         decoder.data = second_unit;
         decoder.header = second_header;
         decoder.field = 1 - first_field;
-        decoder.decode_rows()?;
+        decoder.decode_rows_mt(1)?;
     }
     decoder.finish()
 }
@@ -301,8 +310,9 @@ impl CodecTables {
                 dc_shift: 0,
             }),
             (1271, 10 | 12) => Ok(Self {
-                luma_weight: &tables::DNXHD_1241_LUMA_WEIGHT,
-                chroma_weight: &tables::DNXHD_1241_CHROMA_WEIGHT,
+                // Progressive DNxHR HQX uses the 1235 weight tables (FFmpeg commit a598cc994e).
+                luma_weight: &tables::DNXHD_1235_LUMA_WEIGHT,
+                chroma_weight: &tables::DNXHD_1235_CHROMA_WEIGHT,
                 dc_codes: &tables::DNXHD_1235_DC_CODES,
                 dc_bits: &tables::DNXHD_1235_DC_BITS,
                 ac_codes: &tables::DNXHD_1235_AC_CODES,
@@ -471,21 +481,49 @@ impl Header {
     }
 }
 
+struct VlcSet {
+    dc: Vlc,
+    ac: Vlc,
+    run: Vlc,
+}
+
+fn cached_vlc_set(tables: CodecTables) -> Result<&'static VlcSet, DnxError> {
+    static SET_1235: OnceLock<VlcSet> = OnceLock::new();
+    static SET_1237: OnceLock<VlcSet> = OnceLock::new();
+    static SET_1238: OnceLock<VlcSet> = OnceLock::new();
+
+    let slot = if std::ptr::eq(tables.ac_codes, tables::DNXHD_1235_AC_CODES.as_slice()) {
+        &SET_1235
+    } else if std::ptr::eq(tables.ac_codes, tables::DNXHD_1237_AC_CODES.as_slice()) {
+        &SET_1237
+    } else {
+        &SET_1238
+    };
+    if let Some(existing) = slot.get() {
+        return Ok(existing);
+    }
+    let built = VlcSet {
+        dc: Vlc::new(tables.dc_codes, tables.dc_bits, None)?,
+        ac: Vlc::new(tables.ac_codes, tables.ac_bits, None)?,
+        run: Vlc::new(tables.run_codes, tables.run_bits, Some(tables.run_values))?,
+    };
+    Ok(slot.get_or_init(|| built))
+}
+
 struct Decoder<'a> {
     data: &'a [u8],
     header: Header,
     tables: CodecTables,
     planes: [DnxPlane; 3],
     color_model: Option<DnxColorModel>,
-    dc: Vlc,
-    ac: Vlc,
-    run: Vlc,
+    vlcs: &'static VlcSet,
     field: usize,
 }
 
 impl<'a> Decoder<'a> {
     fn new(data: &'a [u8], header: Header, field: usize) -> Result<Self, DnxError> {
         let tables = CodecTables::for_header(header)?;
+        let vlcs = cached_vlc_set(tables)?;
         let y_stride = header.width;
         let c_width = if header.is_444 {
             header.width
@@ -513,21 +551,99 @@ impl<'a> Decoder<'a> {
                 plane(c_width, c_width)?,
             ],
             color_model: (!header.is_444).then_some(DnxColorModel::Ycbcr),
-            dc: Vlc::new(tables.dc_codes, tables.dc_bits, None)?,
-            ac: Vlc::new(tables.ac_codes, tables.ac_bits, None)?,
-            run: Vlc::new(tables.run_codes, tables.run_bits, Some(tables.run_values))?,
+            vlcs,
             field,
         })
     }
 
-    fn decode_rows(&mut self) -> Result<(), DnxError> {
+    fn decode_rows_mt(&mut self, threads: usize) -> Result<(), DnxError> {
         if self.header.mbaff {
             return Err(DnxError::new(
                 "DNxHR HQX macroblock-adaptive interlace is not supported",
             ));
         }
-        for y in 0..self.header.mb_height {
-            self.decode_row(y)?;
+        let mb_height = self.header.mb_height;
+        if threads <= 1 || self.header.interlaced || mb_height < 4 {
+            for y in 0..mb_height {
+                self.decode_row(y)?;
+            }
+            return Ok(());
+        }
+
+        let num_workers = threads.min(mb_height);
+        let rows_per_worker = mb_height.div_ceil(num_workers);
+        let y_stride = self.planes[0].stride;
+        let c_stride = self.planes[1].stride;
+        let y_width = self.planes[0].width as usize;
+        let c_width = self.planes[1].width as usize;
+        let height = self.header.height;
+        let data = self.data;
+        let header = self.header;
+        let tables = self.tables;
+        let vlcs = self.vlcs;
+
+        let [p0, p1, p2] = &mut self.planes;
+        let y_chunk = rows_per_worker * 16 * y_stride;
+        let c_chunk = rows_per_worker * 16 * c_stride;
+        let mut results: Vec<Result<Option<DnxColorModel>, DnxError>> =
+            (0..num_workers).map(|_| Ok(None)).collect();
+
+        std::thread::scope(|s| {
+            let mut y_iter = p0.samples.chunks_mut(y_chunk);
+            let mut u_iter = p1.samples.chunks_mut(c_chunk);
+            let mut v_iter = p2.samples.chunks_mut(c_chunk);
+            for (worker_idx, slot) in results.iter_mut().enumerate() {
+                let row_start = worker_idx * rows_per_worker;
+                if row_start >= mb_height {
+                    break;
+                }
+                let row_end = (row_start + rows_per_worker).min(mb_height);
+                let Some(y_slice) = y_iter.next() else { break };
+                let Some(u_slice) = u_iter.next() else { break };
+                let Some(v_slice) = v_iter.next() else { break };
+                s.spawn(move || {
+                    let mut local_cm: Option<DnxColorModel> =
+                        (!header.is_444).then_some(DnxColorModel::Ycbcr);
+                    let base_px_y = row_start * 16;
+                    let strip_h = height.saturating_sub(base_px_y).min((row_end - row_start) * 16);
+                    for y in row_start..row_end {
+                        let local_y = (y - row_start) * 16;
+                        if let Err(err) = decode_row_into_strips(
+                            data,
+                            header,
+                            tables,
+                            vlcs,
+                            y,
+                            local_y,
+                            strip_h,
+                            y_width,
+                            y_stride,
+                            c_width,
+                            c_stride,
+                            y_slice,
+                            u_slice,
+                            v_slice,
+                            &mut local_cm,
+                        ) {
+                            *slot = Err(err);
+                            return;
+                        }
+                    }
+                    *slot = Ok(local_cm);
+                });
+            }
+        });
+
+        for res in results {
+            let cm = res?;
+            if let Some(c) = cm {
+                if self.color_model.is_some_and(|cur| cur != c) {
+                    return Err(DnxError::new(
+                        "variable DNx adaptive color transforms are not supported",
+                    ));
+                }
+                self.color_model = Some(c);
+            }
         }
         Ok(())
     }
@@ -597,101 +713,32 @@ impl<'a> Decoder<'a> {
                 last_qscale = qscale;
             }
             let mut blocks = [[0i16; 64]; 12];
+            let mut dc_only = [false; 12];
             let block_count = if self.header.is_444 { 12 } else { 8 };
-            for (n, block) in blocks.iter_mut().take(block_count).enumerate() {
-                self.decode_block(&mut bits, n, block, &mut last_dc, &scales)?;
+            for n in 0..block_count {
+                dc_only[n] = decode_block_fast(
+                    self.header,
+                    self.tables,
+                    self.vlcs,
+                    &mut bits,
+                    n,
+                    &mut blocks[n],
+                    &mut last_dc,
+                    &scales,
+                )?;
             }
-            self.put_macroblock(x, y, &mut blocks);
+            self.put_macroblock(x, y, &mut blocks, &dc_only);
         }
         Ok(())
     }
 
-    fn decode_block(
-        &self,
-        bits: &mut BitReader<'_>,
-        n: usize,
-        block: &mut [i16; 64],
-        last_dc: &mut [i32; 3],
-        scales: &([i32; 64], [i32; 64]),
-    ) -> Result<(), DnxError> {
-        let (component, scale, weight) = if self.header.is_444 {
-            let component = (n >> 1) % 3;
-            if component == 0 {
-                (component, &scales.0, self.tables.luma_weight)
-            } else {
-                (component, &scales.1, self.tables.chroma_weight)
-            }
-        } else if n & 2 != 0 {
-            (1 + (n & 1), &scales.1, self.tables.chroma_weight)
-        } else {
-            (0, &scales.0, self.tables.luma_weight)
-        };
-        let dc_len = self.dc.decode(bits)?;
-        if dc_len > 0 {
-            let value = bits.read(dc_len as usize)? as i32;
-            let delta = if value & (1 << (dc_len - 1)) == 0 {
-                value - ((1 << dc_len) - 1)
-            } else {
-                value
-            };
-            let delta = delta
-                .checked_shl(self.tables.dc_shift)
-                .ok_or_else(|| DnxError::new("DNx DC delta overflow"))?;
-            last_dc[component] = last_dc[component]
-                .checked_add(delta)
-                .ok_or_else(|| DnxError::new("DNx DC predictor overflow"))?;
-        }
-        // The VC-3 coefficient store is a signed 16-bit lane.
-        block[0] = last_dc[component] as i16;
-        let mut i = 0usize;
-        loop {
-            let index = self.ac.decode(bits)? as usize;
-            if index == self.tables.eob_index as usize {
-                break;
-            }
-            let info_offset = index
-                .checked_mul(2)
-                .ok_or_else(|| DnxError::new("DNx AC index overflow"))?;
-            let mut level = i32::from(
-                *self
-                    .tables
-                    .ac_info
-                    .get(info_offset)
-                    .ok_or_else(|| DnxError::new("DNx AC symbol is out of range"))?,
-            );
-            let flags = *self
-                .tables
-                .ac_info
-                .get(info_offset + 1)
-                .ok_or_else(|| DnxError::new("DNx AC flags are out of range"))?;
-            let negative = bits.read(1)? != 0;
-            if flags & 1 != 0 {
-                level += (bits.read(self.tables.index_bits)? as i32) << 7;
-            }
-            if flags & 2 != 0 {
-                i = i
-                    .checked_add(self.run.decode(bits)? as usize)
-                    .ok_or_else(|| DnxError::new("DNx AC run overflow"))?;
-            }
-            i += 1;
-            if i > 63 {
-                return Err(DnxError::new("DNx AC run exceeds its 8x8 block"));
-            }
-            level *= scale[i];
-            level += scale[i] >> 1;
-            if self.tables.level_bias < 32 || i32::from(weight[i]) != self.tables.level_bias {
-                level += self.tables.level_bias;
-            }
-            level >>= self.tables.level_shift;
-            if negative {
-                level = -level;
-            }
-            block[ZIGZAG[i]] = level as i16;
-        }
-        Ok(())
-    }
-
-    fn put_macroblock(&mut self, x: usize, y: usize, blocks: &mut [[i16; 64]; 12]) {
+    fn put_macroblock(
+        &mut self,
+        x: usize,
+        y: usize,
+        blocks: &mut [[i16; 64]; 12],
+        dc_only: &[bool; 12],
+    ) {
         let y_x = x * 16;
         let row_step = if self.header.interlaced { 2 } else { 1 };
         let top = y * 16 * row_step + self.field;
@@ -702,107 +749,267 @@ impl<'a> Decoder<'a> {
                 .into_iter()
                 .enumerate()
             {
-                put_block(
-                    &mut self.planes[plane],
+                let p = &mut self.planes[plane];
+                put_block_slice(
+                    &mut p.samples,
+                    p.width as usize,
+                    p.height as usize,
+                    p.stride,
                     y_x,
                     top,
                     &mut blocks[block_indices[0]],
+                    dc_only[block_indices[0]],
                     depth,
                     row_step,
                 );
-                put_block(
-                    &mut self.planes[plane],
+                put_block_slice(
+                    &mut p.samples,
+                    p.width as usize,
+                    p.height as usize,
+                    p.stride,
                     y_x + 8,
                     top,
                     &mut blocks[block_indices[1]],
+                    dc_only[block_indices[1]],
                     depth,
                     row_step,
                 );
-                put_block(
-                    &mut self.planes[plane],
+                put_block_slice(
+                    &mut p.samples,
+                    p.width as usize,
+                    p.height as usize,
+                    p.stride,
                     y_x,
                     top + lower_block,
                     &mut blocks[block_indices[2]],
+                    dc_only[block_indices[2]],
                     depth,
                     row_step,
                 );
-                put_block(
-                    &mut self.planes[plane],
+                put_block_slice(
+                    &mut p.samples,
+                    p.width as usize,
+                    p.height as usize,
+                    p.stride,
                     y_x + 8,
                     top + lower_block,
                     &mut blocks[block_indices[3]],
+                    dc_only[block_indices[3]],
                     depth,
                     row_step,
                 );
             }
         } else {
             let c_x = x * 8;
-            put_block(
-                &mut self.planes[0],
-                y_x,
-                top,
-                &mut blocks[0],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[0],
-                y_x + 8,
-                top,
-                &mut blocks[1],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[1],
-                c_x,
-                top,
-                &mut blocks[2],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[2],
-                c_x,
-                top,
-                &mut blocks[3],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[0],
-                y_x,
-                top + lower_block,
-                &mut blocks[4],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[0],
-                y_x + 8,
-                top + lower_block,
-                &mut blocks[5],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[1],
-                c_x,
-                top + lower_block,
-                &mut blocks[6],
-                depth,
-                row_step,
-            );
-            put_block(
-                &mut self.planes[2],
-                c_x,
-                top + lower_block,
-                &mut blocks[7],
-                depth,
-                row_step,
-            );
+            let [p0, p1, p2] = &mut self.planes;
+            put_block_slice(&mut p0.samples, p0.width as usize, p0.height as usize, p0.stride, y_x, top, &mut blocks[0], dc_only[0], depth, row_step);
+            put_block_slice(&mut p0.samples, p0.width as usize, p0.height as usize, p0.stride, y_x + 8, top, &mut blocks[1], dc_only[1], depth, row_step);
+            put_block_slice(&mut p1.samples, p1.width as usize, p1.height as usize, p1.stride, c_x, top, &mut blocks[2], dc_only[2], depth, row_step);
+            put_block_slice(&mut p2.samples, p2.width as usize, p2.height as usize, p2.stride, c_x, top, &mut blocks[3], dc_only[3], depth, row_step);
+            put_block_slice(&mut p0.samples, p0.width as usize, p0.height as usize, p0.stride, y_x, top + lower_block, &mut blocks[4], dc_only[4], depth, row_step);
+            put_block_slice(&mut p0.samples, p0.width as usize, p0.height as usize, p0.stride, y_x + 8, top + lower_block, &mut blocks[5], dc_only[5], depth, row_step);
+            put_block_slice(&mut p1.samples, p1.width as usize, p1.height as usize, p1.stride, c_x, top + lower_block, &mut blocks[6], dc_only[6], depth, row_step);
+            put_block_slice(&mut p2.samples, p2.width as usize, p2.height as usize, p2.stride, c_x, top + lower_block, &mut blocks[7], dc_only[7], depth, row_step);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_row_into_strips(
+    data: &[u8],
+    header: Header,
+    tables: CodecTables,
+    vlcs: &VlcSet,
+    y: usize,
+    local_top: usize,
+    strip_h: usize,
+    y_width: usize,
+    y_stride: usize,
+    c_width: usize,
+    c_stride: usize,
+    y_slice: &mut [u16],
+    u_slice: &mut [u16],
+    v_slice: &mut [u16],
+    color_model_out: &mut Option<DnxColorModel>,
+) -> Result<(), DnxError> {
+    let row_offset = read_u32(data, 0x170 + y * 4)? as usize;
+    let start = header
+        .data_offset
+        .checked_add(row_offset)
+        .ok_or_else(|| DnxError::new("DNx row offset overflow"))?;
+    let end = if y + 1 < header.mb_height {
+        header.data_offset + read_u32(data, 0x170 + (y + 1) * 4)? as usize
+    } else {
+        data.len()
+    };
+    let bytes = data
+        .get(start..end)
+        .ok_or_else(|| DnxError::new(format!("DNx row {y} byte range is invalid")))?;
+    let mut bits = BitReader::new(bytes);
+    let mut last_dc = [1i32 << (header.bit_depth + 2); 3];
+    let mut scales = ([0i32; 64], [0i32; 64]);
+    let mut last_qscale = u16::MAX;
+    let block_count = if header.is_444 { 12 } else { 8 };
+    let depth = header.bit_depth;
+
+    for x in 0..header.mb_width {
+        let qscale = bits.read(11)? as u16;
+        let act = bits.read(1)? != 0;
+        if header.is_444 {
+            if act && !header.adaptive_color_transform {
+                return Err(DnxError::new(
+                    "DNx macroblock enables ACT while the frame header disables it",
+                ));
+            }
+            let cm = if act {
+                DnxColorModel::Ycbcr
+            } else {
+                DnxColorModel::Gbr
+            };
+            if color_model_out.is_some_and(|cur| cur != cm) {
+                return Err(DnxError::new(
+                    "variable DNx adaptive color transforms are not supported",
+                ));
+            }
+            *color_model_out = Some(cm);
+        }
+        if qscale != last_qscale {
+            for index in 0..64 {
+                scales.0[index] = i32::from(qscale) * i32::from(tables.luma_weight[index]);
+                scales.1[index] = i32::from(qscale) * i32::from(tables.chroma_weight[index]);
+            }
+            last_qscale = qscale;
+        }
+        let mut blocks = [[0i16; 64]; 12];
+        let mut dc_only = [false; 12];
+        for n in 0..block_count {
+            dc_only[n] = decode_block_fast(
+                header,
+                tables,
+                vlcs,
+                &mut bits,
+                n,
+                &mut blocks[n],
+                &mut last_dc,
+                &scales,
+            )?;
+        }
+        let y_x = x * 16;
+        if header.is_444 {
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x, local_top, &mut blocks[0], dc_only[0], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x + 8, local_top, &mut blocks[1], dc_only[1], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x, local_top + 8, &mut blocks[6], dc_only[6], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x + 8, local_top + 8, &mut blocks[7], dc_only[7], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, y_x, local_top, &mut blocks[2], dc_only[2], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, y_x + 8, local_top, &mut blocks[3], dc_only[3], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, y_x, local_top + 8, &mut blocks[8], dc_only[8], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, y_x + 8, local_top + 8, &mut blocks[9], dc_only[9], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, y_x, local_top, &mut blocks[4], dc_only[4], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, y_x + 8, local_top, &mut blocks[5], dc_only[5], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, y_x, local_top + 8, &mut blocks[10], dc_only[10], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, y_x + 8, local_top + 8, &mut blocks[11], dc_only[11], depth, 1);
+        } else {
+            let c_x = x * 8;
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x, local_top, &mut blocks[0], dc_only[0], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x + 8, local_top, &mut blocks[1], dc_only[1], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, c_x, local_top, &mut blocks[2], dc_only[2], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, c_x, local_top, &mut blocks[3], dc_only[3], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x, local_top + 8, &mut blocks[4], dc_only[4], depth, 1);
+            put_block_slice(y_slice, y_width, strip_h, y_stride, y_x + 8, local_top + 8, &mut blocks[5], dc_only[5], depth, 1);
+            put_block_slice(u_slice, c_width, strip_h, c_stride, c_x, local_top + 8, &mut blocks[6], dc_only[6], depth, 1);
+            put_block_slice(v_slice, c_width, strip_h, c_stride, c_x, local_top + 8, &mut blocks[7], dc_only[7], depth, 1);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn decode_block_fast(
+    header: Header,
+    tables: CodecTables,
+    vlcs: &VlcSet,
+    bits: &mut BitReader<'_>,
+    n: usize,
+    block: &mut [i16; 64],
+    last_dc: &mut [i32; 3],
+    scales: &([i32; 64], [i32; 64]),
+) -> Result<bool, DnxError> {
+    let (component, scale, weight) = if header.is_444 {
+        let component = (n >> 1) % 3;
+        if component == 0 {
+            (component, &scales.0, tables.luma_weight)
+        } else {
+            (component, &scales.1, tables.chroma_weight)
+        }
+    } else if n & 2 != 0 {
+        (1 + (n & 1), &scales.1, tables.chroma_weight)
+    } else {
+        (0, &scales.0, tables.luma_weight)
+    };
+    let dc_len = vlcs.dc.decode(bits)?;
+    if dc_len > 0 {
+        let value = bits.read(dc_len as usize)? as i32;
+        let delta = if value & (1 << (dc_len - 1)) == 0 {
+            value - ((1 << dc_len) - 1)
+        } else {
+            value
+        };
+        let delta = delta
+            .checked_shl(tables.dc_shift)
+            .ok_or_else(|| DnxError::new("DNx DC delta overflow"))?;
+        last_dc[component] = last_dc[component]
+            .checked_add(delta)
+            .ok_or_else(|| DnxError::new("DNx DC predictor overflow"))?;
+    }
+    block[0] = last_dc[component] as i16;
+    let mut i = 0usize;
+    let mut has_ac = false;
+    let eob = tables.eob_index as usize;
+    let ac_info = tables.ac_info;
+    let level_bias = tables.level_bias;
+    let level_shift = tables.level_shift;
+    let index_bits = tables.index_bits;
+    loop {
+        let index = vlcs.ac.decode(bits)? as usize;
+        if index == eob {
+            break;
+        }
+        has_ac = true;
+        let info_offset = index * 2;
+        let mut level = i32::from(
+            *ac_info
+                .get(info_offset)
+                .ok_or_else(|| DnxError::new("DNx AC symbol is out of range"))?,
+        );
+        let flags = *ac_info
+            .get(info_offset + 1)
+            .ok_or_else(|| DnxError::new("DNx AC flags are out of range"))?;
+        let negative = bits.read(1)? != 0;
+        if flags & 1 != 0 {
+            level += (bits.read(index_bits)? as i32) << 7;
+        }
+        if flags & 2 != 0 {
+            i = i
+                .checked_add(vlcs.run.decode(bits)? as usize)
+                .ok_or_else(|| DnxError::new("DNx AC run overflow"))?;
+        }
+        i += 1;
+        if i > 63 {
+            return Err(DnxError::new("DNx AC run exceeds its 8x8 block"));
+        }
+        let sc = scale[i];
+        level = level * sc + (sc >> 1);
+        if level_bias < 32 || i32::from(weight[i]) != level_bias {
+            level += level_bias;
+        }
+        level >>= level_shift;
+        if negative {
+            level = -level;
+        }
+        block[ZIGZAG[i]] = level as i16;
+    }
+    Ok(!has_ac)
 }
 
 #[derive(Clone)]
@@ -816,7 +1023,7 @@ struct Vlc {
 }
 
 /// The longest prefix the lookup table covers.
-const VLC_LOOKUP_BITS: u8 = 10;
+const VLC_LOOKUP_BITS: u8 = 11;
 
 #[derive(Clone, Copy)]
 enum VlcLookup {
@@ -958,108 +1165,179 @@ impl Vlc {
     }
 }
 
+/// Register-resident 64-bit MSB bit-buffer (zero `unsafe`).
 struct BitReader<'a> {
     data: &'a [u8],
+    byte_pos: usize,
+    cache: u64,
+    left: u32,
+    total_bits: usize,
     bit: usize,
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     fn new(data: &'a [u8]) -> Self {
-        Self { data, bit: 0 }
+        let mut r = Self {
+            data,
+            byte_pos: 0,
+            cache: 0,
+            left: 0,
+            total_bits: data.len() * 8,
+            bit: 0,
+        };
+        r.refill();
+        r
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.left <= 32 {
+            if let Some(chunk) = self.data.get(self.byte_pos..self.byte_pos + 4) {
+                let w = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                self.cache |= u64::from(w) << (32 - self.left);
+                self.left += 32;
+                self.byte_pos += 4;
+            } else {
+                while self.left <= 56 && self.byte_pos < self.data.len() {
+                    self.cache |= u64::from(self.data[self.byte_pos]) << (56 - self.left);
+                    self.left += 8;
+                    self.byte_pos += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
     fn read(&mut self, count: usize) -> Result<u32, DnxError> {
         if count > 32
             || self
                 .bit
                 .checked_add(count)
-                .is_none_or(|end| end > self.data.len() * 8)
+                .is_none_or(|end| end > self.total_bits)
         {
             return Err(DnxError::new("DNx row bitstream is truncated"));
         }
         if count == 0 {
             return Ok(0);
         }
-        let value = self.peek(count as u8);
+        self.refill();
+        let val = (self.cache >> (64 - count)) as u32;
+        self.cache <<= count;
+        self.left = self.left.saturating_sub(count as u32);
         self.bit += count;
-        Ok(value)
+        Ok(val)
     }
 
+    #[inline(always)]
     fn remaining(&self) -> usize {
-        (self.data.len() * 8).saturating_sub(self.bit)
+        self.total_bits.saturating_sub(self.bit)
     }
 
+    #[inline(always)]
     fn skip(&mut self, count: usize) {
+        self.refill();
+        if count >= 64 {
+            self.cache = 0;
+            self.left = 0;
+        } else {
+            self.cache <<= count;
+            self.left = self.left.saturating_sub(count as u32);
+        }
         self.bit += count;
     }
 
-    /// The next `count` bits, 1 to 32, most significant first, with zero
-    /// bits after the end of the data.
-    fn peek(&self, count: u8) -> u32 {
-        let byte = self.bit / 8;
-        let word = match self.data.get(byte..byte + 8) {
-            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap()),
-            None => {
-                let mut word = 0u64;
-                for index in 0..8 {
-                    word =
-                        (word << 8) | u64::from(self.data.get(byte + index).copied().unwrap_or(0));
-                }
-                word
-            }
-        };
-        ((word << (self.bit % 8)) >> (64 - u32::from(count))) as u32
+    /// The next `count` bits, 1 to 32, most significant first, zero-padded at EOF.
+    #[inline(always)]
+    fn peek(&mut self, count: u8) -> u32 {
+        self.refill();
+        (self.cache >> (64 - u32::from(count))) as u32
     }
 }
 
-fn put_block(
-    plane: &mut DnxPlane,
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn put_block_slice(
+    samples: &mut [u16],
+    width: usize,
+    height: usize,
+    stride: usize,
     x: usize,
     y: usize,
     block: &mut [i16; 64],
+    dc_only: bool,
     bit_depth: u8,
     row_step: usize,
 ) {
-    idct(block, bit_depth);
     let maximum = (1i16 << bit_depth) - 1;
-    let width = plane.width as usize;
-    let height = plane.height as usize;
-    for row in 0..8 {
-        let output_row = y + row * row_step;
-        if output_row >= height {
-            break;
+    let interior = x + 8 <= width && y + 7 * row_step < height;
+
+    if dc_only {
+        let p = IdctParameters::for_depth(bit_depth);
+        let row_dc: i32 = if p.dc_shift >= 0 {
+            i32::from(block[0]).wrapping_shl(p.dc_shift as u32) as i16 as i32
+        } else {
+            let s = p.dc_shift.unsigned_abs() as u32;
+            ((i32::from(block[0]) + (1 << (s - 1))) >> s) as i16 as i32
+        };
+        let w4 = p.weights[3];
+        let bias = (1i32 << (p.column_shift - 1)) / w4;
+        let col_val = (w4.wrapping_mul(row_dc.wrapping_add(bias))) >> p.column_shift;
+        let clamped = (col_val as i16).clamp(0, maximum) as u16;
+        if interior && row_step == 1 {
+            for row in 0..8 {
+                let base = (y + row) * stride + x;
+                samples[base..base + 8].fill(clamped);
+            }
+        } else {
+            for row in 0..8 {
+                let output_row = y + row * row_step;
+                if output_row >= height {
+                    break;
+                }
+                let max_c = 8.min(width.saturating_sub(x));
+                let base = output_row * stride + x;
+                samples[base..base + max_c].fill(clamped);
+            }
         }
-        for column in 0..8 {
-            if x + column >= width {
+        return;
+    }
+
+    idct_fast(block, bit_depth);
+    if interior && row_step == 1 {
+        for row in 0..8 {
+            let base = (y + row) * stride + x;
+            let dst = &mut samples[base..base + 8];
+            let src = &block[row * 8..row * 8 + 8];
+            for col in 0..8 {
+                dst[col] = src[col].clamp(0, maximum) as u16;
+            }
+        }
+    } else {
+        for row in 0..8 {
+            let output_row = y + row * row_step;
+            if output_row >= height {
                 break;
             }
-            plane.samples[output_row * plane.stride + x + column] =
-                block[row * 8 + column].clamp(0, maximum) as u16;
+            let max_c = 8.min(width.saturating_sub(x));
+            let base = output_row * stride + x;
+            for col in 0..max_c {
+                samples[base + col] = block[row * 8 + col].clamp(0, maximum) as u16;
+            }
         }
-    }
-}
-
-// FFmpeg's scalar simple IDCT, translated to fixed-width Rust. Keeping
-// the integer transform makes native and WASM output byte-identical.
-fn idct(block: &mut [i16; 64], bit_depth: u8) {
-    let parameters = IdctParameters::for_depth(bit_depth);
-    for row in 0..8 {
-        idct_row(&mut block[row * 8..row * 8 + 8], parameters);
-    }
-    for column in 0..8 {
-        idct_column(block, column, parameters);
     }
 }
 
 #[derive(Clone, Copy)]
 struct IdctParameters {
-    weights: [i64; 7],
-    row_shift: i64,
-    column_shift: i64,
+    weights: [i32; 7],
+    row_shift: u32,
+    column_shift: u32,
     dc_shift: i8,
 }
 
 impl IdctParameters {
+    #[inline(always)]
     fn for_depth(bit_depth: u8) -> Self {
         match bit_depth {
             8 => Self {
@@ -1085,87 +1363,153 @@ impl IdctParameters {
     }
 }
 
-fn idct_row(row: &mut [i16], parameters: IdctParameters) {
-    let [w1, w2, w3, w4, w5, w6, w7] = parameters.weights;
-    let shift = parameters.row_shift;
-    if row[1..].iter().all(|value| *value == 0) {
-        let value = if parameters.dc_shift >= 0 {
-            i32::from(row[0]) * (1 << parameters.dc_shift)
-        } else {
-            let shift = u32::from(parameters.dc_shift.unsigned_abs());
-            (i32::from(row[0]) + (1 << (shift - 1))) >> shift
-        };
-        row.fill(value as i16);
-        return;
-    }
-    let mut a0 = w4 * i64::from(row[0]) + (1 << (shift - 1));
-    let mut a1 = a0;
-    let mut a2 = a0;
-    let mut a3 = a0;
-    a0 += w2 * i64::from(row[2]);
-    a1 += w6 * i64::from(row[2]);
-    a2 -= w6 * i64::from(row[2]);
-    a3 -= w2 * i64::from(row[2]);
-    let mut b0 = w1 * i64::from(row[1]) + w3 * i64::from(row[3]);
-    let mut b1 = w3 * i64::from(row[1]) - w7 * i64::from(row[3]);
-    let mut b2 = w5 * i64::from(row[1]) - w1 * i64::from(row[3]);
-    let mut b3 = w7 * i64::from(row[1]) - w5 * i64::from(row[3]);
-    a0 += w4 * i64::from(row[4]) + w6 * i64::from(row[6]);
-    a1 -= w4 * i64::from(row[4]) + w2 * i64::from(row[6]);
-    a2 += -w4 * i64::from(row[4]) + w2 * i64::from(row[6]);
-    a3 += w4 * i64::from(row[4]) - w6 * i64::from(row[6]);
-    b0 += w5 * i64::from(row[5]) + w7 * i64::from(row[7]);
-    b1 -= w1 * i64::from(row[5]) + w5 * i64::from(row[7]);
-    b2 += w7 * i64::from(row[5]) + w3 * i64::from(row[7]);
-    b3 += w3 * i64::from(row[5]) - w1 * i64::from(row[7]);
-    let values = [
-        a0 + b0,
-        a1 + b1,
-        a2 + b2,
-        a3 + b3,
-        a3 - b3,
-        a2 - b2,
-        a1 - b1,
-        a0 - b0,
-    ];
-    for (target, value) in row.iter_mut().zip(values) {
-        *target = wrapping_shift(value, shift) as i16;
-    }
-}
+/// Bit-exact 8x8 simple IDCT using wrapping 32-bit arithmetic with 8-wide
+/// vectorized column pass (LLVM auto-vectorizes to NEON / AVX2 with zero unsafe).
+#[inline]
+fn idct_fast(block: &mut [i16; 64], bit_depth: u8) {
+    let p = IdctParameters::for_depth(bit_depth);
+    let [w1, w2, w3, w4, w5, w6, w7] = p.weights;
+    let rshift = p.row_shift;
+    let rbias = 1i32 << (rshift - 1);
 
-fn idct_column(block: &mut [i16; 64], column: usize, parameters: IdctParameters) {
-    let [w1, w2, w3, w4, w5, w6, w7] = parameters.weights;
-    let shift = parameters.column_shift;
-    let get = |row: usize| i64::from(block[row * 8 + column]);
-    let mut a0 = w4 * (get(0) + ((1 << (shift - 1)) / w4));
-    let mut a1 = a0;
-    let mut a2 = a0;
-    let mut a3 = a0;
-    a0 += w2 * get(2) + w4 * get(4) + w6 * get(6);
-    a1 += w6 * get(2) - w4 * get(4) - w2 * get(6);
-    a2 += -w6 * get(2) - w4 * get(4) + w2 * get(6);
-    a3 += -w2 * get(2) + w4 * get(4) - w6 * get(6);
-    let b0 = w1 * get(1) + w3 * get(3) + w5 * get(5) + w7 * get(7);
-    let b1 = w3 * get(1) - w7 * get(3) - w1 * get(5) - w5 * get(7);
-    let b2 = w5 * get(1) - w1 * get(3) + w7 * get(5) + w3 * get(7);
-    let b3 = w7 * get(1) - w5 * get(3) + w3 * get(5) - w1 * get(7);
-    let values = [
-        a0 + b0,
-        a1 + b1,
-        a2 + b2,
-        a3 + b3,
-        a3 - b3,
-        a2 - b2,
-        a1 - b1,
-        a0 - b0,
-    ];
-    for (row, value) in values.into_iter().enumerate() {
-        block[row * 8 + column] = wrapping_shift(value, shift) as i16;
-    }
-}
+    // Pass 1: 8 rows
+    for row in 0..8 {
+        let base = row * 8;
+        let r0 = i32::from(block[base]);
+        let r1 = i32::from(block[base + 1]);
+        let r2 = i32::from(block[base + 2]);
+        let r3 = i32::from(block[base + 3]);
+        let r4 = i32::from(block[base + 4]);
+        let r5 = i32::from(block[base + 5]);
+        let r6 = i32::from(block[base + 6]);
+        let r7 = i32::from(block[base + 7]);
 
-fn wrapping_shift(value: i64, shift: i64) -> i32 {
-    (value as u32 as i32) >> shift
+        if (r1 | r2 | r3 | r4 | r5 | r6 | r7) == 0 {
+            let v = if p.dc_shift >= 0 {
+                r0.wrapping_shl(p.dc_shift as u32) as i16
+            } else {
+                let s = p.dc_shift.unsigned_abs() as u32;
+                ((r0 + (1 << (s - 1))) >> s) as i16
+            };
+            block[base..base + 8].fill(v);
+            continue;
+        }
+
+        let mut a0 = w4.wrapping_mul(r0).wrapping_add(rbias);
+        let mut a1 = a0;
+        let mut a2 = a0;
+        let mut a3 = a0;
+        a0 = a0
+            .wrapping_add(w2.wrapping_mul(r2))
+            .wrapping_add(w4.wrapping_mul(r4))
+            .wrapping_add(w6.wrapping_mul(r6));
+        a1 = a1
+            .wrapping_add(w6.wrapping_mul(r2))
+            .wrapping_sub(w4.wrapping_mul(r4))
+            .wrapping_sub(w2.wrapping_mul(r6));
+        a2 = a2
+            .wrapping_sub(w6.wrapping_mul(r2))
+            .wrapping_sub(w4.wrapping_mul(r4))
+            .wrapping_add(w2.wrapping_mul(r6));
+        a3 = a3
+            .wrapping_sub(w2.wrapping_mul(r2))
+            .wrapping_add(w4.wrapping_mul(r4))
+            .wrapping_sub(w6.wrapping_mul(r6));
+
+        let b0 = w1
+            .wrapping_mul(r1)
+            .wrapping_add(w3.wrapping_mul(r3))
+            .wrapping_add(w5.wrapping_mul(r5))
+            .wrapping_add(w7.wrapping_mul(r7));
+        let b1 = w3
+            .wrapping_mul(r1)
+            .wrapping_sub(w7.wrapping_mul(r3))
+            .wrapping_sub(w1.wrapping_mul(r5))
+            .wrapping_sub(w5.wrapping_mul(r7));
+        let b2 = w5
+            .wrapping_mul(r1)
+            .wrapping_sub(w1.wrapping_mul(r3))
+            .wrapping_add(w7.wrapping_mul(r5))
+            .wrapping_add(w3.wrapping_mul(r7));
+        let b3 = w7
+            .wrapping_mul(r1)
+            .wrapping_sub(w5.wrapping_mul(r3))
+            .wrapping_add(w3.wrapping_mul(r5))
+            .wrapping_sub(w1.wrapping_mul(r7));
+
+        block[base] = (a0.wrapping_add(b0) >> rshift) as i16;
+        block[base + 1] = (a1.wrapping_add(b1) >> rshift) as i16;
+        block[base + 2] = (a2.wrapping_add(b2) >> rshift) as i16;
+        block[base + 3] = (a3.wrapping_add(b3) >> rshift) as i16;
+        block[base + 4] = (a3.wrapping_sub(b3) >> rshift) as i16;
+        block[base + 5] = (a2.wrapping_sub(b2) >> rshift) as i16;
+        block[base + 6] = (a1.wrapping_sub(b1) >> rshift) as i16;
+        block[base + 7] = (a0.wrapping_sub(b0) >> rshift) as i16;
+    }
+
+    // Pass 2: all 8 columns in parallel (SIMD-friendly 8-lane i32 arrays).
+    let cshift = p.column_shift;
+    let cbias = (1i32 << (cshift - 1)) / w4;
+    let mut r = [[0i32; 8]; 8];
+    for row in 0..8 {
+        let base = row * 8;
+        for col in 0..8 {
+            r[row][col] = i32::from(block[base + col]);
+        }
+    }
+    let mut out = [[0i16; 8]; 8];
+    for col in 0..8 {
+        let a_base = w4.wrapping_mul(r[0][col].wrapping_add(cbias));
+        let a0 = a_base
+            .wrapping_add(w2.wrapping_mul(r[2][col]))
+            .wrapping_add(w4.wrapping_mul(r[4][col]))
+            .wrapping_add(w6.wrapping_mul(r[6][col]));
+        let a1 = a_base
+            .wrapping_add(w6.wrapping_mul(r[2][col]))
+            .wrapping_sub(w4.wrapping_mul(r[4][col]))
+            .wrapping_sub(w2.wrapping_mul(r[6][col]));
+        let a2 = a_base
+            .wrapping_sub(w6.wrapping_mul(r[2][col]))
+            .wrapping_sub(w4.wrapping_mul(r[4][col]))
+            .wrapping_add(w2.wrapping_mul(r[6][col]));
+        let a3 = a_base
+            .wrapping_sub(w2.wrapping_mul(r[2][col]))
+            .wrapping_add(w4.wrapping_mul(r[4][col]))
+            .wrapping_sub(w6.wrapping_mul(r[6][col]));
+
+        let b0 = w1
+            .wrapping_mul(r[1][col])
+            .wrapping_add(w3.wrapping_mul(r[3][col]))
+            .wrapping_add(w5.wrapping_mul(r[5][col]))
+            .wrapping_add(w7.wrapping_mul(r[7][col]));
+        let b1 = w3
+            .wrapping_mul(r[1][col])
+            .wrapping_sub(w7.wrapping_mul(r[3][col]))
+            .wrapping_sub(w1.wrapping_mul(r[5][col]))
+            .wrapping_sub(w5.wrapping_mul(r[7][col]));
+        let b2 = w5
+            .wrapping_mul(r[1][col])
+            .wrapping_sub(w1.wrapping_mul(r[3][col]))
+            .wrapping_add(w7.wrapping_mul(r[5][col]))
+            .wrapping_add(w3.wrapping_mul(r[7][col]));
+        let b3 = w7
+            .wrapping_mul(r[1][col])
+            .wrapping_sub(w5.wrapping_mul(r[3][col]))
+            .wrapping_add(w3.wrapping_mul(r[5][col]))
+            .wrapping_sub(w1.wrapping_mul(r[7][col]));
+
+        out[0][col] = (a0.wrapping_add(b0) >> cshift) as i16;
+        out[1][col] = (a1.wrapping_add(b1) >> cshift) as i16;
+        out[2][col] = (a2.wrapping_add(b2) >> cshift) as i16;
+        out[3][col] = (a3.wrapping_add(b3) >> cshift) as i16;
+        out[4][col] = (a3.wrapping_sub(b3) >> cshift) as i16;
+        out[5][col] = (a2.wrapping_sub(b2) >> cshift) as i16;
+        out[6][col] = (a1.wrapping_sub(b1) >> cshift) as i16;
+        out[7][col] = (a0.wrapping_sub(b0) >> cshift) as i16;
+    }
+    for row in 0..8 {
+        block[row * 8..row * 8 + 8].copy_from_slice(&out[row]);
+    }
 }
 
 fn read_u16(data: &[u8], offset: usize) -> Result<u16, DnxError> {
@@ -1362,7 +1706,7 @@ mod tests {
 
         assert_eq!(
             frame_hash(&frame),
-            "32c0a789031d1f47b9e16c252acda863510fb71b1c1105b9a895da932448a154"
+            "a96c7dd8810b1fcd074b28a99f5252f7cb6e8f21b2fdce2d1e855dc2a73b00aa"
         );
     }
 
@@ -1398,7 +1742,7 @@ mod tests {
         assert_eq!(frame.color_model, DnxColorModel::Ycbcr);
         assert_eq!(
             frame_hash(&frame),
-            "f2e3808a55a04abb6728f7a9a139071f05e967c166f3a013dc390617642831c3"
+            "13142e4b9bc9ad69220d56fb92d3f53dfe1388c7cc711a88f68b38ecc2eff0bf"
         );
     }
 

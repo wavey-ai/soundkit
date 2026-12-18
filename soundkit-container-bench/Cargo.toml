@@ -6,4 +6,9 @@ publish = false
 
 [dependencies]
 soundkit-audio-demux = { path = "../soundkit-audio-demux", version = "0.14.0" }
+soundkit-dnx = { path = "../soundkit-dnx", version = "0.14.0" }
+soundkit-gif = { path = "../soundkit-gif", version = "0.14.0" }
+soundkit-image-ops = { path = "../soundkit-image-ops", version = "0.14.0", default-features = false, features = ["yuv-scale"] }
 soundkit-ogg-opus = { path = "../soundkit-ogg-opus", version = "0.14.0", default-features = false }
+soundkit-prores = { path = "../soundkit-prores", version = "0.14.0" }
+soundkit-webm = { path = "../soundkit-webm", version = "0.14.0", default-features = false }

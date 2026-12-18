@@ -1,0 +1,9 @@
+[package]
+name = "soundkit-prores"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room, zero-unsafe, multi-threaded Rust Apple ProRes (SMPTE RDD 36) decoder."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]
