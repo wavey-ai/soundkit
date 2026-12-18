@@ -36,14 +36,59 @@ const INTERLACED_SCAN: [u8; 64] = [
 //   bits 4..2 = exp_order  (k_exp)
 //   bits 1..0 = switch_bits
 const FIRST_DC_CB: u8 = 0xB8; // k_rice=5, k_exp=6, switch=0
-const DC_CODEBOOK: [u8; 7] = [0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70];
-const RUN_CODEBOOK: [u8; 16] = [
-    0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29,
-    0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x4C,
-];
-const LEV_CODEBOOK: [u8; 10] = [
-    0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C,
-];
+const UNIQUE_CODEBOOKS: [u8; 9] = [0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C, 0x4D, 0x70];
+const DC_CB_IDX: [usize; 7] = [0, 4, 4, 7, 7, 8, 8];
+const RUN_CB_IDX: [usize; 16] = [2, 2, 1, 1, 0, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 6];
+const LEV_CB_IDX: [usize; 10] = [0, 3, 1, 2, 0, 4, 4, 4, 4, 6];
+
+/// Compile-time 9 x 256 Golomb-Rice / Exp-Golomb prefix LUT (4.5 KiB, 100% L1D-resident).
+/// Entry format: `((value as u16) << 4) | (bits_consumed as u16)` when `bits_consumed <= 8`,
+/// or `0` to fall back to the general bit-reader slow path.
+const CODEBOOK_LUT: [[u16; 256]; 9] = build_codebook_luts();
+
+const fn build_codebook_luts() -> [[u16; 256]; 9] {
+    let mut table = [[0u16; 256]; 9];
+    let mut ci = 0usize;
+    while ci < 9 {
+        let cb = UNIQUE_CODEBOOKS[ci];
+        let rice_order = (cb >> 5) as u32;
+        let exp_order = ((cb >> 2) & 7) as u32;
+        let switch_bits = (cb & 3) as u32;
+        let mut p = 1u32; // p == 0 has 8 leading zeros -> always slow path (0)
+        while p < 256 {
+            let q = (p as u8).leading_zeros();
+            let skip = q + 1;
+            if q <= switch_bits {
+                let total = skip + rice_order;
+                if total <= 8 {
+                    let rem = if rice_order == 0 {
+                        0
+                    } else {
+                        ((p << skip) & 0xFF) >> (8 - rice_order)
+                    };
+                    let val = (q << rice_order) + rem;
+                    table[ci][p as usize] = ((val as u16) << 4) | (total as u16);
+                }
+            } else {
+                let exp_bits = q - switch_bits - 1 + exp_order;
+                let total = skip + exp_bits;
+                if total <= 8 {
+                    let rem = if exp_bits == 0 {
+                        0
+                    } else {
+                        ((p << skip) & 0xFF) >> (8 - exp_bits)
+                    };
+                    let val = ((1u32 << exp_bits) + rem) - (1u32 << exp_order)
+                        + ((switch_bits + 1) << rice_order);
+                    table[ci][p as usize] = ((val as u16) << 4) | (total as u16);
+                }
+            }
+            p += 1;
+        }
+        ci += 1;
+    }
+    table
+}
 
 /// Chroma subsampling layout of a decoded ProRes frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,8 +800,8 @@ fn decode_slice_plane(
             }
             break;
         }
-        let cb = DC_CODEBOOK[(prev_code.min(6)) as usize];
-        let Some(code) = gb.read_codeword(cb) else {
+        let cb_idx = DC_CB_IDX[(prev_code.min(6)) as usize];
+        let Some(code) = gb.read_codeword_lut(cb_idx) else {
             for rest in b_idx..blocks_per_slice {
                 blocks[rest][0] = 0;
             }
@@ -784,7 +829,7 @@ fn decode_slice_plane(
     let mut pos = blocks_per_slice - 1;
 
     while gb.bits_left() > 0 {
-        let Some(r) = gb.read_codeword(RUN_CODEBOOK[(run.min(15)) as usize]) else {
+        let Some(r) = gb.read_codeword_lut(RUN_CB_IDX[(run.min(15)) as usize]) else {
             break;
         };
         pos = pos.saturating_add(r as usize + 1);
@@ -793,7 +838,7 @@ fn decode_slice_plane(
         }
         run = r;
 
-        let Some(l) = gb.read_codeword(LEV_CODEBOOK[(level_state.min(9)) as usize]) else {
+        let Some(l) = gb.read_codeword_lut(LEV_CB_IDX[(level_state.min(9)) as usize]) else {
             break;
         };
         let abs_lvl = l + 1;
@@ -1242,6 +1287,27 @@ impl<'a> ProResBitReader<'a> {
         val
     }
 
+    /// Fast L1D 8-bit prefix LUT decode for SMPTE RDD 36 hybrid Rice / Exp-Golomb codebooks.
+    #[inline(always)]
+    fn read_codeword_lut(&mut self, cb_idx: usize) -> Option<u32> {
+        if self.left < 32 {
+            self.refill();
+        }
+        let avail = self.total_bits - self.bits_consumed;
+        if avail <= 0 {
+            return None;
+        }
+        let entry = CODEBOOK_LUT[cb_idx][(self.cache >> 56) as usize];
+        let n = u32::from(entry & 0xF);
+        if n != 0 && (n as isize) <= avail {
+            self.cache <<= n;
+            self.left = self.left.saturating_sub(n);
+            self.bits_consumed += n as isize;
+            return Some(u32::from(entry >> 4));
+        }
+        self.read_codeword_slow(UNIQUE_CODEBOOKS[cb_idx], avail)
+    }
+
     /// Decode one SMPTE RDD 36 hybrid Rice / Exp-Golomb codeword.
     /// Returns `None` if only trailing zero padding bits remain in the slice.
     #[inline(always)]
@@ -1249,10 +1315,15 @@ impl<'a> ProResBitReader<'a> {
         if self.left < 32 {
             self.refill();
         }
-        let avail = self.bits_left();
+        let avail = self.total_bits - self.bits_consumed;
         if avail <= 0 {
             return None;
         }
+        self.read_codeword_slow(codebook, avail)
+    }
+
+    #[inline(always)]
+    fn read_codeword_slow(&mut self, codebook: u8, avail: isize) -> Option<u32> {
         let rice_order = u32::from(codebook >> 5);
         let exp_order = u32::from((codebook >> 2) & 7);
         let switch_bits = u32::from(codebook & 3);
@@ -1270,8 +1341,6 @@ impl<'a> ProResBitReader<'a> {
                 self.cache <<= skip;
                 0
             } else {
-                // `self.left >= 32` on entry (or at EOF), and `skip + rice_order <= 11`,
-                // so no second refill is ever needed on the common Rice path!
                 let v = ((self.cache << skip) >> (64 - rice_order)) as u32;
                 self.cache <<= total;
                 v
