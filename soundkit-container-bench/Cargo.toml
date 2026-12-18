@@ -11,5 +11,6 @@ soundkit-gif = { path = "../soundkit-gif", version = "0.14.0" }
 soundkit-image-ops = { path = "../soundkit-image-ops", version = "0.14.0", default-features = false, features = ["yuv-scale"] }
 soundkit-ogg-opus = { path = "../soundkit-ogg-opus", version = "0.14.0", default-features = false }
 soundkit-prores = { path = "../soundkit-prores", version = "0.14.0" }
-soundkit-video = { path = "../soundkit-video", version = "0.14.0" }
+soundkit-video = { path = "../soundkit-video", version = "0.14.0", features = ["av1"] }
+soundkit-video-hw = { path = "../soundkit-video-hw", version = "0.14.0" }
 soundkit-webm = { path = "../soundkit-webm", version = "0.14.0", default-features = false }

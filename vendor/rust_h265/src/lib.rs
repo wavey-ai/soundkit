@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure Rust H.265 / HEVC video decoder.
 //!
 //! Decodes Main and Main 10 profile (8-bit and 10-bit 4:2:0) HEVC bitstreams

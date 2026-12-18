@@ -2,7 +2,7 @@
 
 use std::ffi::{c_int, c_uint};
 use std::ops::Add;
-use std::{cmp, iter, mem, slice};
+use std::{cmp, mem, slice};
 
 use bitflags::bitflags;
 use crate::ctypes::ptrdiff_t;
@@ -402,43 +402,72 @@ fn wiener_rust<BD: BitDepth>(
     let filter = &params.filter;
     let bitdepth = bd.bitdepth().as_::<c_int>();
     let round_bits_h = 3 + (bitdepth == 12) as c_int * 2;
-    let rounding_off_h = 1 << round_bits_h - 1;
-    let clip_limit = 1 << bitdepth + 1 + 7 - round_bits_h;
-    for (tmp, hor) in tmp
+    let rounding_off_h = 1 << (round_bits_h - 1);
+    let clip_limit_max = (1 << (bitdepth + 1 + 7 - round_bits_h)) - 1;
+    let fh0 = filter[0][0] as c_int;
+    let fh1 = filter[0][1] as c_int;
+    let fh2 = filter[0][2] as c_int;
+    let fh3 = filter[0][3] as c_int + if BD::BPC == BPC::BPC8 { 128 } else { 0 };
+    let fh4 = filter[0][4] as c_int;
+    let fh5 = filter[0][5] as c_int;
+    let fh6 = filter[0][6] as c_int;
+    let h_bias = (1 << (bitdepth + 6)) + rounding_off_h;
+
+    for (tmp_row, hor_row) in tmp
         .chunks_exact(REST_UNIT_STRIDE)
         .zip(hor.chunks_exact_mut(REST_UNIT_STRIDE))
         .take(h + 6)
     {
+        let t = &tmp_row[..w + 6];
+        let o = &mut hor_row[..w];
         for i in 0..w {
-            let mut sum = 1 << bitdepth + 6;
-
-            if BD::BPC == BPC::BPC8 {
-                sum += tmp[i + 3].to::<i32>() * 128;
-            }
-
-            for (&tmp, &filter) in iter::zip(&tmp[i..i + 7], &filter[0][..7]) {
-                sum += tmp.to::<i32>() * filter as c_int;
-            }
-
-            hor[i] = iclip(sum + rounding_off_h >> round_bits_h, 0, clip_limit - 1) as u16;
+            let sum = h_bias
+                + t[i].to::<i32>() * fh0
+                + t[i + 1].to::<i32>() * fh1
+                + t[i + 2].to::<i32>() * fh2
+                + t[i + 3].to::<i32>() * fh3
+                + t[i + 4].to::<i32>() * fh4
+                + t[i + 5].to::<i32>() * fh5
+                + t[i + 6].to::<i32>() * fh6;
+            o[i] = iclip(sum >> round_bits_h, 0, clip_limit_max) as u16;
         }
     }
 
     let round_bits_v = 11 - (bitdepth == 12) as c_int * 2;
-    let rounding_off_v = 1 << round_bits_v - 1;
-    let round_offset = 1 << bitdepth + (round_bits_v - 1);
+    let rounding_off_v = 1 << (round_bits_v - 1);
+    let round_offset = 1 << (bitdepth + (round_bits_v - 1));
+    let v_bias = rounding_off_v - round_offset;
+    let fv0 = filter[1][0] as c_int;
+    let fv1 = filter[1][1] as c_int;
+    let fv2 = filter[1][2] as c_int;
+    let fv3 = filter[1][3] as c_int;
+    let fv4 = filter[1][4] as c_int;
+    let fv5 = filter[1][5] as c_int;
+    let fv6 = filter[1][6] as c_int;
+    let max_px = bd.into_c();
+    let p_stride = p.pixel_stride::<BD>();
+
     for j in 0..h {
+        let base = j * REST_UNIT_STRIDE;
+        let h0 = &hor[base..base + w];
+        let h1 = &hor[base + REST_UNIT_STRIDE..base + REST_UNIT_STRIDE + w];
+        let h2 = &hor[base + 2 * REST_UNIT_STRIDE..base + 2 * REST_UNIT_STRIDE + w];
+        let h3 = &hor[base + 3 * REST_UNIT_STRIDE..base + 3 * REST_UNIT_STRIDE + w];
+        let h4 = &hor[base + 4 * REST_UNIT_STRIDE..base + 4 * REST_UNIT_STRIDE + w];
+        let h5 = &hor[base + 5 * REST_UNIT_STRIDE..base + 5 * REST_UNIT_STRIDE + w];
+        let h6 = &hor[base + 6 * REST_UNIT_STRIDE..base + 6 * REST_UNIT_STRIDE + w];
+        let dst_row = &mut *(p + (j as isize * p_stride)).slice_mut::<BD>(w);
+        let dst_row = &mut dst_row[..w];
         for i in 0..w {
-            let mut sum = -round_offset;
-            let z = &hor[j * REST_UNIT_STRIDE + i..(j + 7) * REST_UNIT_STRIDE];
-
-            for k in 0..7 {
-                sum += z[k * REST_UNIT_STRIDE] as c_int * filter[1][k] as c_int;
-            }
-
-            let p = p + (j as isize * p.pixel_stride::<BD>()) + i;
-            *p.index_mut::<BD>() =
-                iclip(sum + rounding_off_v >> round_bits_v, 0, bd.into_c()).as_();
+            let sum = v_bias
+                + h0[i] as c_int * fv0
+                + h1[i] as c_int * fv1
+                + h2[i] as c_int * fv2
+                + h3[i] as c_int * fv3
+                + h4[i] as c_int * fv4
+                + h5[i] as c_int * fv5
+                + h6[i] as c_int * fv6;
+            dst_row[i] = iclip(sum >> round_bits_v, 0, max_px).as_();
         }
     }
 }

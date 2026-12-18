@@ -407,6 +407,17 @@ pub fn deblock_picture<P: Pixel>(
     pps: &Pps,
     sh: &SliceHeader,
 ) {
+    deblock_picture_mt(state, sps, pps, sh, 1);
+}
+
+/// Multi-threaded deblocking filter across disjoint horizontal row bands.
+pub fn deblock_picture_mt<P: Pixel>(
+    state: &mut PictureState<P>,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    threads: usize,
+) {
     let pic_w = state.width as usize;
     let pic_h = state.height as usize;
     let stride_y = state.y_stride;
@@ -417,38 +428,116 @@ pub fn deblock_picture<P: Pixel>(
     let bit_depth_chroma = sps.bit_depth_chroma;
 
     // ---- Luma vertical edges ----
-    let mut y = 0usize;
-    while y < pic_h {
-        let mut x = 8usize;
-        while x < pic_w {
-            if skip_vertical_slice_boundary(state, x, y) {
+    // Each 8-row horizontal band is completely independent for vertical-edge filtering.
+    let threads = threads.max(1);
+    if threads > 1 && pic_h >= 64 {
+        let row_blocks = pic_h.div_ceil(8);
+        let blocks_per_band = row_blocks.div_ceil(threads).max(4);
+        let rows_per_band = blocks_per_band * 8;
+        let tab_slice_addr_rs = &state.tab_slice_addr_rs;
+        let filter_slice_edges = &state.filter_slice_edges;
+        let bs_vertical = &state.bs_vertical;
+        let tab_qp_y = &state.tab_qp_y;
+        let log2_ctb = state.log2_ctb_size;
+        let log2_min_cb = state.log2_min_cb_size;
+        let min_cb_w = state.min_cb_width;
+        let pic_w_ctbs = (state.width as usize).div_ceil(1usize << log2_ctb);
+        let pic_h_total = state.height as usize;
+
+        std::thread::scope(|s| {
+            for (band_idx, band) in state
+                .y_plane
+                .chunks_mut(rows_per_band * stride_y)
+                .enumerate()
+            {
+                let y_start = band_idx * rows_per_band;
+                if y_start >= pic_h {
+                    break;
+                }
+                let y_end = (y_start + rows_per_band).min(pic_h);
+                s.spawn(move || {
+                    let mut y = y_start;
+                    while y < y_end {
+                        let local_y = y - y_start;
+                        let mut x = 8usize;
+                        while x < pic_w {
+                            let skip = if x & ((1usize << log2_ctb) - 1) == 0 && x > 0 {
+                                let rx = x >> log2_ctb;
+                                let ry = y >> log2_ctb;
+                                let rs_a = ry * pic_w_ctbs + rx;
+                                let rs_b = ry * pic_w_ctbs + (rx - 1);
+                                tab_slice_addr_rs[rs_a] != tab_slice_addr_rs[rs_b]
+                                    && (!filter_slice_edges[rs_a] || !filter_slice_edges[rs_b])
+                            } else {
+                                false
+                            };
+                            if !skip {
+                                let bs0 = read_bs(bs_vertical, pic_w, x, y);
+                                let bs1 = read_bs(bs_vertical, pic_w, x, y + 4);
+                                if bs0 != 0 || bs1 != 0 {
+                                    let cy = (y.min(pic_h_total - 1)) >> log2_min_cb;
+                                    let cx_l = (x - 1) >> log2_min_cb;
+                                    let cx_r = x >> log2_min_cb;
+                                    let qp_avg = (tab_qp_y[cy * min_cb_w + cx_l] as i32
+                                        + tab_qp_y[cy * min_cb_w + cx_r] as i32
+                                        + 1)
+                                        >> 1;
+                                    let pix_base = local_y * stride_y + x;
+                                    filter_luma_edge::<P>(
+                                        band,
+                                        pix_base,
+                                        1,
+                                        stride_y as isize,
+                                        qp_avg,
+                                        bs0,
+                                        bs1,
+                                        beta_offset,
+                                        tc_offset,
+                                        bit_depth_luma,
+                                    );
+                                }
+                            }
+                            x += 8;
+                        }
+                        y += 8;
+                    }
+                });
+            }
+        });
+    } else {
+        let mut y = 0usize;
+        while y < pic_h {
+            let mut x = 8usize;
+            while x < pic_w {
+                if skip_vertical_slice_boundary(state, x, y) {
+                    x += 8;
+                    continue;
+                }
+                let bs0 = read_bs(&state.bs_vertical, pic_w, x, y);
+                let bs1 = read_bs(&state.bs_vertical, pic_w, x, y + 4);
+                if bs0 != 0 || bs1 != 0 {
+                    let qp_avg = (get_qp_y(state, x as i32 - 1, y as i32)
+                        + get_qp_y(state, x as i32, y as i32)
+                        + 1)
+                        >> 1;
+                    let pix_base = y * stride_y + x;
+                    filter_luma_edge::<P>(
+                        &mut state.y_plane,
+                        pix_base,
+                        1,
+                        stride_y as isize,
+                        qp_avg,
+                        bs0,
+                        bs1,
+                        beta_offset,
+                        tc_offset,
+                        bit_depth_luma,
+                    );
+                }
                 x += 8;
-                continue;
             }
-            let bs0 = read_bs(&state.bs_vertical, pic_w, x, y);
-            let bs1 = read_bs(&state.bs_vertical, pic_w, x, y + 4);
-            if bs0 != 0 || bs1 != 0 {
-                let qp_avg = (get_qp_y(state, x as i32 - 1, y as i32)
-                    + get_qp_y(state, x as i32, y as i32)
-                    + 1)
-                    >> 1;
-                let pix_base = y * stride_y + x;
-                filter_luma_edge::<P>(
-                    &mut state.y_plane,
-                    pix_base,
-                    1,
-                    stride_y as isize,
-                    qp_avg,
-                    bs0,
-                    bs1,
-                    beta_offset,
-                    tc_offset,
-                    bit_depth_luma,
-                );
-            }
-            x += 8;
+            y += 8;
         }
-        y += 8;
     }
 
     // ---- Luma horizontal edges ----

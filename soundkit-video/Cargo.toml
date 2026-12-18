@@ -8,15 +8,17 @@ repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
 # 100% pure-Rust defaults (zero C/asm bindings!).
-default = ["h264", "hevc", "vp9", "prores", "dnx"]
+default = ["h264", "hevc", "vp9", "prores", "dnx", "av2"]
 h264 = ["dep:rusty_h264-common", "dep:rusty_h264-decoder"]
 hevc = ["dep:rust_h265"]
 vp9 = ["dep:vp9dec"]
 av1 = ["dep:rusty_av1d"]
+av2 = []
 prores = ["dep:soundkit-prores"]
 dnx = ["dep:soundkit-dnx"]
 
 [dependencies]
+soundkit-av2 = { path = "../soundkit-av2", version = "0.14.0" }
 rusty_h264-decoder = { path = "../vendor/rusty_h264-decoder", version = "0.10.0", default-features = false, optional = true }
 rusty_h264-common = { version = "0.10.0", default-features = false, optional = true }
 rust_h265 = { git = "https://github.com/wavey-ai/rust_h265.git", version = "0.1.0", branch = "main", optional = true }

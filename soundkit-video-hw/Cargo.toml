@@ -1,0 +1,11 @@
+[package]
+name = "soundkit-video-hw"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "Hardware-accelerated video scrubbing (macOS VideoToolbox and Windows D3D11VA) with safe-Rust FIFO surface pooling and SeekPrerollFilter."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]
+soundkit-audio-demux = { path = "../soundkit-audio-demux", version = "0.14.0" }
+soundkit-video = { path = "../soundkit-video", version = "0.14.0", default-features = false }

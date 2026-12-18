@@ -252,7 +252,7 @@ fn cmp(a: i32, b: i32) -> i32 {
 /// the EO direction are skipped.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)]
-fn sao_edge_filter<P: Pixel>(
+fn sao_edge_filter_offset<P: Pixel>(
     dst: &mut [P],
     src: &[P],
     stride_dst: usize,
@@ -263,6 +263,7 @@ fn sao_edge_filter<P: Pixel>(
     height: usize,
     x0: usize,
     y0: usize,
+    dst_y0: usize,
     pic_w: usize,
     pic_h: usize,
     no_cross_left: bool,
@@ -271,10 +272,7 @@ fn sao_edge_filter<P: Pixel>(
     no_cross_bottom: bool,
     bit_depth: u8,
 ) {
-    // edge_idx maps (1 + cmp(a) + cmp(b)) → category.
-    // FFmpeg uses { 1, 2, 0, 3, 4 } indexed by [2 + diff0 + diff1].
     static EDGE_IDX: [usize; 5] = [1, 2, 0, 3, 4];
-    // Direction offsets for the two neighbors (a and b).
     let (a_dx, a_dy, b_dx, b_dy): (i32, i32, i32, i32) = match eo {
         SAO_EO_HORIZ => (-1, 0, 1, 0),
         SAO_EO_VERT => (0, -1, 0, 1),
@@ -282,10 +280,6 @@ fn sao_edge_filter<P: Pixel>(
         SAO_EO_45D => (1, -1, -1, 1),
         _ => (0, 0, 0, 0),
     };
-
-    // Determine which rows/cols of the CTB to actually process — skip
-    // pixels whose neighbors would lie outside the picture or across a
-    // restricted slice/tile boundary.
     let init_x = if a_dx == -1 || b_dx == -1 {
         if x0 == 0 || no_cross_left { 1 } else { 0 }
     } else {
@@ -314,25 +308,66 @@ fn sao_edge_filter<P: Pixel>(
     } else {
         height
     };
-
     for y in init_y..end_y {
+        let cur_y = y0 + y;
+        let a_y = (cur_y as i32 + a_dy) as usize;
+        let b_y = (cur_y as i32 + b_dy) as usize;
+        let s_cur = &src[cur_y * stride_src..];
+        let s_a = &src[a_y * stride_src..];
+        let s_b = &src[b_y * stride_src..];
+        let d_row = &mut dst[(dst_y0 + y) * stride_dst..];
         for x in init_x..end_x {
             let cur_x = x0 + x;
-            let cur_y = y0 + y;
-            let cur = src[cur_y * stride_src + cur_x].to_i32();
-            let a_x = (cur_x as i32 + a_dx) as usize;
-            let a_y = (cur_y as i32 + a_dy) as usize;
-            let b_x = (cur_x as i32 + b_dx) as usize;
-            let b_y = (cur_y as i32 + b_dy) as usize;
-            let a = src[a_y * stride_src + a_x].to_i32();
-            let b = src[b_y * stride_src + b_x].to_i32();
-            let diff0 = cmp(cur, a);
-            let diff1 = cmp(cur, b);
-            let cat = EDGE_IDX[(2 + diff0 + diff1) as usize];
-            let new_val = cur + offset_val[cat] as i32;
-            dst[cur_y * stride_dst + cur_x] = P::from_i32_clamped(new_val, bit_depth);
+            let cur = s_cur[cur_x].to_i32();
+            let a = s_a[(cur_x as i32 + a_dx) as usize].to_i32();
+            let b = s_b[(cur_x as i32 + b_dx) as usize].to_i32();
+            let cat = EDGE_IDX[(2 + cmp(cur, a) + cmp(cur, b)) as usize];
+            d_row[cur_x] = P::from_i32_clamped(cur + offset_val[cat] as i32, bit_depth);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+fn sao_edge_filter<P: Pixel>(
+    dst: &mut [P],
+    src: &[P],
+    stride_dst: usize,
+    stride_src: usize,
+    offset_val: &[i16; 5],
+    eo: u8,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    pic_w: usize,
+    pic_h: usize,
+    no_cross_left: bool,
+    no_cross_right: bool,
+    no_cross_top: bool,
+    no_cross_bottom: bool,
+    bit_depth: u8,
+) {
+    sao_edge_filter_offset(
+        dst,
+        src,
+        stride_dst,
+        stride_src,
+        offset_val,
+        eo,
+        width,
+        height,
+        x0,
+        y0,
+        y0,
+        pic_w,
+        pic_h,
+        no_cross_left,
+        no_cross_right,
+        no_cross_top,
+        no_cross_bottom,
+        bit_depth,
+    );
 }
 
 /// Check if two adjacent CTBs (by raster address) are in the same slice,
@@ -349,6 +384,16 @@ fn sao_skip_slice_boundary<P: Pixel>(state: &PictureState<P>, rs_a: usize, rs_b:
 /// Apply SAO to the entire reconstructed picture, after deblocking.
 /// Per-CTB SAO parameters must already be in `state.sao_params`.
 pub fn apply_sao_picture<P: Pixel>(state: &mut PictureState<P>, sps: &Sps, sh: &SliceHeader) {
+    apply_sao_picture_mt(state, sps, sh, 1);
+}
+
+/// Multi-threaded SAO application across disjoint CTB row stripes.
+pub fn apply_sao_picture_mt<P: Pixel>(
+    state: &mut PictureState<P>,
+    sps: &Sps,
+    sh: &SliceHeader,
+    threads: usize,
+) {
     if !sh.slice_sao_luma_flag && !sh.slice_sao_chroma_flag {
         return;
     }
@@ -359,11 +404,263 @@ pub fn apply_sao_picture<P: Pixel>(state: &mut PictureState<P>, sps: &Sps, sh: &
     let ctb_size = 1usize << sps.ctb_log2_size_y;
     let pic_w_in_ctbs = pic_w.div_ceil(ctb_size);
     let pic_h_in_ctbs = pic_h.div_ceil(ctb_size);
+    let has_any_sao = state.sao_params.iter().any(|p| {
+        (sh.slice_sao_luma_flag && p.type_idx[0] != SaoType::NotApplied)
+            || (sh.slice_sao_chroma_flag
+                && (p.type_idx[1] != SaoType::NotApplied || p.type_idx[2] != SaoType::NotApplied))
+    });
+    if !has_any_sao {
+        return;
+    }
 
     // Snapshot the deblocked planes for SAO source reads.
-    let y_src = state.y_plane.clone();
-    let u_src = state.u_plane.clone();
-    let v_src = state.v_plane.clone();
+    let y_src = if sh.slice_sao_luma_flag {
+        state.y_plane.clone()
+    } else {
+        Vec::new()
+    };
+    let u_src = if sh.slice_sao_chroma_flag {
+        state.u_plane.clone()
+    } else {
+        Vec::new()
+    };
+    let v_src = if sh.slice_sao_chroma_flag {
+        state.v_plane.clone()
+    } else {
+        Vec::new()
+    };
+
+    let threads = threads.max(1);
+    if threads > 1 && pic_h_in_ctbs >= 2 {
+        let ctb_rows_per_band = pic_h_in_ctbs.div_ceil(threads).max(1);
+        let y_stride = state.y_stride;
+        let uv_stride = state.uv_stride;
+        let sao_params = &state.sao_params;
+        let tab_slice_addr_rs = &state.tab_slice_addr_rs;
+        let filter_slice_edges = &state.filter_slice_edges;
+        let skip_slice = |rs_a: usize, rs_b: usize| -> bool {
+            tab_slice_addr_rs[rs_a] != tab_slice_addr_rs[rs_b]
+                && (!filter_slice_edges[rs_a] || !filter_slice_edges[rs_b])
+        };
+
+        if sh.slice_sao_luma_flag {
+            let y_rows_per_band = ctb_rows_per_band * ctb_size;
+            let y_src_ref = &y_src;
+            let bit_depth_y = sps.bit_depth_luma;
+            std::thread::scope(|s| {
+                for (band_idx, y_band) in state
+                    .y_plane
+                    .chunks_mut(y_rows_per_band * y_stride)
+                    .enumerate()
+                {
+                    let ry_start = band_idx * ctb_rows_per_band;
+                    if ry_start >= pic_h_in_ctbs {
+                        break;
+                    }
+                    let ry_end = (ry_start + ctb_rows_per_band).min(pic_h_in_ctbs);
+                    let band_y0 = ry_start * ctb_size;
+                    s.spawn(move || {
+                        for ry in ry_start..ry_end {
+                            for rx in 0..pic_w_in_ctbs {
+                                let ctb_rs = ry * pic_w_in_ctbs + rx;
+                                let sao = &sao_params[ctb_rs];
+                                if sao.type_idx[0] == SaoType::NotApplied {
+                                    continue;
+                                }
+                                let x0 = rx * ctb_size;
+                                let y0 = ry * ctb_size;
+                                let local_y0 = y0 - band_y0;
+                                let w = (x0 + ctb_size).min(pic_w) - x0;
+                                let h = (y0 + ctb_size).min(pic_h) - y0;
+                                match sao.type_idx[0] {
+                                    SaoType::Band => {
+                                        let band_shift = (bit_depth_y - 5) as u32;
+                                        let mut band_table = [0i16; 32];
+                                        for k in 0..4usize {
+                                            band_table[(sao.band_position[0] as usize + k) & 31] =
+                                                sao.offset_val[0][k + 1];
+                                        }
+                                        for y in 0..h {
+                                            let sr = &y_src_ref[(y0 + y) * y_stride + x0..][..w];
+                                            let dr =
+                                                &mut y_band[(local_y0 + y) * y_stride + x0..][..w];
+                                            for x in 0..w {
+                                                let cur = sr[x].to_i32();
+                                                let off = band_table[(cur >> band_shift) as usize]
+                                                    as i32;
+                                                dr[x] = P::from_i32_clamped(cur + off, bit_depth_y);
+                                            }
+                                        }
+                                    }
+                                    SaoType::Edge => {
+                                        let no_cross_left =
+                                            rx > 0 && skip_slice(ctb_rs, ctb_rs - 1);
+                                        let no_cross_right = rx + 1 < pic_w_in_ctbs
+                                            && skip_slice(ctb_rs, ctb_rs + 1);
+                                        let no_cross_top =
+                                            ry > 0 && skip_slice(ctb_rs, ctb_rs - pic_w_in_ctbs);
+                                        let no_cross_bottom = ry + 1 < pic_h_in_ctbs
+                                            && skip_slice(ctb_rs, ctb_rs + pic_w_in_ctbs);
+                                        sao_edge_filter_offset::<P>(
+                                            y_band,
+                                            y_src_ref,
+                                            y_stride,
+                                            y_stride,
+                                            &sao.offset_val[0],
+                                            sao.eo_class[0],
+                                            w,
+                                            h,
+                                            x0,
+                                            y0,
+                                            local_y0,
+                                            pic_w,
+                                            pic_h,
+                                            no_cross_left,
+                                            no_cross_right,
+                                            no_cross_top,
+                                            no_cross_bottom,
+                                            bit_depth_y,
+                                        );
+                                    }
+                                    SaoType::NotApplied => {}
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        if sh.slice_sao_chroma_flag && sps.chroma_format_idc == 1 {
+            let ctb_c = ctb_size / 2;
+            let bit_depth_c = sps.bit_depth_chroma;
+            let u_src_ref = &u_src;
+            let v_src_ref = &v_src;
+            let u_plane = &mut state.u_plane;
+            let v_plane = &mut state.v_plane;
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    for ry in 0..pic_h_in_ctbs {
+                        for rx in 0..pic_w_in_ctbs {
+                            let ctb_rs = ry * pic_w_in_ctbs + rx;
+                            let sao = &sao_params[ctb_rs];
+                            if sao.type_idx[1] == SaoType::NotApplied {
+                                continue;
+                            }
+                            let x0_c = rx * ctb_c;
+                            let y0_c = ry * ctb_c;
+                            let w_c = (x0_c + ctb_c).min(pic_w_c) - x0_c;
+                            let h_c = (y0_c + ctb_c).min(pic_h_c) - y0_c;
+                            match sao.type_idx[1] {
+                                SaoType::Band => sao_band_filter::<P>(
+                                    u_plane,
+                                    u_src_ref,
+                                    uv_stride,
+                                    uv_stride,
+                                    &sao.offset_val[1],
+                                    sao.band_position[1],
+                                    w_c,
+                                    h_c,
+                                    x0_c,
+                                    y0_c,
+                                    bit_depth_c,
+                                ),
+                                SaoType::Edge => {
+                                    let no_cross_left = rx > 0 && skip_slice(ctb_rs, ctb_rs - 1);
+                                    let no_cross_right = rx + 1 < pic_w_in_ctbs
+                                        && skip_slice(ctb_rs, ctb_rs + 1);
+                                    let no_cross_top =
+                                        ry > 0 && skip_slice(ctb_rs, ctb_rs - pic_w_in_ctbs);
+                                    let no_cross_bottom = ry + 1 < pic_h_in_ctbs
+                                        && skip_slice(ctb_rs, ctb_rs + pic_w_in_ctbs);
+                                    sao_edge_filter::<P>(
+                                        u_plane,
+                                        u_src_ref,
+                                        uv_stride,
+                                        uv_stride,
+                                        &sao.offset_val[1],
+                                        sao.eo_class[1],
+                                        w_c,
+                                        h_c,
+                                        x0_c,
+                                        y0_c,
+                                        pic_w_c,
+                                        pic_h_c,
+                                        no_cross_left,
+                                        no_cross_right,
+                                        no_cross_top,
+                                        no_cross_bottom,
+                                        bit_depth_c,
+                                    );
+                                }
+                                SaoType::NotApplied => {}
+                            }
+                        }
+                    }
+                });
+                s.spawn(move || {
+                    for ry in 0..pic_h_in_ctbs {
+                        for rx in 0..pic_w_in_ctbs {
+                            let ctb_rs = ry * pic_w_in_ctbs + rx;
+                            let sao = &sao_params[ctb_rs];
+                            if sao.type_idx[2] == SaoType::NotApplied {
+                                continue;
+                            }
+                            let x0_c = rx * ctb_c;
+                            let y0_c = ry * ctb_c;
+                            let w_c = (x0_c + ctb_c).min(pic_w_c) - x0_c;
+                            let h_c = (y0_c + ctb_c).min(pic_h_c) - y0_c;
+                            match sao.type_idx[2] {
+                                SaoType::Band => sao_band_filter::<P>(
+                                    v_plane,
+                                    v_src_ref,
+                                    uv_stride,
+                                    uv_stride,
+                                    &sao.offset_val[2],
+                                    sao.band_position[2],
+                                    w_c,
+                                    h_c,
+                                    x0_c,
+                                    y0_c,
+                                    bit_depth_c,
+                                ),
+                                SaoType::Edge => {
+                                    let no_cross_left = rx > 0 && skip_slice(ctb_rs, ctb_rs - 1);
+                                    let no_cross_right = rx + 1 < pic_w_in_ctbs
+                                        && skip_slice(ctb_rs, ctb_rs + 1);
+                                    let no_cross_top =
+                                        ry > 0 && skip_slice(ctb_rs, ctb_rs - pic_w_in_ctbs);
+                                    let no_cross_bottom = ry + 1 < pic_h_in_ctbs
+                                        && skip_slice(ctb_rs, ctb_rs + pic_w_in_ctbs);
+                                    sao_edge_filter::<P>(
+                                        v_plane,
+                                        v_src_ref,
+                                        uv_stride,
+                                        uv_stride,
+                                        &sao.offset_val[2],
+                                        sao.eo_class[2],
+                                        w_c,
+                                        h_c,
+                                        x0_c,
+                                        y0_c,
+                                        pic_w_c,
+                                        pic_h_c,
+                                        no_cross_left,
+                                        no_cross_right,
+                                        no_cross_top,
+                                        no_cross_bottom,
+                                        bit_depth_c,
+                                    );
+                                }
+                                SaoType::NotApplied => {}
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        return;
+    }
 
     for ry in 0..pic_h_in_ctbs {
         for rx in 0..pic_w_in_ctbs {

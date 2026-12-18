@@ -30,10 +30,10 @@ pub(crate) fn frame_threads() -> usize {
 }
 
 pub(crate) fn row_progress_on() -> bool {
-    // Default OFF (Phase A barrier) — Phase B early-start is opt-in until it
-    // beats Phase A on pinmt wall. `RS_H264_ROW_PROGRESS=1` enables it.
+    // Enabled by default for multi-threaded frame decode (opt out with
+    // `RS_H264_ROW_PROGRESS=0`).
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PROGRESS").is_some_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PROGRESS").is_none_or(|v| v != "0"))
 }
 
 /// Incremental strip publish into live planes. Default OFF — early-start still
@@ -262,13 +262,21 @@ fn snapshot_refs(
     deps: &[usize],
     ref_done: &[bool],
     row_progress: bool,
+    max_refs: usize,
+    clear_dpb_for_new_gop: bool,
 ) -> Vec<Ref> {
-    let mut refs = dpb.to_vec();
+    let mut refs = if clear_dpb_for_new_gop {
+        Vec::new()
+    } else {
+        dpb.to_vec()
+    };
     if !row_progress {
         return refs;
     }
-    // Most-recent unfinished dep first (DPB is most-recent-first).
-    for &d in deps.iter().rev() {
+    // Insert unfinished deps oldest-to-newest at index 0 so the newest
+    // reference ends up at index 0 (DPB is most-recent-first), then enforce
+    // sliding-window capacity `max_refs`.
+    for &d in deps.iter() {
         if ref_done[d] {
             continue;
         }
@@ -277,6 +285,9 @@ fn snapshot_refs(
                 refs.insert(0, arc.clone());
             }
         }
+    }
+    if max_refs > 0 && refs.len() > max_refs {
+        refs.truncate(max_refs);
     }
     let _ = pics;
     refs
@@ -300,7 +311,7 @@ pub(crate) fn decode_stream_threaded_sink(
 ) -> Result<usize, DecodeError> {
     let threads = threads.max(1);
     let row_progress = row_progress_on();
-    let (sps, pps, pics, _max_refs) = assemble(annex_b)?;
+    let (sps, pps, pics, max_refs) = assemble(annex_b)?;
     let n = pics.len();
     if n == 0 {
         return Ok(0);
@@ -356,7 +367,8 @@ pub(crate) fn decode_stream_threaded_sink(
         let mut ref_done = vec![false; n];
         let mut dpb: Vec<Ref> = Vec::new();
         let mut inflight: HashMap<usize, Ref> = HashMap::new();
-        let mut prev_ref_fn = 0u32;
+        let mut submit_prev_ref_fn = 0u32;
+        let mut last_submitted_idr: Option<usize> = None;
         let mut submit_poc = PocState::default();
         let mut next_submit = 0usize;
         let mut next_commit = 0usize;
@@ -372,6 +384,10 @@ pub(crate) fn decode_stream_threaded_sink(
                 });
                 if !deps_ok {
                     break;
+                }
+                if pics[next_submit].is_idr {
+                    last_submitted_idr = Some(next_submit);
+                    submit_prev_ref_fn = 0;
                 }
                 let poc_for_worker = submit_poc.clone();
                 let (frame_num, pic_poc) =
@@ -391,19 +407,31 @@ pub(crate) fn decode_stream_threaded_sink(
                     None
                 };
 
-                let refs = snapshot_refs(
-                    &dpb,
-                    &pics,
-                    &inflight,
-                    &pics[next_submit].dep_refs,
-                    &ref_done,
-                    row_progress,
-                );
+                let clear_dpb_for_new_gop =
+                    last_submitted_idr.is_some_and(|idr| next_commit <= idr);
+                let refs = if pics[next_submit].is_idr {
+                    Vec::new()
+                } else {
+                    snapshot_refs(
+                        &dpb,
+                        &pics,
+                        &inflight,
+                        &pics[next_submit].dep_refs,
+                        &ref_done,
+                        row_progress,
+                        max_refs,
+                        clear_dpb_for_new_gop,
+                    )
+                };
+                let worker_prev_fn = submit_prev_ref_fn;
+                if pics[next_submit].is_ref {
+                    submit_prev_ref_fn = frame_num;
+                }
                 if job_tx
                     .send((
                         next_submit,
                         refs,
-                        prev_ref_fn,
+                        worker_prev_fn,
                         poc_for_worker,
                         progress,
                     ))
@@ -441,7 +469,7 @@ pub(crate) fn decode_stream_threaded_sink(
                 } else if pics[next_commit].is_ref {
                     return Err(DecodeError::Truncated);
                 }
-                prev_ref_fn = job.worker.prev_ref_frame_num;
+                let _ = job.worker.prev_ref_frame_num;
                 gop.push((job.poc, job.frame));
                 next_commit += 1;
             }

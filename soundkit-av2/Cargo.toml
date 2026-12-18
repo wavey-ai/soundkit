@@ -1,0 +1,9 @@
+[package]
+name = "soundkit-av2"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room, zero-unsafe, zero-dependency pure-Rust AOM AV2 v1.0.0 OBU/header/tile parser, multisymbol EC arithmetic coder, intra/transform kernels, and seek preroll classifier."
+repository = "https://github.com/wavey-ai/soundkit"
+
+[dependencies]

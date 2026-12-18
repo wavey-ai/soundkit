@@ -12,6 +12,10 @@ pub use seek_filter::{
     Av2ObuSummary, FrameSurfacePool, SeekFrameDisposition, SeekPrerollFilter,
     classify_h264_annex_b, classify_hevc_annex_b, inspect_av2_obu_stream,
 };
+pub use soundkit_av2::{
+    Av2ConfigRecord, Av2FrameHeader, Av2SequenceHeader, Av2Session,
+    parse_av2_decoder_configuration,
+};
 
 const MAX_FRAME_PIXELS: usize = 7680 * 4320;
 
@@ -154,6 +158,7 @@ pub enum VideoCodec {
     Hevc,
     Vp9,
     Av1,
+    Av2,
     ProRes,
     DnxHd,
 }
@@ -299,6 +304,7 @@ impl VideoCodec {
             Self::Hevc => "hevc",
             Self::Vp9 => "vp9",
             Self::Av1 => "av1",
+            Self::Av2 => "av2",
             Self::ProRes => "prores",
             Self::DnxHd => "dnxhd",
         }
@@ -310,6 +316,7 @@ impl VideoCodec {
             "hevc" | "h265" | "hev1" | "hvc1" => Some(Self::Hevc),
             "vp9" | "vp09" | "v_vp9" => Some(Self::Vp9),
             "av1" | "av01" | "v_av1" => Some(Self::Av1),
+            "av2" | "av02" | "v_av2" => Some(Self::Av2),
             "prores" | "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => Some(Self::ProRes),
             "dnxhd" | "dnxhr" | "avdn" => Some(Self::DnxHd),
             _ => None,
@@ -519,15 +526,29 @@ impl VideoDecoder {
         })
     }
 
-    /// Configure worker thread count for multi-threaded pure-Rust codecs (ProRes, DNxHR).
+    /// Configure worker thread count for multi-threaded pure-Rust codecs (AV1, ProRes, DNxHR, H.264, HEVC).
     pub fn with_threads(mut self, threads: usize) -> Self {
-        self.threads = threads.max(1);
+        self.set_threads(threads);
         self
     }
 
-    /// Update worker thread count for multi-threaded pure-Rust codecs (ProRes, DNxHR).
+    /// Update worker thread count for multi-threaded pure-Rust codecs (AV1, ProRes, DNxHR, H.264, HEVC).
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = threads.max(1);
+        let threads = threads.max(1);
+        if self.threads == threads {
+            return;
+        }
+        self.threads = threads;
+        #[cfg(feature = "av1")]
+        if let DecoderState::Av1(ref mut decoder) = self.state {
+            if let Ok(rebuilt) = av1_decoder_with_threads(threads) {
+                *decoder = Box::new(rebuilt);
+            }
+        }
+        #[cfg(feature = "hevc")]
+        if let DecoderState::Hevc(ref mut decoder) = self.state {
+            decoder.set_threads(threads);
+        }
     }
 
     /// Current worker thread count.
@@ -538,6 +559,11 @@ impl VideoDecoder {
     /// Feed out-of-band AV1 configuration OBUs (e.g., from `av1C`) to the seek preroll filter.
     pub fn feed_av1_config_obus(&mut self, obus: &[u8]) {
         self.seek_filter.feed_av1_config_obus(obus);
+    }
+
+    /// Feed out-of-band AV2 configuration OBUs (e.g., from `av2C`) to the seek preroll filter.
+    pub fn feed_av2_config_obus(&mut self, obus: &[u8]) {
+        self.seek_filter.feed_av2_config_obus(obus);
     }
 
     pub fn codec(&self) -> VideoCodec {
@@ -608,7 +634,9 @@ impl VideoDecoder {
                 .map(|frame| vp9_frame(frame, pts, duration))
                 .collect(),
             #[cfg(feature = "av1")]
-            DecoderState::Av1(decoder) => decode_av1(decoder, access_unit, pts, duration)?,
+            DecoderState::Av1(decoder) => {
+                decode_av1(decoder, access_unit, pts, duration, self.threads)?
+            }
             #[cfg(feature = "prores")]
             DecoderState::ProRes => vec![prores_frame(
                 soundkit_prores::decode_frame_mt(access_unit, self.threads)
@@ -642,12 +670,18 @@ impl VideoDecoder {
                 ))
             }
             #[cfg(feature = "h264")]
-            DecoderState::H264(decoder) => decoder
-                .decode_stream(stream)
-                .map_err(|error| format!("H.264 stream decode failed: {error}"))?
-                .into_iter()
-                .map(|frame| h264_frame(frame, None, None))
-                .collect(),
+            DecoderState::H264(decoder) => {
+                let raw_frames = if self.threads > 1 {
+                    decoder.decode_stream_threaded(stream, self.threads)
+                } else {
+                    decoder.decode_stream(stream)
+                };
+                raw_frames
+                    .map_err(|error| format!("H.264 stream decode failed: {error}"))?
+                    .into_iter()
+                    .map(|frame| h264_frame(frame, None, None))
+                    .collect()
+            }
             _ => return self.decode(stream, None, None),
         };
         for frame in &frames {
@@ -668,6 +702,28 @@ impl VideoDecoder {
     ) -> Result<usize, String> {
         #[cfg(feature = "h264")]
         if let DecoderState::H264(decoder) = &mut self.state {
+            if self.threads > 1 {
+                let mut validation_err: Option<String> = None;
+                let mut count = 0usize;
+                decoder
+                    .decode_stream_threaded_sink(stream, self.threads, |raw| {
+                        if validation_err.is_some() {
+                            return;
+                        }
+                        let frame = h264_frame(raw, None, None);
+                        if let Err(err) = frame.validate() {
+                            validation_err = Some(err);
+                            return;
+                        }
+                        sink(frame);
+                        count += 1;
+                    })
+                    .map_err(|error| format!("H.264 stream decode failed: {error}"))?;
+                if let Some(err) = validation_err {
+                    return Err(err);
+                }
+                return Ok(count);
+            }
             let mut count = 0usize;
             for access_unit in rusty_h264_decoder::split_access_units(stream) {
                 if let Some(frame) = decoder
@@ -753,9 +809,17 @@ impl VideoDecoder {
 
 #[cfg(feature = "av1")]
 fn av1_decoder() -> Result<rusty_av1d::Decoder, String> {
+    av1_decoder_with_threads(1)
+}
+
+#[cfg(feature = "av1")]
+fn av1_decoder_with_threads(threads: usize) -> Result<rusty_av1d::Decoder, String> {
+    let n_threads = threads.clamp(1, 256) as u32;
     let mut settings = rusty_av1d::Settings::new();
-    settings.set_n_threads(1);
-    settings.set_max_frame_delay(1);
+    settings.set_n_threads(n_threads);
+    // When multi-threaded, max_frame_delay=0 lets dav1d/rusty_av1d automatically
+    // pick the optimal frame-threading + tile-threading pipeline depth.
+    settings.set_max_frame_delay(if n_threads > 1 { 0 } else { 1 });
     settings.set_frame_size_limit(MAX_FRAME_PIXELS as u32);
     settings.set_strict_std_compliance(true);
     rusty_av1d::Decoder::with_settings(&settings)
@@ -768,6 +832,7 @@ fn decode_av1(
     access_unit: &[u8],
     pts: Option<i64>,
     duration: Option<u64>,
+    threads: usize,
 ) -> Result<Vec<VideoFrame>, String> {
     use rusty_av1d::Rav1dError;
 
@@ -775,21 +840,45 @@ fn decode_av1(
     let mut output = Vec::new();
     match decoder.send_data(access_unit.into(), None, pts, duration) {
         Ok(()) => {}
-        Err(Rav1dError::TryAgain) => loop {
-            let pending = drain_av1(decoder)?;
-            if pending.is_empty() {
-                return Err("AV1 decoder requested output but produced no frame".to_string());
+        Err(Rav1dError::TryAgain) => {
+            let mut empty_spins = 0usize;
+            loop {
+                let got_frame = if let Some(frame) = get_one_av1(decoder)? {
+                    output.push(frame);
+                    true
+                } else {
+                    false
+                };
+                match decoder.send_pending_data() {
+                    Ok(()) => break,
+                    Err(Rav1dError::TryAgain) => {
+                        if got_frame {
+                            empty_spins = 0;
+                        } else {
+                            empty_spins += 1;
+                            if empty_spins > 64 {
+                                return Err(
+                                    "AV1 decoder stalled waiting for output frame".to_string()
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(format!("AV1 decode failed: {error:?}")),
+                }
             }
-            output.extend(pending);
-            match decoder.send_pending_data() {
-                Ok(()) => break,
-                Err(Rav1dError::TryAgain) => continue,
-                Err(error) => return Err(format!("AV1 decode failed: {error:?}")),
-            }
-        },
+        }
         Err(error) => return Err(format!("AV1 decode failed: {error:?}")),
     }
-    output.extend(drain_av1(decoder)?);
+    if threads > 1 {
+        // Per rusty_av1d docs, call get_picture() at most once per submitted AU
+        // when frame-threading is active so worker threads stay pipelined.
+        if let Some(frame) = get_one_av1(decoder)? {
+            output.push(frame);
+        }
+    } else {
+        output.extend(drain_av1(decoder)?);
+    }
     Ok(output)
 }
 
@@ -901,85 +990,90 @@ fn vp9_frame(frame: vp9dec::Frame, pts: Option<i64>, duration: Option<u64>) -> V
 }
 
 #[cfg(feature = "av1")]
-fn drain_av1(decoder: &mut rusty_av1d::Decoder) -> Result<Vec<VideoFrame>, String> {
+fn get_one_av1(decoder: &mut rusty_av1d::Decoder) -> Result<Option<VideoFrame>, String> {
     use rusty_av1d::{PixelLayout, PlanarImageComponent, Rav1dError};
 
-    let mut output = Vec::new();
-    loop {
-        let picture = match decoder.get_picture() {
-            Ok(picture) => picture,
-            Err(Rav1dError::TryAgain) => break,
-            Err(error) => return Err(format!("AV1 output failed: {error:?}")),
-        };
-        let width = picture.width();
-        let height = picture.height();
-        let bit_depth = picture.bits_per_component().map(|bits| bits.0).unwrap_or(8);
-        let (sampling, chroma_width, chroma_height) = match picture.pixel_layout() {
-            PixelLayout::I400 => (ChromaSampling::Monochrome, 0, 0),
-            PixelLayout::I420 => (ChromaSampling::Cs420, width.div_ceil(2), height.div_ceil(2)),
-            PixelLayout::I422 => (ChromaSampling::Cs422, width.div_ceil(2), height),
-            PixelLayout::I444 => (ChromaSampling::Cs444, width, height),
-        };
-        let copy_plane =
-            |component, plane_width: u32, plane_height: u32| -> Result<VideoPlane, String> {
-                let stride = picture.stride(component) as usize;
-                let bytes_per_sample = if bit_depth <= 8 { 1 } else { 2 };
-                let mut data = Vec::with_capacity(
-                    plane_width as usize * plane_height as usize * bytes_per_sample,
-                );
-                if bit_depth <= 8 {
-                    let source = picture.plane(component);
-                    validate_source_plane(source.len(), stride, plane_width, plane_height)?;
-                    for row in 0..plane_height as usize {
-                        let start = row * stride;
-                        data.extend_from_slice(&source[start..start + plane_width as usize]);
-                    }
-                } else {
-                    let source = picture.plane16(component);
-                    validate_source_plane(source.len(), stride, plane_width, plane_height)?;
-                    let row_bytes = plane_width as usize * 2;
-                    data.resize(row_bytes * plane_height as usize, 0);
-                    for (row, target) in data.chunks_exact_mut(row_bytes.max(1)).enumerate() {
-                        let start = row * stride;
-                        let samples = &source[start..start + plane_width as usize];
-                        for (bytes, sample) in target.chunks_exact_mut(2).zip(samples) {
-                            bytes.copy_from_slice(&sample.to_le_bytes());
-                        }
+    let picture = match decoder.get_picture() {
+        Ok(picture) => picture,
+        Err(Rav1dError::TryAgain) => return Ok(None),
+        Err(error) => return Err(format!("AV1 output failed: {error:?}")),
+    };
+    let width = picture.width();
+    let height = picture.height();
+    let bit_depth = picture.bits_per_component().map(|bits| bits.0).unwrap_or(8);
+    let (sampling, chroma_width, chroma_height) = match picture.pixel_layout() {
+        PixelLayout::I400 => (ChromaSampling::Monochrome, 0, 0),
+        PixelLayout::I420 => (ChromaSampling::Cs420, width.div_ceil(2), height.div_ceil(2)),
+        PixelLayout::I422 => (ChromaSampling::Cs422, width.div_ceil(2), height),
+        PixelLayout::I444 => (ChromaSampling::Cs444, width, height),
+    };
+    let copy_plane =
+        |component, plane_width: u32, plane_height: u32| -> Result<VideoPlane, String> {
+            let stride = picture.stride(component) as usize;
+            let bytes_per_sample = if bit_depth <= 8 { 1 } else { 2 };
+            let mut data = Vec::with_capacity(
+                plane_width as usize * plane_height as usize * bytes_per_sample,
+            );
+            if bit_depth <= 8 {
+                let source = picture.plane(component);
+                validate_source_plane(source.len(), stride, plane_width, plane_height)?;
+                for row in 0..plane_height as usize {
+                    let start = row * stride;
+                    data.extend_from_slice(&source[start..start + plane_width as usize]);
+                }
+            } else {
+                let source = picture.plane16(component);
+                validate_source_plane(source.len(), stride, plane_width, plane_height)?;
+                let row_bytes = plane_width as usize * 2;
+                data.resize(row_bytes * plane_height as usize, 0);
+                for (row, target) in data.chunks_exact_mut(row_bytes.max(1)).enumerate() {
+                    let start = row * stride;
+                    let samples = &source[start..start + plane_width as usize];
+                    for (bytes, sample) in target.chunks_exact_mut(2).zip(samples) {
+                        bytes.copy_from_slice(&sample.to_le_bytes());
                     }
                 }
-                Ok(VideoPlane {
-                    width: plane_width,
-                    height: plane_height,
-                    stride: plane_width,
-                    data,
-                })
-            };
-        let mut planes = vec![copy_plane(PlanarImageComponent::Y, width, height)?];
-        if sampling != ChromaSampling::Monochrome {
-            planes.push(copy_plane(
-                PlanarImageComponent::U,
-                chroma_width,
-                chroma_height,
-            )?);
-            planes.push(copy_plane(
-                PlanarImageComponent::V,
-                chroma_width,
-                chroma_height,
-            )?);
-        }
-        output.push(VideoFrame {
-            width,
-            height,
-            bit_depth,
-            color_model: VideoColorModel::Ycbcr,
-            chroma_sampling: sampling,
-            has_alpha: false,
-            pts: picture.timestamp(),
-            duration: u64::try_from(picture.duration())
-                .ok()
-                .filter(|value| *value > 0),
-            planes,
-        });
+            }
+            Ok(VideoPlane {
+                width: plane_width,
+                height: plane_height,
+                stride: plane_width,
+                data,
+            })
+        };
+    let mut planes = vec![copy_plane(PlanarImageComponent::Y, width, height)?];
+    if sampling != ChromaSampling::Monochrome {
+        planes.push(copy_plane(
+            PlanarImageComponent::U,
+            chroma_width,
+            chroma_height,
+        )?);
+        planes.push(copy_plane(
+            PlanarImageComponent::V,
+            chroma_width,
+            chroma_height,
+        )?);
+    }
+    Ok(Some(VideoFrame {
+        width,
+        height,
+        bit_depth,
+        color_model: VideoColorModel::Ycbcr,
+        chroma_sampling: sampling,
+        has_alpha: false,
+        pts: picture.timestamp(),
+        duration: u64::try_from(picture.duration())
+            .ok()
+            .filter(|value| *value > 0),
+        planes,
+    }))
+}
+
+#[cfg(feature = "av1")]
+fn drain_av1(decoder: &mut rusty_av1d::Decoder) -> Result<Vec<VideoFrame>, String> {
+    let mut output = Vec::new();
+    while let Some(frame) = get_one_av1(decoder)? {
+        output.push(frame);
     }
     Ok(output)
 }
@@ -1101,6 +1195,7 @@ mod tests {
         assert_eq!(VideoCodec::parse("hvc1"), Some(VideoCodec::Hevc));
         assert_eq!(VideoCodec::parse("V_VP9"), Some(VideoCodec::Vp9));
         assert_eq!(VideoCodec::parse("av01"), Some(VideoCodec::Av1));
+        assert_eq!(VideoCodec::parse("av02"), Some(VideoCodec::Av2));
         assert_eq!(VideoCodec::parse("apch"), Some(VideoCodec::ProRes));
         assert_eq!(VideoCodec::parse("AVdn"), Some(VideoCodec::DnxHd));
     }

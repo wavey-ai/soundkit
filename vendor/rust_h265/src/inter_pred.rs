@@ -79,13 +79,31 @@ fn ref_sample<P: Pixel>(plane: &[P], stride: usize, x: i32, y: i32, w: i32, h: i
     plane[idx].to_i32()
 }
 
+#[inline(always)]
+fn ref_interior_ok(
+    ref_len: usize,
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    x_min: i32,
+    y_min: i32,
+    x_max_excl: i32,
+    y_max_excl: i32,
+) -> bool {
+    if x_min < 0 || y_min < 0 || x_max_excl > ref_w || y_max_excl > ref_h || ref_w <= 0 || ref_h <= 0
+    {
+        return false;
+    }
+    if x_max_excl <= x_min || y_max_excl <= y_min {
+        return true;
+    }
+    let last_idx = (y_max_excl as usize - 1)
+        .saturating_mul(ref_stride)
+        .saturating_add(x_max_excl as usize);
+    last_idx <= ref_len
+}
+
 /// Uni-directional luma motion compensation (8-tap filter).
-///
-/// Writes `nPbW * nPbH` prediction samples into `dst` at stride `dst_stride`.
-/// `x0, y0` are the PU's top-left luma coordinates in the current picture.
-/// `mv` is the quarter-pel motion vector. `bit_depth` is the luma bit depth.
-///
-/// Generic over `P: Pixel` for multi-bit-depth support.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_luma<P: Pixel>(
     dst: &mut [P],
@@ -102,24 +120,75 @@ pub fn mc_luma<P: Pixel>(
     mv_y: i16,
     bit_depth: u8,
 ) {
+    let mut stack_tmp = [0i32; QPEL_TMP_ROWS * MAX_PB_SIZE];
+    mc_luma_with_tmp(
+        dst,
+        dst_stride,
+        ref_plane,
+        ref_stride,
+        ref_w,
+        ref_h,
+        x0,
+        y0,
+        n_pb_w,
+        n_pb_h,
+        mv_x,
+        mv_y,
+        bit_depth,
+        &mut stack_tmp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_with_tmp<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    x0: i32,
+    y0: i32,
+    n_pb_w: usize,
+    n_pb_h: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+) {
     let x_frac = (mv_x & 3) as usize;
     let y_frac = (mv_y & 3) as usize;
-    // Integer part of the reference position.
     let x_int = x0 + (mv_x >> 2) as i32;
     let y_int = y0 + (mv_y >> 2) as i32;
 
     let shift = crate::pixel::mc_shift(bit_depth) as i32;
     let offset = crate::pixel::mc_offset(bit_depth);
-    // Sub-pel filter output shift: bit_depth - 8 (8-bit: 0, 10-bit: 2).
-    // Applied to single-pass filter output before the final (offset + shift).
-    // For the 2D case, applied in the horizontal pass.
     let shift1 = (bit_depth as i32 - 8).max(0);
 
     if x_frac == 0 && y_frac == 0 {
-        // Integer-pel: direct copy.
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = x_int as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                d.copy_from_slice(s);
+            }
+            return;
+        }
         for j in 0..n_pb_h {
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                dst[j * dst_stride + i] = P::from_i32_clamped(
+                d[i] = P::from_i32_clamped(
                     ref_sample(
                         ref_plane,
                         ref_stride,
@@ -133,78 +202,221 @@ pub fn mc_luma<P: Pixel>(
             }
         }
     } else if y_frac == 0 {
-        // Horizontal-only interpolation.
-        let filter = &QPEL_FILTER[x_frac];
+        let f = &QPEL_FILTER[x_frac];
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 3,
+            y_int,
+            x_int + n_pb_w as i32 + 4,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = (x_int - 3) as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * s[i].to_i32()
+                        + f1 * s[i + 1].to_i32()
+                        + f2 * s[i + 2].to_i32()
+                        + f3 * s[i + 3].to_i32()
+                        + f4 * s[i + 4].to_i32()
+                        + f5 * s[i + 5].to_i32()
+                        + f6 * s[i + 6].to_i32()
+                        + f7 * s[i + 7].to_i32();
+                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 3, ry, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx - 3, ry, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx - 2, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f4 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                    + f5 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h)
+                    + f6 * ref_sample(ref_plane, ref_stride, rx + 3, ry, ref_w, ref_h)
+                    + f7 * ref_sample(ref_plane, ref_stride, rx + 4, ry, ref_w, ref_h);
+                d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
             }
         }
     } else if x_frac == 0 {
-        // Vertical-only interpolation.
-        let filter = &QPEL_FILTER[y_frac];
+        let f = &QPEL_FILTER[y_frac];
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int - 3,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32 + 4,
+        ) {
+            let ux = x_int as usize;
+            let uy = (y_int - 3) as usize;
+            for j in 0..n_pb_h {
+                let b = (uy + j) * ref_stride + ux;
+                let r0 = &ref_plane[b..][..n_pb_w];
+                let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
+                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
+                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
+                let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
+                let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
+                let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
+                let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * r0[i].to_i32()
+                        + f1 * r1[i].to_i32()
+                        + f2 * r2[i].to_i32()
+                        + f3 * r3[i].to_i32()
+                        + f4 * r4[i].to_i32()
+                        + f5 * r5[i].to_i32()
+                        + f6 * r6[i].to_i32()
+                        + f7 * r7[i].to_i32();
+                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx, ry + k as i32 - 3, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx, ry - 3, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry - 2, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx, ry - 1, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f4 * ref_sample(ref_plane, ref_stride, rx, ry + 1, ref_w, ref_h)
+                    + f5 * ref_sample(ref_plane, ref_stride, rx, ry + 2, ref_w, ref_h)
+                    + f6 * ref_sample(ref_plane, ref_stride, rx, ry + 3, ref_w, ref_h)
+                    + f7 * ref_sample(ref_plane, ref_stride, rx, ry + 4, ref_w, ref_h);
+                d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
             }
         }
     } else {
-        // 2D separable interpolation: horizontal first into i32 intermediate,
-        // then vertical on the intermediate.
-        let h_filter = &QPEL_FILTER[x_frac];
-        let v_filter = &QPEL_FILTER[y_frac];
-
-        // Intermediate buffer needs QPEL_EXTRA_BEFORE extra rows above and
-        // QPEL_EXTRA_AFTER extra rows below. Stack-allocated to avoid per-PU
-        // malloc/free overhead (this was ~23% of decode time on 1080p).
-        // Using i32 for 10-bit safety (8-tap on 1023-max samples can exceed i16 range).
-        let tmp_h = n_pb_h + (QPEL_EXTRA_BEFORE + QPEL_EXTRA_AFTER) as usize;
-        let mut tmp = [0i32; QPEL_TMP_ROWS * MAX_PB_SIZE];
-
-        // Horizontal pass: produce (n_pb_h + 7) rows of i32 values.
+        let hf = &QPEL_FILTER[x_frac];
+        let vf = &QPEL_FILTER[y_frac];
+        let (hf0, hf1, hf2, hf3, hf4, hf5, hf6, hf7) = (
+            hf[0] as i32,
+            hf[1] as i32,
+            hf[2] as i32,
+            hf[3] as i32,
+            hf[4] as i32,
+            hf[5] as i32,
+            hf[6] as i32,
+            hf[7] as i32,
+        );
+        let (vf0, vf1, vf2, vf3, vf4, vf5, vf6, vf7) = (
+            vf[0] as i32,
+            vf[1] as i32,
+            vf[2] as i32,
+            vf[3] as i32,
+            vf[4] as i32,
+            vf[5] as i32,
+            vf[6] as i32,
+            vf[7] as i32,
+        );
+        let tmp_h = n_pb_h + 7;
+        let ts = n_pb_w;
         let y_start = y_int - QPEL_EXTRA_BEFORE;
-        for j in 0..tmp_h {
-            let ry = y_start + j as i32;
-            for i in 0..n_pb_w {
-                let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in h_filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 3, ry, ref_w, ref_h);
+
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 3,
+            y_start,
+            x_int + n_pb_w as i32 + 4,
+            y_start + tmp_h as i32,
+        ) {
+            let ux = (x_int - 3) as usize;
+            let uy = y_start as usize;
+            for j in 0..tmp_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = hf0 * s[i].to_i32()
+                        + hf1 * s[i + 1].to_i32()
+                        + hf2 * s[i + 2].to_i32()
+                        + hf3 * s[i + 3].to_i32()
+                        + hf4 * s[i + 4].to_i32()
+                        + hf5 * s[i + 5].to_i32()
+                        + hf6 * s[i + 6].to_i32()
+                        + hf7 * s[i + 7].to_i32();
+                    t[i] = val >> shift1;
                 }
-                tmp[j * MAX_PB_SIZE + i] = val >> shift1;
+            }
+        } else {
+            for j in 0..tmp_h {
+                let ry = y_start + j as i32;
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let rx = x_int + i as i32;
+                    let val = hf0 * ref_sample(ref_plane, ref_stride, rx - 3, ry, ref_w, ref_h)
+                        + hf1 * ref_sample(ref_plane, ref_stride, rx - 2, ry, ref_w, ref_h)
+                        + hf2 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                        + hf3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                        + hf4 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                        + hf5 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h)
+                        + hf6 * ref_sample(ref_plane, ref_stride, rx + 3, ry, ref_w, ref_h)
+                        + hf7 * ref_sample(ref_plane, ref_stride, rx + 4, ry, ref_w, ref_h);
+                    t[i] = val >> shift1;
+                }
             }
         }
 
-        // Vertical pass on the intermediate buffer.
-        // Horizontal pass output is at 6 bits of extra precision (coefficients sum to 64).
-        // Vertical pass: undo horizontal precision (>> 6), then apply mc_shift/mc_offset.
-        // For 8-bit: (val >> 6 + 32) >> 6. For 10-bit: (val >> 6 + 8) >> 4.
-        let tmp_off = QPEL_EXTRA_BEFORE as usize;
         for j in 0..n_pb_h {
+            let b = j * ts;
+            let t0 = &tmp[b..][..n_pb_w];
+            let t1 = &tmp[b + ts..][..n_pb_w];
+            let t2 = &tmp[b + 2 * ts..][..n_pb_w];
+            let t3 = &tmp[b + 3 * ts..][..n_pb_w];
+            let t4 = &tmp[b + 4 * ts..][..n_pb_w];
+            let t5 = &tmp[b + 5 * ts..][..n_pb_w];
+            let t6 = &tmp[b + 6 * ts..][..n_pb_w];
+            let t7 = &tmp[b + 7 * ts..][..n_pb_w];
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                let mut val: i32 = 0;
-                for (k, &coeff) in v_filter.iter().enumerate() {
-                    val += coeff as i32 * tmp[(tmp_off + j + k - 3) * MAX_PB_SIZE + i];
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
+                let val = vf0 * t0[i]
+                    + vf1 * t1[i]
+                    + vf2 * t2[i]
+                    + vf3 * t3[i]
+                    + vf4 * t4[i]
+                    + vf5 * t5[i]
+                    + vf6 * t6[i]
+                    + vf7 * t7[i];
+                d[i] = P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
             }
         }
     }
@@ -212,16 +424,6 @@ pub fn mc_luma<P: Pixel>(
 
 /// Luma MC producing i32 intermediates for bi-prediction / weighted prediction
 /// (no final clip).
-///
-/// The output is at "shift-6" precision: for sub-pixel, this is the raw
-/// filter output (H/V-only) or `vert_pass >> 6` (2D). For integer-pel,
-/// the pixel value is left-shifted by 6 to match. Bi-prediction combines
-/// two intermediates as `clip((L0 + L1 + bipred_offset) >> bipred_shift)`.
-///
-/// Uses i32 output (instead of i16) for 10-bit safety: 8-tap on 1023-max
-/// samples left-shifted by 6 can exceed i16 range.
-///
-/// Generic over `P: Pixel` for multi-bit-depth support.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_luma_i32<P: Pixel>(
     dst: &mut [i32],
@@ -238,19 +440,75 @@ pub fn mc_luma_i32<P: Pixel>(
     mv_y: i16,
     bit_depth: u8,
 ) {
+    let mut stack_tmp = [0i32; QPEL_TMP_ROWS * MAX_PB_SIZE];
+    mc_luma_i32_with_tmp(
+        dst,
+        dst_stride,
+        ref_plane,
+        ref_stride,
+        ref_w,
+        ref_h,
+        x0,
+        y0,
+        n_pb_w,
+        n_pb_h,
+        mv_x,
+        mv_y,
+        bit_depth,
+        &mut stack_tmp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_luma_i32_with_tmp<P: Pixel>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    x0: i32,
+    y0: i32,
+    n_pb_w: usize,
+    n_pb_h: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+) {
     let x_frac = (mv_x & 3) as usize;
     let y_frac = (mv_y & 3) as usize;
     let x_int = x0 + (mv_x >> 2) as i32;
     let y_int = y0 + (mv_y >> 2) as i32;
-    // Intermediate precision shift: 14 - bit_depth (8-bit: 6, 10-bit: 4).
     let shift3 = crate::pixel::mc_shift(bit_depth) as i32;
-    // Sub-pel filter output shift: bit_depth - 8 (8-bit: 0, 10-bit: 2).
     let shift1 = (bit_depth as i32 - 8).max(0);
 
     if x_frac == 0 && y_frac == 0 {
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = x_int as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    d[i] = s[i].to_i32() << shift3;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                dst[j * dst_stride + i] = ref_sample(
+                d[i] = ref_sample(
                     ref_plane,
                     ref_stride,
                     x_int + i as i32,
@@ -261,67 +519,227 @@ pub fn mc_luma_i32<P: Pixel>(
             }
         }
     } else if y_frac == 0 {
-        let filter = &QPEL_FILTER[x_frac];
+        let f = &QPEL_FILTER[x_frac];
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 3,
+            y_int,
+            x_int + n_pb_w as i32 + 4,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = (x_int - 3) as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * s[i].to_i32()
+                        + f1 * s[i + 1].to_i32()
+                        + f2 * s[i + 2].to_i32()
+                        + f3 * s[i + 3].to_i32()
+                        + f4 * s[i + 4].to_i32()
+                        + f5 * s[i + 5].to_i32()
+                        + f6 * s[i + 6].to_i32()
+                        + f7 * s[i + 7].to_i32();
+                    d[i] = val >> shift1;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 3, ry, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] = val >> shift1;
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx - 3, ry, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx - 2, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f4 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                    + f5 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h)
+                    + f6 * ref_sample(ref_plane, ref_stride, rx + 3, ry, ref_w, ref_h)
+                    + f7 * ref_sample(ref_plane, ref_stride, rx + 4, ry, ref_w, ref_h);
+                d[i] = val >> shift1;
             }
         }
     } else if x_frac == 0 {
-        let filter = &QPEL_FILTER[y_frac];
+        let f = &QPEL_FILTER[y_frac];
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int - 3,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32 + 4,
+        ) {
+            let ux = x_int as usize;
+            let uy = (y_int - 3) as usize;
+            for j in 0..n_pb_h {
+                let b = (uy + j) * ref_stride + ux;
+                let r0 = &ref_plane[b..][..n_pb_w];
+                let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
+                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
+                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
+                let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
+                let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
+                let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
+                let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * r0[i].to_i32()
+                        + f1 * r1[i].to_i32()
+                        + f2 * r2[i].to_i32()
+                        + f3 * r3[i].to_i32()
+                        + f4 * r4[i].to_i32()
+                        + f5 * r5[i].to_i32()
+                        + f6 * r6[i].to_i32()
+                        + f7 * r7[i].to_i32();
+                    d[i] = val >> shift1;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx, ry + k as i32 - 3, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] = val >> shift1;
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx, ry - 3, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry - 2, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx, ry - 1, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f4 * ref_sample(ref_plane, ref_stride, rx, ry + 1, ref_w, ref_h)
+                    + f5 * ref_sample(ref_plane, ref_stride, rx, ry + 2, ref_w, ref_h)
+                    + f6 * ref_sample(ref_plane, ref_stride, rx, ry + 3, ref_w, ref_h)
+                    + f7 * ref_sample(ref_plane, ref_stride, rx, ry + 4, ref_w, ref_h);
+                d[i] = val >> shift1;
             }
         }
     } else {
-        let h_filter = &QPEL_FILTER[x_frac];
-        let v_filter = &QPEL_FILTER[y_frac];
-        let tmp_h = n_pb_h + (QPEL_EXTRA_BEFORE + QPEL_EXTRA_AFTER) as usize;
-        let mut tmp = [0i32; QPEL_TMP_ROWS * MAX_PB_SIZE];
+        let hf = &QPEL_FILTER[x_frac];
+        let vf = &QPEL_FILTER[y_frac];
+        let (hf0, hf1, hf2, hf3, hf4, hf5, hf6, hf7) = (
+            hf[0] as i32,
+            hf[1] as i32,
+            hf[2] as i32,
+            hf[3] as i32,
+            hf[4] as i32,
+            hf[5] as i32,
+            hf[6] as i32,
+            hf[7] as i32,
+        );
+        let (vf0, vf1, vf2, vf3, vf4, vf5, vf6, vf7) = (
+            vf[0] as i32,
+            vf[1] as i32,
+            vf[2] as i32,
+            vf[3] as i32,
+            vf[4] as i32,
+            vf[5] as i32,
+            vf[6] as i32,
+            vf[7] as i32,
+        );
+        let tmp_h = n_pb_h + 7;
+        let ts = n_pb_w;
         let y_start = y_int - QPEL_EXTRA_BEFORE;
-        for j in 0..tmp_h {
-            let ry = y_start + j as i32;
-            for i in 0..n_pb_w {
-                let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in h_filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 3, ry, ref_w, ref_h);
+
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 3,
+            y_start,
+            x_int + n_pb_w as i32 + 4,
+            y_start + tmp_h as i32,
+        ) {
+            let ux = (x_int - 3) as usize;
+            let uy = y_start as usize;
+            for j in 0..tmp_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = hf0 * s[i].to_i32()
+                        + hf1 * s[i + 1].to_i32()
+                        + hf2 * s[i + 2].to_i32()
+                        + hf3 * s[i + 3].to_i32()
+                        + hf4 * s[i + 4].to_i32()
+                        + hf5 * s[i + 5].to_i32()
+                        + hf6 * s[i + 6].to_i32()
+                        + hf7 * s[i + 7].to_i32();
+                    t[i] = val >> shift1;
                 }
-                tmp[j * MAX_PB_SIZE + i] = val >> shift1;
+            }
+        } else {
+            for j in 0..tmp_h {
+                let ry = y_start + j as i32;
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let rx = x_int + i as i32;
+                    let val = hf0 * ref_sample(ref_plane, ref_stride, rx - 3, ry, ref_w, ref_h)
+                        + hf1 * ref_sample(ref_plane, ref_stride, rx - 2, ry, ref_w, ref_h)
+                        + hf2 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                        + hf3 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                        + hf4 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                        + hf5 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h)
+                        + hf6 * ref_sample(ref_plane, ref_stride, rx + 3, ry, ref_w, ref_h)
+                        + hf7 * ref_sample(ref_plane, ref_stride, rx + 4, ry, ref_w, ref_h);
+                    t[i] = val >> shift1;
+                }
             }
         }
-        let tmp_off = QPEL_EXTRA_BEFORE as usize;
+
         for j in 0..n_pb_h {
+            let b = j * ts;
+            let t0 = &tmp[b..][..n_pb_w];
+            let t1 = &tmp[b + ts..][..n_pb_w];
+            let t2 = &tmp[b + 2 * ts..][..n_pb_w];
+            let t3 = &tmp[b + 3 * ts..][..n_pb_w];
+            let t4 = &tmp[b + 4 * ts..][..n_pb_w];
+            let t5 = &tmp[b + 5 * ts..][..n_pb_w];
+            let t6 = &tmp[b + 6 * ts..][..n_pb_w];
+            let t7 = &tmp[b + 7 * ts..][..n_pb_w];
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                let mut val: i32 = 0;
-                for (k, &coeff) in v_filter.iter().enumerate() {
-                    val += coeff as i32 * tmp[(tmp_off + j + k - 3) * MAX_PB_SIZE + i];
-                }
-                dst[j * dst_stride + i] = val >> 6;
+                let val = vf0 * t0[i]
+                    + vf1 * t1[i]
+                    + vf2 * t2[i]
+                    + vf3 * t3[i]
+                    + vf4 * t4[i]
+                    + vf5 * t5[i]
+                    + vf6 * t6[i]
+                    + vf7 * t7[i];
+                d[i] = val >> 6;
             }
         }
     }
 }
 
 /// Chroma MC producing i32 intermediates for bi-prediction / weighted prediction.
-///
-/// Uses i32 output for 10-bit safety. Generic over `P: Pixel`.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_chroma_i32<P: Pixel>(
     dst: &mut [i32],
@@ -338,6 +756,42 @@ pub fn mc_chroma_i32<P: Pixel>(
     mv_y: i16,
     bit_depth: u8,
 ) {
+    let mut stack_tmp = [0i32; EPEL_TMP_ROWS * MAX_PB_SIZE];
+    mc_chroma_i32_with_tmp(
+        dst,
+        dst_stride,
+        ref_plane,
+        ref_stride,
+        ref_w,
+        ref_h,
+        x0,
+        y0,
+        n_pb_w,
+        n_pb_h,
+        mv_x,
+        mv_y,
+        bit_depth,
+        &mut stack_tmp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_i32_with_tmp<P: Pixel>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    x0: i32,
+    y0: i32,
+    n_pb_w: usize,
+    n_pb_h: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+) {
     let x_frac = (mv_x as i32 & 7) as usize;
     let y_frac = (mv_y as i32 & 7) as usize;
     let x_int = x0 + (mv_x as i32 >> 3);
@@ -346,9 +800,31 @@ pub fn mc_chroma_i32<P: Pixel>(
     let shift1 = (bit_depth as i32 - 8).max(0);
 
     if x_frac == 0 && y_frac == 0 {
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = x_int as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    d[i] = s[i].to_i32() << shift3;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                dst[j * dst_stride + i] = ref_sample(
+                d[i] = ref_sample(
                     ref_plane,
                     ref_stride,
                     x_int + i as i32,
@@ -359,71 +835,152 @@ pub fn mc_chroma_i32<P: Pixel>(
             }
         }
     } else if y_frac == 0 {
-        let filter = &EPEL_FILTER[x_frac];
+        let f = &EPEL_FILTER[x_frac];
+        let (f0, f1, f2, f3) = (f[0] as i32, f[1] as i32, f[2] as i32, f[3] as i32);
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 1,
+            y_int,
+            x_int + n_pb_w as i32 + 2,
+            y_int + n_pb_h as i32,
+        ) {
+            let ux = (x_int - 1) as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 3];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * s[i].to_i32()
+                        + f1 * s[i + 1].to_i32()
+                        + f2 * s[i + 2].to_i32()
+                        + f3 * s[i + 3].to_i32();
+                    d[i] = val >> shift1;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 1, ry, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] = val >> shift1;
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h);
+                d[i] = val >> shift1;
             }
         }
     } else if x_frac == 0 {
-        let filter = &EPEL_FILTER[y_frac];
+        let f = &EPEL_FILTER[y_frac];
+        let (f0, f1, f2, f3) = (f[0] as i32, f[1] as i32, f[2] as i32, f[3] as i32);
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int - 1,
+            x_int + n_pb_w as i32,
+            y_int + n_pb_h as i32 + 2,
+        ) {
+            let ux = x_int as usize;
+            let uy = (y_int - 1) as usize;
+            for j in 0..n_pb_h {
+                let b = (uy + j) * ref_stride + ux;
+                let r0 = &ref_plane[b..][..n_pb_w];
+                let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
+                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
+                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
+                let d = &mut dst[j * dst_stride..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = f0 * r0[i].to_i32()
+                        + f1 * r1[i].to_i32()
+                        + f2 * r2[i].to_i32()
+                        + f3 * r3[i].to_i32();
+                    d[i] = val >> shift1;
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx, ry + k as i32 - 1, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] = val >> shift1;
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx, ry - 1, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx, ry + 1, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry + 2, ref_w, ref_h);
+                d[i] = val >> shift1;
             }
         }
     } else {
-        let h_filter = &EPEL_FILTER[x_frac];
-        let v_filter = &EPEL_FILTER[y_frac];
-        let tmp_h = n_pb_h + (EPEL_EXTRA_BEFORE + EPEL_EXTRA_AFTER) as usize;
-        let mut tmp = [0i32; EPEL_TMP_ROWS * MAX_PB_SIZE];
+        let hf = &EPEL_FILTER[x_frac];
+        let vf = &EPEL_FILTER[y_frac];
+        let (hf0, hf1, hf2, hf3) = (hf[0] as i32, hf[1] as i32, hf[2] as i32, hf[3] as i32);
+        let (vf0, vf1, vf2, vf3) = (vf[0] as i32, vf[1] as i32, vf[2] as i32, vf[3] as i32);
+        let tmp_h = n_pb_h + 3;
+        let ts = n_pb_w;
         let y_start = y_int - EPEL_EXTRA_BEFORE;
-        for j in 0..tmp_h {
-            let ry = y_start + j as i32;
-            for i in 0..n_pb_w {
-                let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in h_filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 1, ry, ref_w, ref_h);
+
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 1,
+            y_start,
+            x_int + n_pb_w as i32 + 2,
+            y_start + tmp_h as i32,
+        ) {
+            let ux = (x_int - 1) as usize;
+            let uy = y_start as usize;
+            for j in 0..tmp_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 3];
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let val = hf0 * s[i].to_i32()
+                        + hf1 * s[i + 1].to_i32()
+                        + hf2 * s[i + 2].to_i32()
+                        + hf3 * s[i + 3].to_i32();
+                    t[i] = val >> shift1;
                 }
-                tmp[j * MAX_PB_SIZE + i] = val >> shift1;
+            }
+        } else {
+            for j in 0..tmp_h {
+                let ry = y_start + j as i32;
+                let t = &mut tmp[j * ts..][..n_pb_w];
+                for i in 0..n_pb_w {
+                    let rx = x_int + i as i32;
+                    let val = hf0 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                        + hf1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                        + hf2 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                        + hf3 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h);
+                    t[i] = val >> shift1;
+                }
             }
         }
-        let tmp_off = EPEL_EXTRA_BEFORE as usize;
+
         for j in 0..n_pb_h {
+            let b = j * ts;
+            let t0 = &tmp[b..][..n_pb_w];
+            let t1 = &tmp[b + ts..][..n_pb_w];
+            let t2 = &tmp[b + 2 * ts..][..n_pb_w];
+            let t3 = &tmp[b + 3 * ts..][..n_pb_w];
+            let d = &mut dst[j * dst_stride..][..n_pb_w];
             for i in 0..n_pb_w {
-                let mut val: i32 = 0;
-                for (k, &coeff) in v_filter.iter().enumerate() {
-                    val += coeff as i32 * tmp[(tmp_off + j + k - 1) * MAX_PB_SIZE + i];
-                }
-                dst[j * dst_stride + i] = val >> 6;
+                let val = vf0 * t0[i] + vf1 * t1[i] + vf2 * t2[i] + vf3 * t3[i];
+                d[i] = val >> 6;
             }
         }
     }
 }
 
 /// Uni-directional chroma motion compensation (4-tap filter).
-///
-/// `x0_c, y0_c` are chroma-plane coordinates (i.e. already halved for 4:2:0).
-/// `mv_x_c, mv_y_c` are the halved MV components (still in eighth-pel units).
-/// `bit_depth` is the chroma bit depth.
-///
-/// Generic over `P: Pixel` for multi-bit-depth support.
 #[allow(clippy::too_many_arguments)]
 pub fn mc_chroma<P: Pixel>(
     dst: &mut [P],
@@ -440,7 +997,42 @@ pub fn mc_chroma<P: Pixel>(
     mv_y_c: i16,
     bit_depth: u8,
 ) {
-    // For 4:2:0, chroma MV has 3 fractional bits (eighth-pel).
+    let mut stack_tmp = [0i32; EPEL_TMP_ROWS * MAX_PB_SIZE];
+    mc_chroma_with_tmp(
+        dst,
+        dst_stride,
+        ref_plane,
+        ref_stride,
+        ref_w,
+        ref_h,
+        x0_c,
+        y0_c,
+        n_pb_w_c,
+        n_pb_h_c,
+        mv_x_c,
+        mv_y_c,
+        bit_depth,
+        &mut stack_tmp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma_with_tmp<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ref_w: i32,
+    ref_h: i32,
+    x0_c: i32,
+    y0_c: i32,
+    n_pb_w_c: usize,
+    n_pb_h_c: usize,
+    mv_x_c: i16,
+    mv_y_c: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+) {
     let x_frac = (mv_x_c & 7) as usize;
     let y_frac = (mv_y_c & 7) as usize;
     let x_int = x0_c + (mv_x_c >> 3) as i32;
@@ -451,9 +1043,29 @@ pub fn mc_chroma<P: Pixel>(
     let shift1 = (bit_depth as i32 - 8).max(0);
 
     if x_frac == 0 && y_frac == 0 {
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int,
+            x_int + n_pb_w_c as i32,
+            y_int + n_pb_h_c as i32,
+        ) {
+            let ux = x_int as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h_c {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w_c];
+                let d = &mut dst[j * dst_stride..][..n_pb_w_c];
+                d.copy_from_slice(s);
+            }
+            return;
+        }
         for j in 0..n_pb_h_c {
+            let d = &mut dst[j * dst_stride..][..n_pb_w_c];
             for i in 0..n_pb_w_c {
-                dst[j * dst_stride + i] = P::from_i32_clamped(
+                d[i] = P::from_i32_clamped(
                     ref_sample(
                         ref_plane,
                         ref_stride,
@@ -467,65 +1079,146 @@ pub fn mc_chroma<P: Pixel>(
             }
         }
     } else if y_frac == 0 {
-        let filter = &EPEL_FILTER[x_frac];
+        let f = &EPEL_FILTER[x_frac];
+        let (f0, f1, f2, f3) = (f[0] as i32, f[1] as i32, f[2] as i32, f[3] as i32);
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 1,
+            y_int,
+            x_int + n_pb_w_c as i32 + 2,
+            y_int + n_pb_h_c as i32,
+        ) {
+            let ux = (x_int - 1) as usize;
+            let uy = y_int as usize;
+            for j in 0..n_pb_h_c {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w_c + 3];
+                let d = &mut dst[j * dst_stride..][..n_pb_w_c];
+                for i in 0..n_pb_w_c {
+                    let val = f0 * s[i].to_i32()
+                        + f1 * s[i + 1].to_i32()
+                        + f2 * s[i + 2].to_i32()
+                        + f3 * s[i + 3].to_i32();
+                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h_c {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w_c];
             for i in 0..n_pb_w_c {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 1, ry, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h);
+                d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
             }
         }
     } else if x_frac == 0 {
-        let filter = &EPEL_FILTER[y_frac];
+        let f = &EPEL_FILTER[y_frac];
+        let (f0, f1, f2, f3) = (f[0] as i32, f[1] as i32, f[2] as i32, f[3] as i32);
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int,
+            y_int - 1,
+            x_int + n_pb_w_c as i32,
+            y_int + n_pb_h_c as i32 + 2,
+        ) {
+            let ux = x_int as usize;
+            let uy = (y_int - 1) as usize;
+            for j in 0..n_pb_h_c {
+                let b = (uy + j) * ref_stride + ux;
+                let r0 = &ref_plane[b..][..n_pb_w_c];
+                let r1 = &ref_plane[b + ref_stride..][..n_pb_w_c];
+                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w_c];
+                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w_c];
+                let d = &mut dst[j * dst_stride..][..n_pb_w_c];
+                for i in 0..n_pb_w_c {
+                    let val = f0 * r0[i].to_i32()
+                        + f1 * r1[i].to_i32()
+                        + f2 * r2[i].to_i32()
+                        + f3 * r3[i].to_i32();
+                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                }
+            }
+            return;
+        }
         for j in 0..n_pb_h_c {
             let ry = y_int + j as i32;
+            let d = &mut dst[j * dst_stride..][..n_pb_w_c];
             for i in 0..n_pb_w_c {
                 let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx, ry + k as i32 - 1, ref_w, ref_h);
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+                let val = f0 * ref_sample(ref_plane, ref_stride, rx, ry - 1, ref_w, ref_h)
+                    + f1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                    + f2 * ref_sample(ref_plane, ref_stride, rx, ry + 1, ref_w, ref_h)
+                    + f3 * ref_sample(ref_plane, ref_stride, rx, ry + 2, ref_w, ref_h);
+                d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
             }
         }
     } else {
-        let h_filter = &EPEL_FILTER[x_frac];
-        let v_filter = &EPEL_FILTER[y_frac];
-
-        let tmp_h = n_pb_h_c + (EPEL_EXTRA_BEFORE + EPEL_EXTRA_AFTER) as usize;
-        let mut tmp = [0i32; EPEL_TMP_ROWS * MAX_PB_SIZE];
-
+        let hf = &EPEL_FILTER[x_frac];
+        let vf = &EPEL_FILTER[y_frac];
+        let (hf0, hf1, hf2, hf3) = (hf[0] as i32, hf[1] as i32, hf[2] as i32, hf[3] as i32);
+        let (vf0, vf1, vf2, vf3) = (vf[0] as i32, vf[1] as i32, vf[2] as i32, vf[3] as i32);
+        let tmp_h = n_pb_h_c + 3;
+        let ts = n_pb_w_c;
         let y_start = y_int - EPEL_EXTRA_BEFORE;
-        for j in 0..tmp_h {
-            let ry = y_start + j as i32;
-            for i in 0..n_pb_w_c {
-                let rx = x_int + i as i32;
-                let mut val: i32 = 0;
-                for (k, &coeff) in h_filter.iter().enumerate() {
-                    val += coeff as i32
-                        * ref_sample(ref_plane, ref_stride, rx + k as i32 - 1, ry, ref_w, ref_h);
+
+        if ref_interior_ok(
+            ref_plane.len(),
+            ref_stride,
+            ref_w,
+            ref_h,
+            x_int - 1,
+            y_start,
+            x_int + n_pb_w_c as i32 + 2,
+            y_start + tmp_h as i32,
+        ) {
+            let ux = (x_int - 1) as usize;
+            let uy = y_start as usize;
+            for j in 0..tmp_h {
+                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w_c + 3];
+                let t = &mut tmp[j * ts..][..n_pb_w_c];
+                for i in 0..n_pb_w_c {
+                    let val = hf0 * s[i].to_i32()
+                        + hf1 * s[i + 1].to_i32()
+                        + hf2 * s[i + 2].to_i32()
+                        + hf3 * s[i + 3].to_i32();
+                    t[i] = val >> shift1;
                 }
-                tmp[j * MAX_PB_SIZE + i] = val >> shift1;
+            }
+        } else {
+            for j in 0..tmp_h {
+                let ry = y_start + j as i32;
+                let t = &mut tmp[j * ts..][..n_pb_w_c];
+                for i in 0..n_pb_w_c {
+                    let rx = x_int + i as i32;
+                    let val = hf0 * ref_sample(ref_plane, ref_stride, rx - 1, ry, ref_w, ref_h)
+                        + hf1 * ref_sample(ref_plane, ref_stride, rx, ry, ref_w, ref_h)
+                        + hf2 * ref_sample(ref_plane, ref_stride, rx + 1, ry, ref_w, ref_h)
+                        + hf3 * ref_sample(ref_plane, ref_stride, rx + 2, ry, ref_w, ref_h);
+                    t[i] = val >> shift1;
+                }
             }
         }
 
-        let tmp_off = EPEL_EXTRA_BEFORE as usize;
         for j in 0..n_pb_h_c {
+            let b = j * ts;
+            let t0 = &tmp[b..][..n_pb_w_c];
+            let t1 = &tmp[b + ts..][..n_pb_w_c];
+            let t2 = &tmp[b + 2 * ts..][..n_pb_w_c];
+            let t3 = &tmp[b + 3 * ts..][..n_pb_w_c];
+            let d = &mut dst[j * dst_stride..][..n_pb_w_c];
             for i in 0..n_pb_w_c {
-                let mut val: i32 = 0;
-                for (k, &coeff) in v_filter.iter().enumerate() {
-                    val += coeff as i32 * tmp[(tmp_off + j + k - 1) * MAX_PB_SIZE + i];
-                }
-                dst[j * dst_stride + i] =
-                    P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
+                let val = vf0 * t0[i] + vf1 * t1[i] + vf2 * t2[i] + vf3 * t3[i];
+                d[i] = P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
             }
         }
     }
@@ -578,31 +1271,26 @@ pub fn motion_compensation_pu<P: Pixel>(
     let bi_offset = crate::pixel::bipred_offset(bit_depth);
 
     if is_bi {
-        // Bi-prediction: compute L0 and L1 intermediates at i32 precision
-        // (before the final clip), then combine as specified by the HEVC spec:
-        //   output = clip((L0 + L1 + bipred_offset) >> bipred_shift)
-        // For 8-bit: shift = 7, offset = 64. For 10-bit: shift = 5, offset = 16.
-        let mut pred_l0_y = [0i32; MAX_PB_LUMA];
-        let mut pred_l1_y = [0i32; MAX_PB_LUMA];
+        // Bi-prediction using reusable PictureState::mc_scratch (zero per-PU stack memset).
         let w_c = w / 2;
         let h_c = h / 2;
-        let mut pred_l0_u = [0i32; MAX_PB_CHROMA];
-        let mut pred_l0_v = [0i32; MAX_PB_CHROMA];
-        let mut pred_l1_u = [0i32; MAX_PB_CHROMA];
-        let mut pred_l1_v = [0i32; MAX_PB_CHROMA];
 
-        // L0
         let l0_idx = mvf.ref_idx[0] as usize;
-        if l0_idx >= ref_frames_l0.len() {
+        let l1_idx = mvf.ref_idx[1] as usize;
+        if l0_idx >= ref_frames_l0.len() || l1_idx >= ref_frames_l1.len() {
             return;
         }
         let ref_pic_l0 = &ref_frames_l0[l0_idx];
+        let ref_pic_l1 = &ref_frames_l1[l1_idx];
+        let scratch = &mut state.mc_scratch;
+
+        // L0
         {
             let rw = ref_pic_l0.width as i32;
             let rh = ref_pic_l0.height as i32;
             let rs = ref_pic_l0.width as usize;
-            mc_luma_i32::<P>(
-                &mut pred_l0_y,
+            mc_luma_i32_with_tmp::<P>(
+                &mut scratch.pred_l0_y,
                 w,
                 P::extract_slice(&ref_pic_l0.y),
                 rs,
@@ -615,14 +1303,15 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mvf.mv[0].x,
                 mvf.mv[0].y,
                 bit_depth,
+                &mut scratch.tmp,
             );
             let rw_c = (ref_pic_l0.width / 2) as i32;
             let rh_c = (ref_pic_l0.height / 2) as i32;
             let rs_c = (ref_pic_l0.width / 2) as usize;
             let mv_x_c = mvf.mv[0].x;
             let mv_y_c = mvf.mv[0].y;
-            mc_chroma_i32::<P>(
-                &mut pred_l0_u,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut scratch.pred_l0_u,
                 w_c,
                 P::extract_slice(&ref_pic_l0.u),
                 rs_c,
@@ -635,9 +1324,10 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv_x_c,
                 mv_y_c,
                 bit_depth,
+                &mut scratch.tmp,
             );
-            mc_chroma_i32::<P>(
-                &mut pred_l0_v,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut scratch.pred_l0_v,
                 w_c,
                 P::extract_slice(&ref_pic_l0.v),
                 rs_c,
@@ -650,21 +1340,17 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv_x_c,
                 mv_y_c,
                 bit_depth,
+                &mut scratch.tmp,
             );
         }
 
         // L1
-        let l1_idx = mvf.ref_idx[1] as usize;
-        if l1_idx >= ref_frames_l1.len() {
-            return;
-        }
-        let ref_pic_l1 = &ref_frames_l1[l1_idx];
         {
             let rw = ref_pic_l1.width as i32;
             let rh = ref_pic_l1.height as i32;
             let rs = ref_pic_l1.width as usize;
-            mc_luma_i32::<P>(
-                &mut pred_l1_y,
+            mc_luma_i32_with_tmp::<P>(
+                &mut scratch.pred_l1_y,
                 w,
                 P::extract_slice(&ref_pic_l1.y),
                 rs,
@@ -677,14 +1363,15 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mvf.mv[1].x,
                 mvf.mv[1].y,
                 bit_depth,
+                &mut scratch.tmp,
             );
             let rw_c = (ref_pic_l1.width / 2) as i32;
             let rh_c = (ref_pic_l1.height / 2) as i32;
             let rs_c = (ref_pic_l1.width / 2) as usize;
             let mv_x_c = mvf.mv[1].x;
             let mv_y_c = mvf.mv[1].y;
-            mc_chroma_i32::<P>(
-                &mut pred_l1_u,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut scratch.pred_l1_u,
                 w_c,
                 P::extract_slice(&ref_pic_l1.u),
                 rs_c,
@@ -697,9 +1384,10 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv_x_c,
                 mv_y_c,
                 bit_depth,
+                &mut scratch.tmp,
             );
-            mc_chroma_i32::<P>(
-                &mut pred_l1_v,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut scratch.pred_l1_v,
                 w_c,
                 P::extract_slice(&ref_pic_l1.v),
                 rs_c,
@@ -712,35 +1400,34 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv_x_c,
                 mv_y_c,
                 bit_depth,
+                &mut scratch.tmp,
             );
         }
 
         // Combine at i32 precision: (L0 + L1 + bipred_offset) >> bipred_shift, then clip.
         let y_off = (y0 as usize) * y_stride + (x0 as usize);
-        for j in 0..h {
-            for i in 0..w {
-                let idx = j * w + i;
-                let avg = (pred_l0_y[idx] + pred_l1_y[idx] + bi_offset) >> bi_shift;
-                let dst_idx = y_off + j * y_stride + i;
-                if dst_idx < state.y_plane.len() {
-                    state.y_plane[dst_idx] = P::from_i32_clamped(avg, bit_depth);
+        if y_off + (h.saturating_sub(1)) * y_stride + w <= state.y_plane.len() {
+            for j in 0..h {
+                let p0 = &state.mc_scratch.pred_l0_y[j * w..][..w];
+                let p1 = &state.mc_scratch.pred_l1_y[j * w..][..w];
+                let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
+                for i in 0..w {
+                    dy[i] = P::from_i32_clamped((p0[i] + p1[i] + bi_offset) >> bi_shift, bit_depth);
                 }
             }
         }
         let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
-        for j in 0..h_c {
-            for i in 0..w_c {
-                let idx = j * w_c + i;
-                let dst_idx = c_off + j * uv_stride + i;
-                if dst_idx < state.u_plane.len() {
-                    state.u_plane[dst_idx] = P::from_i32_clamped(
-                        (pred_l0_u[idx] + pred_l1_u[idx] + bi_offset) >> bi_shift,
-                        bit_depth,
-                    );
-                    state.v_plane[dst_idx] = P::from_i32_clamped(
-                        (pred_l0_v[idx] + pred_l1_v[idx] + bi_offset) >> bi_shift,
-                        bit_depth,
-                    );
+        if c_off + (h_c.saturating_sub(1)) * uv_stride + w_c <= state.u_plane.len() {
+            for j in 0..h_c {
+                let u0 = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
+                let u1 = &state.mc_scratch.pred_l1_u[j * w_c..][..w_c];
+                let v0 = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
+                let v1 = &state.mc_scratch.pred_l1_v[j * w_c..][..w_c];
+                let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
+                let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
+                for i in 0..w_c {
+                    du[i] = P::from_i32_clamped((u0[i] + u1[i] + bi_offset) >> bi_shift, bit_depth);
+                    dv[i] = P::from_i32_clamped((v0[i] + v1[i] + bi_offset) >> bi_shift, bit_depth);
                 }
             }
         }
@@ -749,7 +1436,7 @@ pub fn motion_compensation_pu<P: Pixel>(
         let (ref_list, mv, ref_idx, use_l0) = if is_l0 {
             let idx = mvf.ref_idx[0] as usize;
             if idx >= ref_frames_l0.len() {
-                return; // malformed stream — ref index out of bounds
+                return;
             }
             (&ref_frames_l0[idx], mvf.mv[0], idx, true)
         } else {
@@ -766,13 +1453,11 @@ pub fn motion_compensation_pu<P: Pixel>(
         };
 
         if !weighted_pred_flag {
-            // Non-weighted uni-prediction: MC directly into the picture planes.
-            // Write luma MC result directly to state.y_plane at the PU offset.
             let ref_y = P::extract_slice(&ref_list.y);
             let ref_u = P::extract_slice(&ref_list.u);
             let ref_v = P::extract_slice(&ref_list.v);
             let y_off = (y0 as usize) * y_stride + (x0 as usize);
-            mc_luma::<P>(
+            mc_luma_with_tmp::<P>(
                 &mut state.y_plane[y_off..],
                 y_stride,
                 ref_y,
@@ -786,6 +1471,7 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.x,
                 mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
 
             let w_c = w / 2;
@@ -795,11 +1481,9 @@ pub fn motion_compensation_pu<P: Pixel>(
             let ref_w_c = (ref_list.width / 2) as i32;
             let ref_h_c = (ref_list.height / 2) as i32;
             let ref_uv_stride = (ref_list.width / 2) as usize;
-            let mv_x_c = mv.x as i32;
-            let mv_y_c = mv.y as i32;
 
             let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
-            mc_chroma::<P>(
+            mc_chroma_with_tmp::<P>(
                 &mut state.u_plane[c_off..],
                 uv_stride,
                 ref_u,
@@ -810,11 +1494,12 @@ pub fn motion_compensation_pu<P: Pixel>(
                 y0_c,
                 w_c,
                 h_c,
-                mv_x_c as i16,
-                mv_y_c as i16,
+                mv.x,
+                mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
-            mc_chroma::<P>(
+            mc_chroma_with_tmp::<P>(
                 &mut state.v_plane[c_off..],
                 uv_stride,
                 ref_v,
@@ -825,13 +1510,12 @@ pub fn motion_compensation_pu<P: Pixel>(
                 y0_c,
                 w_c,
                 h_c,
-                mv_x_c as i16,
-                mv_y_c as i16,
+                mv.x,
+                mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
         } else {
-            // Weighted uni-prediction: compute MC at i16 precision, then apply
-            // weight/offset per HEVC spec 8.5.3.3.4.1 / FFmpeg put_hevc_qpel_uni_w.
             let wt = pred_weight_table;
             let (luma_w, luma_o, chroma_w, chroma_o, luma_denom, chroma_denom) = if use_l0 {
                 (
@@ -853,10 +1537,8 @@ pub fn motion_compensation_pu<P: Pixel>(
                 )
             };
 
-            // Luma: MC into i32 intermediate, then apply weight.
-            let mut pred_y = [0i32; MAX_PB_LUMA];
-            mc_luma_i32::<P>(
-                &mut pred_y,
+            mc_luma_i32_with_tmp::<P>(
+                &mut state.mc_scratch.pred_l0_y,
                 w,
                 P::extract_slice(&ref_list.y),
                 ref_list.width as usize,
@@ -869,31 +1551,23 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.x,
                 mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
-            // Apply weighted prediction: spec 8.5.3.3.4.1
-            // For uni-pred weighted: log2WD = luma_log2_weight_denom + (bit_depth - 8)
-            // For 8-bit: log2WD = luma_log2_weight_denom
-            // FFmpeg's put_hevc_qpel_uni_w uses:
-            //   (((val >> (14 - 8)) * weight + (1 << (log2WD + 14 - 8 - 1))) >> (log2WD + 14 - 8)) + offset
-            // The i32 intermediate from mc_luma_i32 is at (14 - bit_depth)
-            // bits of extra precision. Weighted pred: clip((pred * weight +
-            // round) >> (mc_shift + denom)) + offset.
             let mc_sh = crate::pixel::mc_shift(bit_depth) as i32;
             let shift = mc_sh + luma_denom as i32;
             let round = if shift > 0 { 1i32 << (shift - 1) } else { 0 };
             let y_off = (y0 as usize) * y_stride + (x0 as usize);
-            for j in 0..h {
-                for i in 0..w {
-                    let val = pred_y[j * w + i];
-                    let weighted = ((val * luma_w + round) >> shift) + luma_o;
-                    let dst_idx = y_off + j * y_stride + i;
-                    if dst_idx < state.y_plane.len() {
-                        state.y_plane[dst_idx] = P::from_i32_clamped(weighted, bit_depth);
+            if y_off + (h.saturating_sub(1)) * y_stride + w <= state.y_plane.len() {
+                for j in 0..h {
+                    let py = &state.mc_scratch.pred_l0_y[j * w..][..w];
+                    let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
+                    for i in 0..w {
+                        let weighted = ((py[i] * luma_w + round) >> shift) + luma_o;
+                        dy[i] = P::from_i32_clamped(weighted, bit_depth);
                     }
                 }
             }
 
-            // Chroma: similar weighted path.
             let w_c = w / 2;
             let h_c = h / 2;
             let ref_w_c = (ref_list.width / 2) as i32;
@@ -906,10 +1580,8 @@ pub fn motion_compensation_pu<P: Pixel>(
                 0
             };
 
-            let mut pred_u = [0i32; MAX_PB_CHROMA];
-            let mut pred_v = [0i32; MAX_PB_CHROMA];
-            mc_chroma_i32::<P>(
-                &mut pred_u,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut state.mc_scratch.pred_l0_u,
                 w_c,
                 P::extract_slice(&ref_list.u),
                 ref_uv_stride,
@@ -922,9 +1594,10 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.x,
                 mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
-            mc_chroma_i32::<P>(
-                &mut pred_v,
+            mc_chroma_i32_with_tmp::<P>(
+                &mut state.mc_scratch.pred_l0_v,
                 w_c,
                 P::extract_slice(&ref_list.v),
                 ref_uv_stride,
@@ -937,24 +1610,27 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.x,
                 mv.y,
                 bit_depth,
+                &mut state.mc_scratch.tmp,
             );
 
             let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
-            for j in 0..h_c {
-                for i in 0..w_c {
-                    let idx = j * w_c + i;
-                    let dst_idx = c_off + j * uv_stride + i;
-                    if dst_idx < state.u_plane.len() {
-                        let wu = chroma_w[0] as i32;
-                        let ou = chroma_o[0] as i32;
-                        state.u_plane[dst_idx] = P::from_i32_clamped(
-                            ((pred_u[idx] * wu + c_round) >> c_shift) + ou,
+            if c_off + (h_c.saturating_sub(1)) * uv_stride + w_c <= state.u_plane.len() {
+                let wu = chroma_w[0] as i32;
+                let ou = chroma_o[0] as i32;
+                let wv = chroma_w[1] as i32;
+                let ov = chroma_o[1] as i32;
+                for j in 0..h_c {
+                    let pu = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
+                    let pv = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
+                    let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
+                    let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
+                    for i in 0..w_c {
+                        du[i] = P::from_i32_clamped(
+                            ((pu[i] * wu + c_round) >> c_shift) + ou,
                             bit_depth,
                         );
-                        let wv = chroma_w[1] as i32;
-                        let ov = chroma_o[1] as i32;
-                        state.v_plane[dst_idx] = P::from_i32_clamped(
-                            ((pred_v[idx] * wv + c_round) >> c_shift) + ov,
+                        dv[i] = P::from_i32_clamped(
+                            ((pv[i] * wv + c_round) >> c_shift) + ov,
                             bit_depth,
                         );
                     }

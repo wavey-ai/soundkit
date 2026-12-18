@@ -279,6 +279,10 @@ pub struct Decoder {
     /// Phase 3d-2: RefPicList1 for the current B slice. Empty for P and I
     /// slices. Consumed by Phase 3d-5 AMVP.
     current_ref_list_l1: Vec<Rc<DecodedPicture>>,
+    /// Recycled PictureState buffers (avoids rebuilding Z-scan tables & metadata vecs per frame).
+    recycled_state: Option<PictureStateEnum>,
+    /// Worker thread count for parallel deblocking and SAO.
+    threads: usize,
 }
 
 /// Crop a decoded picture's planes to the conformance window and build a Frame.
@@ -372,6 +376,11 @@ fn crop_frame<P: Pixel>(
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configure worker thread count for parallel deblocking and SAO.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
     }
 
     /// Feed one NAL unit. Returns `Ok(Some(frame))` when a picture has just
@@ -673,11 +682,17 @@ impl Decoder {
                 self.current_ref_list_l1 = l1;
             }
 
-            // Populate `tab_tile_id` on the fresh picture state so intra
+            // Populate `tab_tile_id` on the fresh (or recycled) picture state so intra
             // availability checks can see it. Create the right pixel type
             // based on the SPS bit depth.
             let ps_enum = if sps.bit_depth_luma > 8 {
-                let mut ps = PictureState::<u16>::new(sps);
+                let mut ps = match self.recycled_state.take() {
+                    Some(PictureStateEnum::U16(mut reused)) if reused.matches_sps(sps) => {
+                        reused.reset_after_dpb_take(sps);
+                        reused
+                    }
+                    _ => PictureState::<u16>::new(sps),
+                };
                 let n = ps.tab_tile_id.len();
                 ps.tab_tile_id.copy_from_slice(&tile_tables.tile_id[..n]);
                 ps.qpy_pred = sh.slice_qp_y;
@@ -685,16 +700,15 @@ impl Decoder {
                 ps.first_qp_group = !sh.dependent_slice_segment_flag;
                 PictureStateEnum::U16(ps)
             } else {
-                let mut ps = PictureState::<u8>::new(sps);
+                let mut ps = match self.recycled_state.take() {
+                    Some(PictureStateEnum::U8(mut reused)) if reused.matches_sps(sps) => {
+                        reused.reset_after_dpb_take(sps);
+                        reused
+                    }
+                    _ => PictureState::<u8>::new(sps),
+                };
                 let n = ps.tab_tile_id.len();
                 ps.tab_tile_id.copy_from_slice(&tile_tables.tile_id[..n]);
-                // QP-prediction state (spec 8.6.1 / FFmpeg hevcdec.c:3066-3069):
-                // at the first independent segment of a picture, seed `qpy_pred`
-                // and `last_qp_y` from `slice_qp` and arm `first_qp_group` so the
-                // first QP group predicts from `slice_qp` (fallback when left /
-                // above neighbors are unavailable). When `cu_qp_delta_enabled_flag
-                // = 0` nothing else updates `last_qp_y`, so it correctly stays at
-                // `slice_qp` for every CU.
                 ps.qpy_pred = sh.slice_qp_y;
                 ps.last_qp_y = sh.slice_qp_y;
                 ps.first_qp_group = !sh.dependent_slice_segment_flag;
@@ -964,12 +978,13 @@ impl Decoder {
         let chroma_format_idc = sps.chroma_format_idc;
         let bd = sps.bit_depth_luma;
 
+        let threads = self.threads.max(1);
         // Run deblock + SAO + crop + DPB insert, dispatching on pixel type.
         let emitted_frame = with_picture_state!(&mut pic.state, |state| {
             if !deblock_disabled {
-                crate::deblock::deblock_picture(state, sps, pps, &last_sh_for_filters);
+                crate::deblock::deblock_picture_mt(state, sps, pps, &last_sh_for_filters, threads);
             }
-            crate::sao::apply_sao_picture(state, sps, &last_sh_for_filters);
+            crate::sao::apply_sao_picture_mt(state, sps, &last_sh_for_filters, threads);
 
             crop_frame(
                 state,
@@ -1054,6 +1069,7 @@ impl Decoder {
         *decoded_pic.output.borrow_mut() = true;
         self.dpb.insert(decoded_pic);
         self.dpb.cleanup_unused();
+        self.recycled_state = Some(pic.state);
 
         Ok(Some(emitted_frame))
     }

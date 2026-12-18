@@ -73,10 +73,11 @@ impl FrameSurfacePool {
     }
 }
 
-/// Stateful pure-Rust seek preroll classifier supporting H.264, HEVC, AV1, and intra codecs.
+/// Stateful pure-Rust seek preroll classifier supporting H.264, HEVC, AV1, AV2, and intra codecs.
 #[derive(Clone, Debug, Default)]
 pub struct SeekPrerollFilter {
     av1_seq: Option<Av1SeqState>,
+    av2_session: soundkit_av2::Av2Session,
 }
 
 impl SeekPrerollFilter {
@@ -90,6 +91,12 @@ impl SeekPrerollFilter {
         self.parse_av1_obus(obus);
     }
 
+    /// Feed out-of-band AV2 configuration OBUs (e.g., from `av2C`) so the filter
+    /// can classify AV2 temporal units by `refresh_frame_flags`.
+    pub fn feed_av2_config_obus(&mut self, obus: &[u8]) {
+        let _ = self.av2_session.feed_config_obus(obus);
+    }
+
     /// Classify one access unit in decode order for seek preroll skipping.
     pub fn classify(&mut self, codec: VideoCodec, access_unit: &[u8]) -> SeekFrameDisposition {
         match codec {
@@ -97,6 +104,13 @@ impl SeekPrerollFilter {
             VideoCodec::H264 => classify_h264_annex_b(access_unit),
             VideoCodec::Hevc => classify_hevc_annex_b(access_unit),
             VideoCodec::Av1 => self.parse_av1_obus(access_unit),
+            VideoCodec::Av2 => match self.av2_session.classify_seek(access_unit) {
+                soundkit_av2::Av2SeekDisposition::KeyFrame => SeekFrameDisposition::KeyFrame,
+                soundkit_av2::Av2SeekDisposition::Reference => SeekFrameDisposition::Reference,
+                soundkit_av2::Av2SeekDisposition::DroppableNonRef => {
+                    SeekFrameDisposition::DroppableNonRef
+                }
+            },
             VideoCodec::Vp9 => classify_vp9_frame(access_unit),
         }
     }

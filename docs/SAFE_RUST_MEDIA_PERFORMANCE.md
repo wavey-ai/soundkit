@@ -96,7 +96,24 @@ Measured on `real_4k_hdr10_1frame.raw` (10-bit `yuv420p10le`):
 
 `soundkit-image-ops::yuv_scale` also supports 8-, 10-, and 12-bit 4:2:0 / 4:2:2 / 4:4:4 planar YUV inputs, BT.709 / BT.2020 color matrices, and PQ (ST 2084) + HLG → SDR BT.709 tone-mapping via 1,024-entry precomputed LUTs.
 
-### 2.5 End-to-End Cold Open + Seek + Decode + 4K→1080p Lanczos3 BGRA Thumbnail
+### 2.5 Pure-Rust 4K Inter-Frame Video Codecs (H.264, HEVC HDR10, AV1 — Zero C, Zero ASM)
+
+Using the same cache-conscious, slice-vectorized, and lock-free parallel principles across SoundKit's vendored pure-Rust inter-frame decoders (`vendor/rust_h265` with `#![forbid(unsafe_code)]`, `vendor/rusty_h264-decoder` with `#![forbid(unsafe_code)]`, and `vendor/rusty_av1d` with `--no-default-features`), measured on Apple M4 with 100% bit-exact FNV-64 pixel verification:
+
+| 4K Workload | Initial Baseline (1T) | Optimized Safe/Pure Rust (1T / 10T) | Speedup | Key Optimizations |
+| --- | ---: | ---: | ---: | --- |
+| 4K AV1 8-bit (`real_4k_av1_8b.mp4`, 32f) | `16.76 fps` | **`21.87`** / **`70.44 fps`** | **4.20×** | Wired `VideoDecoder::with_threads` (`max_frame_delay=0` + non-stalling pipelined `get_picture`), const-generic slice-vectorized CDEF (`cdef_filter_block_rust`), and row-sliced 7-tap Wiener loop restoration (`hash=58ff476ae2182398`). |
+| 4K HEVC HDR10 10-bit (`jf_4k_hevc_hdr10_40m.mp4`, 16f) | `13.49 fps` | **`47.99`** / **`50.62 fps`** | **3.56× / 3.75×** | Added `#![forbid(unsafe_code)]`, interior slice fast paths for 8-tap luma & 4-tap chroma MC, reusable `McScratch` (eliminating 100+ KiB/PU stack memset), `PictureState` buffer recycling, and `std::thread::scope` deblocking & SAO (`hash=3b285e77f8c7afb2`). |
+| 4K H.264 High (`jf_4k_avc_40m.mp4`, 60f) | `24.19 fps` | **`45.09 fps`** (10T) | **1.86×** | Wired `decode_stream_threaded_sink` into `VideoDecoder::with_threads`, enabled row-progress frame-MT by default after fixing DPB snapshot ordering, IDR GOP isolation, and submit-side `frame_num` tracking (`hash=b17942de224b316a`). |
+
+### 2.6 Hardware-Accelerated Scrubbing (`soundkit-video-hw`) and Clean-Room AV2 (`soundkit-av2`)
+
+- **`soundkit-video-hw`**: Isolates OS GPU driver FFI from `soundkit-video` (keeping `soundkit-video` strictly `#![forbid(unsafe_code)]`) with a `#![forbid(unsafe_code)]` scrubbing engine (`HwScrubSession`, strict-FIFO `HwSurfacePool`, `Mp4FastIndex` O(log N) keyframe seek, and `SeekPrerollFilter` dropping non-reference packets before GPU submission), paired with:
+  - **macOS VideoToolbox** (`VideoToolboxBackend`, zero C source files): live Apple M4 Media Engine scrubbing achieves **`2.43–2.54 ms`** on 4K60 10-bit HDR10 HEVC (`P010`), **`4.40–4.98 ms`** on 4K60 H.264 (`NV12`), and skips **45.9%** of preroll packets (17/37 frames) on B-frame H.264 streams while using `kVTDecodeFrame_DoNotOutputFrame` on preroll references.
+  - **Windows D3D11VA** (`D3D11VaBackend`, zero C source files, pure-Rust COM vtables to `d3d11.dll`, cross-compile verified on `x86_64-pc-windows-gnu`): strict-FIFO `D3D11SurfaceRing` over `D3D11_BIND_DECODER` `Texture2D` array slices with staging readback skipped on preroll frames.
+- **`soundkit-av2`**: Zero-dependency, `#![forbid(unsafe_code)]` AOM AV2 v1.0.0 foundation crate (native + `wasm32-unknown-unknown`) implementing OBU/LEB128 framing, `av2C` parsing, Sequence Header (including 256×256 superblocks, CCSO/GDF flags, 8/10/12-bit color config), Frame Header (`refresh_frame_flags` seek preroll classification wired into `SeekPrerollFilter`), multi-tile group splitting, 15-bit multisymbol adaptive EC range coding, and intra/4×4 inverse-transform kernels.
+
+### 2.7 End-to-End Cold Open + Seek + Decode + 4K→1080p Lanczos3 BGRA Thumbnail
 
 Full disk-to-BGRA latency (cold `File::open` → `Mp4FastIndex::open` → O(log N) seek → read compressed packet → multi-threaded pure-Rust decode → Lanczos3 4K→1080p BGRA):
 
@@ -106,7 +123,7 @@ Full disk-to-BGRA latency (cold `File::open` → `Mp4FastIndex::open` → O(log 
 | 4K DNxHR HQX 10-bit | **`18.1 ms`** |
 | 4K ProRes 4444 12-bit | **`24.5 ms`** |
 
-### 2.6 Consistency Across SoundKit's Audio Stack
+### 2.8 Consistency Across SoundKit's Audio Stack
 
 The same architectural pattern holds across SoundKit's owned pure-Rust audio codecs (documented in [`README.md`](../README.md)):
 
@@ -213,8 +230,8 @@ Being clear about what this proves — and what it does *not* prove — matters 
 2. **Inter-frame video codecs (H.264, HEVC, VP9, AV1) vs. hardware decode.**
    Mature assembly-heavy inter-frame decoders (such as `dav1d` or `libavcodec` SIMD paths) represent decades of hand-optimized motion compensation, loop filtering, and CABAC/symbol kernels. SoundKit's `soundkit-video` crate provides bounded, deterministic, zero-`unsafe` pure-Rust software decode across native and WASM, plus pure-Rust **`SeekPrerollFilter`** (which identifies droppable non-reference B/trailing frames during seek preroll for H.264, HEVC, VP9, and AV1) and **`FrameSurfacePool`** (FIFO frame-buffer recycling). For high-bitrate 4K/8K interactive playback on end-user devices, SoundKit's [Platform Integration Policy](../README.md#platform-integration-policy) pairs SoundKit's deterministic containers, seek indexing, and preroll filtering with OS GPU hardware decode (VideoToolbox, WebCodecs, D3D11VA) whenever available.
 
-3. **Draft / unreleased codecs (AV2).**
-   `soundkit-video` includes pure-Rust AV2 OBU stream inspection (`inspect_av2_obu_stream`) for container probing and bitstream analysis, while full pixel decode waits for a finalized AV2 specification.
+3. **AV2 v1.0.0 full-profile pixel decode (`soundkit-av2`).**
+   AOM finalized AV2 v1.0.0 in May 2026 with ~5× the decode tool complexity of AV1. `soundkit-av2` establishes SoundKit's zero-dependency, `#![forbid(unsafe_code)]` pure-Rust AV2 core (OBU/`av2C` framing, Sequence/Frame Headers, 256×256 superblock & CCSO/GDF metadata, multi-tile group splitting, AV2 `SeekPrerollFilter` classification, 15-bit multisymbol EC range coding, and intra/transform kernels); full-profile inter-frame pixel decoding with CCSO/GDF/warped-motion bit-exact conformance will expand incrementally as public AV2 v1.0.0 conformance bitstreams mature.
 
 4. **Security boundary on untrusted media.**
    Media parsers and decoders are historically among the highest-severity CVE surfaces in browsers, phones, and servers (out-of-bounds writes, integer-overflow allocations, use-after-free). Enforcing `#![forbid(unsafe_code)]` plus bounded pre-allocation checks across demuxers, codecs, GIF, and HDR scalers means untrusted media files cannot trigger memory corruption — even on native server or desktop deployments — without sacrificing speed.

@@ -73,7 +73,7 @@ fn main() {
     let mut decoder = VideoDecoder::new(codec).unwrap_or_else(|error| fail(error));
     let result = match codec {
         VideoCodec::H264 | VideoCodec::Hevc => decoder.decode_stream(&data),
-        VideoCodec::Vp9 | VideoCodec::Av1 => decode_ivf(&mut decoder, &data),
+        VideoCodec::Vp9 | VideoCodec::Av1 | VideoCodec::Av2 => decode_ivf(&mut decoder, &data),
         VideoCodec::ProRes => decode_prores(&mut decoder, &data),
         VideoCodec::DnxHd => decoder.decode(&data, None, None),
     };

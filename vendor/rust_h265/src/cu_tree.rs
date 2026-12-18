@@ -161,6 +161,32 @@ pub struct SliceParams {
 /// and stores the decoded luma intra prediction mode for downstream use.
 /// `y_plane`/`u_plane`/`v_plane` are the reconstructed picture planes that
 /// `decode_transform_unit` writes prediction + residual into.
+/// Reusable per-picture scratch buffers for motion compensation so individual
+/// PUs never stack-zero 48-100 KiB arrays on every inter block.
+pub struct McScratch {
+    pub pred_l0_y: Vec<i32>,
+    pub pred_l1_y: Vec<i32>,
+    pub pred_l0_u: Vec<i32>,
+    pub pred_l0_v: Vec<i32>,
+    pub pred_l1_u: Vec<i32>,
+    pub pred_l1_v: Vec<i32>,
+    pub tmp: Vec<i32>,
+}
+
+impl Default for McScratch {
+    fn default() -> Self {
+        Self {
+            pred_l0_y: vec![0i32; 64 * 64],
+            pred_l1_y: vec![0i32; 64 * 64],
+            pred_l0_u: vec![0i32; 32 * 32],
+            pred_l0_v: vec![0i32; 32 * 32],
+            pred_l1_u: vec![0i32; 32 * 32],
+            pred_l1_v: vec![0i32; 32 * 32],
+            tmp: vec![0i32; 71 * 64],
+        }
+    }
+}
+
 pub struct PictureState<P: Pixel> {
     pub width: u32,
     pub height: u32,
@@ -267,6 +293,8 @@ pub struct PictureState<P: Pixel> {
     /// tb_mask = (1 << (ctb_log2 - min_tb_log2)) * pic_width_in_ctbs - 1
     /// Actually, the number of min-TBs across the picture width.
     pub min_tb_width: usize,
+    /// Reusable motion-compensation scratch buffers (zero per-PU stack memset).
+    pub mc_scratch: McScratch,
 }
 
 impl<P: Pixel> PictureState<P> {
@@ -418,7 +446,62 @@ impl<P: Pixel> PictureState<P> {
                 let pic_w_in_ctbs = w.div_ceil(ctb_size);
                 (pic_w_in_ctbs * tb_per_ctb) as usize
             },
+            mc_scratch: McScratch::default(),
         }
+    }
+
+    /// Reuse existing metadata tables, Z-scan table, and `mc_scratch` for a new
+    /// picture with matching geometry after `take_planes_and_mvf()` moved out
+    /// the pixel planes and `tab_mvf`.
+    pub fn matches_sps(&self, sps: &Sps) -> bool {
+        self.width == sps.pic_width_in_luma_samples
+            && self.height == sps.pic_height_in_luma_samples
+            && self.bit_depth == sps.bit_depth_luma
+            && self.log2_min_cb_size == sps.min_cb_log2_size_y
+            && self.log2_ctb_size == sps.ctb_log2_size_y
+            && self.log2_min_tb_size == sps.min_tb_log2_size_y as u32
+    }
+
+    pub fn reset_after_dpb_take(&mut self, sps: &Sps) {
+        let ctb_size = 1u32 << self.log2_ctb_size;
+        let w_aligned = sps.pic_width_in_luma_samples.div_ceil(ctb_size) * ctb_size;
+        let h_aligned = sps.pic_height_in_luma_samples.div_ceil(ctb_size) * ctb_size;
+        let min_pu_height = (h_aligned >> self.log2_min_pu_size) as usize;
+
+        self.y_plane = vec![P::zero(); (w_aligned * h_aligned) as usize];
+        self.u_plane = vec![P::zero(); ((w_aligned / 2) * (h_aligned / 2)) as usize];
+        self.v_plane = vec![P::zero(); ((w_aligned / 2) * (h_aligned / 2)) as usize];
+        self.tab_mvf = vec![MvField::default(); self.min_pu_width * min_pu_height];
+
+        self.tab_ct_depth.fill(0);
+        self.tab_ipm.fill(INTRA_DC);
+        self.tab_qp_y.fill(0);
+        self.bs_vertical.fill(0);
+        self.bs_horizontal.fill(0);
+        self.tab_cbf_luma.fill(0);
+        for s in &mut self.sao_params {
+            *s = crate::sao::SaoParams::default();
+        }
+        self.tab_slice_addr_rs.fill(-1);
+        self.filter_slice_edges.fill(true);
+        self.tab_skip_flag.fill(0);
+
+        self.last_luma_pred_mode = 0;
+        self.last_chroma_pred_mode = 0;
+        self.cu_count = 0;
+        self.last_split_transform_flag = false;
+        self.last_cbf_luma = false;
+        self.last_cbf_cb = false;
+        self.last_cbf_cr = false;
+        self.last_cu_qp_delta = 0;
+        self.is_cu_qp_delta_coded = false;
+        self.is_cu_chroma_qp_offset_coded = false;
+        self.cu_qp_offset_cb = 0;
+        self.cu_qp_offset_cr = 0;
+        self.last_qp_y = 0;
+        self.qpy_pred = 0;
+        self.first_qp_group = false;
+        self.last_luma_residual = None;
     }
 
     /// Look up the Z-scan order address for a min-TB at picture position
