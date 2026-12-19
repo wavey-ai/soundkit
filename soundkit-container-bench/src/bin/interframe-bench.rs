@@ -12,7 +12,7 @@ use soundkit_video::{
 use std::env;
 use std::fs::File;
 use std::hint::black_box;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
 fn fnv64_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -150,11 +150,91 @@ fn run_once(
     Ok((frames_out, hash, dt))
 }
 
+fn write_frame_raw<W: Write>(out: &mut W, frame: &VideoFrame) -> Result<(), String> {
+    let bpp = if frame.bit_depth > 8 { 2usize } else { 1usize };
+    for p in &frame.planes {
+        let row_bytes = p.width as usize * bpp;
+        let expected_tight = row_bytes * p.height as usize;
+        if p.data.len() == expected_tight {
+            out.write_all(&p.data).map_err(|e| e.to_string())?;
+        } else {
+            let stride = p.stride as usize;
+            let stride_bytes = if stride >= row_bytes {
+                stride
+            } else {
+                stride * bpp
+            };
+            for y in 0..p.height as usize {
+                let start = y * stride_bytes;
+                out.write_all(&p.data[start..start + row_bytes])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dump_raw(path: &str, threads: usize, max_frames: usize) -> Result<(), String> {
+    let stream = load_mp4_stream(path, max_frames)?;
+    let mut dec = VideoDecoder::new(stream.codec)?.with_threads(threads);
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let mut written = 0usize;
+
+    if stream.codec == VideoCodec::H264 && threads > 1 {
+        let mut write_err: Option<String> = None;
+        dec.decode_stream_with(&stream.annex_b_stream, |f| {
+            if write_err.is_none() && written < max_frames {
+                if let Err(e) = write_frame_raw(&mut out, &f) {
+                    write_err = Some(e);
+                } else {
+                    written += 1;
+                }
+            }
+        })?;
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+    } else {
+        if !stream.config.is_empty() {
+            if stream.codec == VideoCodec::Av1 {
+                dec.feed_av1_config_obus(&stream.config);
+            }
+            for f in dec.decode(&stream.config, None, None)? {
+                if written < max_frames {
+                    write_frame_raw(&mut out, &f)?;
+                    written += 1;
+                }
+            }
+        }
+        for (i, pkt) in stream.packets.iter().enumerate() {
+            for f in dec.decode(pkt, Some(i as i64), None)? {
+                if written < max_frames {
+                    write_frame_raw(&mut out, &f)?;
+                    written += 1;
+                }
+            }
+        }
+        for f in dec.flush()? {
+            if written < max_frames {
+                write_frame_raw(&mut out, &f)?;
+                written += 1;
+            }
+        }
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 5 && args[1] == "dump-raw" {
+        let threads: usize = args[3].parse().map_err(|_| "bad threads")?;
+        let max_frames: usize = args[4].parse().map_err(|_| "bad max_frames")?;
+        return dump_raw(&args[2], threads, max_frames);
+    }
     if args.len() < 4 {
         return Err(
-            "usage: interframe-bench <path.mp4> <threads> <max_frames> [rounds]".to_string(),
+            "usage: interframe-bench <path.mp4> <threads> <max_frames> [rounds] | dump-raw <path.mp4> <threads> <max_frames>".to_string(),
         );
     }
     let path = &args[1];

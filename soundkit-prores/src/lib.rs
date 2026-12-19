@@ -1024,17 +1024,206 @@ fn idct_and_put(
     plane_stride: usize,
     plane: &mut [u16],
 ) {
-    let (min_v, max_v, bias_post, cshift): (i32, i32, i32, u32) = if bit_depth == 12 {
-        (16, 4079, 2048, 19)
-    } else {
-        (4, 1019, 512, 21)
-    };
     let interior = x + 8 <= plane_width && y + 7 * row_step < strip_height;
 
+    if bit_depth == 12 {
+        // Exact 12-bit integer IDCT matching SMPTE RDD 36 / simple_idct_12bit
+        const W1: i32 = 45451;
+        const W2: i32 = 42813;
+        const W3: i32 = 38531;
+        const W4: i32 = 32767;
+        const W5: i32 = 25746;
+        const W6: i32 = 17734;
+        const W7: i32 = 9041;
+        const RSHIFT: u32 = 16;
+        const RBIAS: i32 = 1 << (RSHIFT - 1);
+        const CSHIFT: u32 = 17;
+        const CROUND: i32 = (1 << (CSHIFT - 1)) / W4; // 2
+        const MIN_V: i32 = 4;
+        const MAX_V: i32 = 4091;
+
+        if dc_only {
+            let r0 = (block[0] as i16) as i32;
+            let mid0 = (((r0 + 1) >> 1) as i16).wrapping_add(8192) as i32;
+            let dc_out = ((W4.wrapping_mul(mid0 + CROUND)) >> CSHIFT).clamp(MIN_V, MAX_V) as u16;
+            if interior && row_step == 1 {
+                for r in 0..8 {
+                    let base = (y + r) * plane_stride + x;
+                    plane[base..base + 8].fill(dc_out);
+                }
+            } else {
+                for r in 0..8 {
+                    let oy = y + r * row_step;
+                    if oy >= strip_height {
+                        break;
+                    }
+                    let mc = 8.min(plane_width.saturating_sub(x));
+                    let base = oy * plane_stride + x;
+                    plane[base..base + mc].fill(dc_out);
+                }
+            }
+            return;
+        }
+
+        let mut mid = [[0i32; 8]; 8];
+        for row in 0..8 {
+            let base = row * 8;
+            let r0 = (block[base] as i16) as i32;
+            let r1 = (block[base + 1] as i16) as i32;
+            let r2 = (block[base + 2] as i16) as i32;
+            let r3 = (block[base + 3] as i16) as i32;
+            let r4 = (block[base + 4] as i16) as i32;
+            let r5 = (block[base + 5] as i16) as i32;
+            let r6 = (block[base + 6] as i16) as i32;
+            let r7 = (block[base + 7] as i16) as i32;
+
+            if (r1 | r2 | r3 | r4 | r5 | r6 | r7) == 0 {
+                let v = (((r0 + 1) >> 1) as i16) as i32;
+                mid[row] = [v; 8];
+                continue;
+            }
+
+            let a_base = W4.wrapping_mul(r0).wrapping_add(RBIAS);
+            let a0 = a_base
+                .wrapping_add(W2.wrapping_mul(r2))
+                .wrapping_add(W4.wrapping_mul(r4))
+                .wrapping_add(W6.wrapping_mul(r6));
+            let a1 = a_base
+                .wrapping_add(W6.wrapping_mul(r2))
+                .wrapping_sub(W4.wrapping_mul(r4))
+                .wrapping_sub(W2.wrapping_mul(r6));
+            let a2 = a_base
+                .wrapping_sub(W6.wrapping_mul(r2))
+                .wrapping_sub(W4.wrapping_mul(r4))
+                .wrapping_add(W2.wrapping_mul(r6));
+            let a3 = a_base
+                .wrapping_sub(W2.wrapping_mul(r2))
+                .wrapping_add(W4.wrapping_mul(r4))
+                .wrapping_sub(W6.wrapping_mul(r6));
+
+            let b0 = W1
+                .wrapping_mul(r1)
+                .wrapping_add(W3.wrapping_mul(r3))
+                .wrapping_add(W5.wrapping_mul(r5))
+                .wrapping_add(W7.wrapping_mul(r7));
+            let b1 = W3
+                .wrapping_mul(r1)
+                .wrapping_sub(W7.wrapping_mul(r3))
+                .wrapping_sub(W1.wrapping_mul(r5))
+                .wrapping_sub(W5.wrapping_mul(r7));
+            let b2 = W5
+                .wrapping_mul(r1)
+                .wrapping_sub(W1.wrapping_mul(r3))
+                .wrapping_add(W7.wrapping_mul(r5))
+                .wrapping_add(W3.wrapping_mul(r7));
+            let b3 = W7
+                .wrapping_mul(r1)
+                .wrapping_sub(W5.wrapping_mul(r3))
+                .wrapping_add(W3.wrapping_mul(r5))
+                .wrapping_sub(W1.wrapping_mul(r7));
+
+            mid[row] = [
+                ((a0.wrapping_add(b0) >> RSHIFT) as i16) as i32,
+                ((a1.wrapping_add(b1) >> RSHIFT) as i16) as i32,
+                ((a2.wrapping_add(b2) >> RSHIFT) as i16) as i32,
+                ((a3.wrapping_add(b3) >> RSHIFT) as i16) as i32,
+                ((a3.wrapping_sub(b3) >> RSHIFT) as i16) as i32,
+                ((a2.wrapping_sub(b2) >> RSHIFT) as i16) as i32,
+                ((a1.wrapping_sub(b1) >> RSHIFT) as i16) as i32,
+                ((a0.wrapping_sub(b0) >> RSHIFT) as i16) as i32,
+            ];
+        }
+
+        let mut out = [[0u16; 8]; 8];
+        for col in 0..8 {
+            let c0 = (mid[0][col] as i16).wrapping_add(8192) as i32;
+            let a_base = W4.wrapping_mul(c0.wrapping_add(CROUND));
+            let a0 = a_base
+                .wrapping_add(W2.wrapping_mul(mid[2][col]))
+                .wrapping_add(W4.wrapping_mul(mid[4][col]))
+                .wrapping_add(W6.wrapping_mul(mid[6][col]));
+            let a1 = a_base
+                .wrapping_add(W6.wrapping_mul(mid[2][col]))
+                .wrapping_sub(W4.wrapping_mul(mid[4][col]))
+                .wrapping_sub(W2.wrapping_mul(mid[6][col]));
+            let a2 = a_base
+                .wrapping_sub(W6.wrapping_mul(mid[2][col]))
+                .wrapping_sub(W4.wrapping_mul(mid[4][col]))
+                .wrapping_add(W2.wrapping_mul(mid[6][col]));
+            let a3 = a_base
+                .wrapping_sub(W2.wrapping_mul(mid[2][col]))
+                .wrapping_add(W4.wrapping_mul(mid[4][col]))
+                .wrapping_sub(W6.wrapping_mul(mid[6][col]));
+
+            let b0 = W1
+                .wrapping_mul(mid[1][col])
+                .wrapping_add(W3.wrapping_mul(mid[3][col]))
+                .wrapping_add(W5.wrapping_mul(mid[5][col]))
+                .wrapping_add(W7.wrapping_mul(mid[7][col]));
+            let b1 = W3
+                .wrapping_mul(mid[1][col])
+                .wrapping_sub(W7.wrapping_mul(mid[3][col]))
+                .wrapping_sub(W1.wrapping_mul(mid[5][col]))
+                .wrapping_sub(W5.wrapping_mul(mid[7][col]));
+            let b2 = W5
+                .wrapping_mul(mid[1][col])
+                .wrapping_sub(W1.wrapping_mul(mid[3][col]))
+                .wrapping_add(W7.wrapping_mul(mid[5][col]))
+                .wrapping_add(W3.wrapping_mul(mid[7][col]));
+            let b3 = W7
+                .wrapping_mul(mid[1][col])
+                .wrapping_sub(W5.wrapping_mul(mid[3][col]))
+                .wrapping_add(W3.wrapping_mul(mid[5][col]))
+                .wrapping_sub(W1.wrapping_mul(mid[7][col]));
+
+            out[0][col] = (((a0.wrapping_add(b0) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[1][col] = (((a1.wrapping_add(b1) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[2][col] = (((a2.wrapping_add(b2) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[3][col] = (((a3.wrapping_add(b3) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[4][col] = (((a3.wrapping_sub(b3) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[5][col] = (((a2.wrapping_sub(b2) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[6][col] = (((a1.wrapping_sub(b1) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+            out[7][col] = (((a0.wrapping_sub(b0) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        }
+
+        if interior && row_step == 1 {
+            for r in 0..8 {
+                let base = (y + r) * plane_stride + x;
+                plane[base..base + 8].copy_from_slice(&out[r]);
+            }
+        } else {
+            for r in 0..8 {
+                let oy = y + r * row_step;
+                if oy >= strip_height {
+                    break;
+                }
+                let mc = 8.min(plane_width.saturating_sub(x));
+                let base = oy * plane_stride + x;
+                plane[base..base + mc].copy_from_slice(&out[r][..mc]);
+            }
+        }
+        return;
+    }
+
+    // Exact 10-bit integer IDCT matching SMPTE RDD 36 / simple_idct_10bit_extrashift
+    const W1: i32 = 22725;
+    const W2: i32 = 21407;
+    const W3: i32 = 19265;
+    const W4: i32 = 16384;
+    const W5: i32 = 12873;
+    const W6: i32 = 8867;
+    const W7: i32 = 4520;
+    const RSHIFT: u32 = 15;
+    const RBIAS: i32 = 1 << (RSHIFT - 1);
+    const CSHIFT: u32 = 18;
+    const CROUND: i32 = (1 << (CSHIFT - 1)) / W4; // 8
+    const MIN_V: i32 = 4;
+    const MAX_V: i32 = 1019;
+
     if dc_only {
-        let shift_total = if bit_depth == 12 { 3u32 } else { 5u32 };
-        let v = (block[0] + (1 << (shift_total - 1))) >> shift_total;
-        let dc_out = (v + bias_post).clamp(min_v, max_v) as u16;
+        let r0 = (block[0] as i16) as i32;
+        let mid0 = (((r0 + 1) >> 1) as i16).wrapping_add(8192) as i32;
+        let dc_out = ((W4.wrapping_mul(mid0 + CROUND)) >> CSHIFT).clamp(MIN_V, MAX_V) as u16;
         if interior && row_step == 1 {
             for r in 0..8 {
                 let base = (y + r) * plane_stride + x;
@@ -1054,33 +1243,20 @@ fn idct_and_put(
         return;
     }
 
-    // Standard IEEE-1180 / SMPTE RDD 36 Q14 cosine weights:
-    // Wk = round(sqrt(2) * 16384 * cos(k * pi / 16))
-    const W1: i32 = 22725;
-    const W2: i32 = 21407;
-    const W3: i32 = 19266;
-    const W4: i32 = 16384;
-    const W5: i32 = 12873;
-    const W6: i32 = 8867;
-    const W7: i32 = 4520;
-    const RSHIFT: u32 = 12;
-    const RBIAS: i32 = 1 << (RSHIFT - 1);
-
-    // Pass 1: 8 rows (output scaled by 2^2 relative to 1D DCT-III)
     let mut mid = [[0i32; 8]; 8];
     for row in 0..8 {
         let base = row * 8;
-        let r0 = block[base];
-        let r1 = block[base + 1];
-        let r2 = block[base + 2];
-        let r3 = block[base + 3];
-        let r4 = block[base + 4];
-        let r5 = block[base + 5];
-        let r6 = block[base + 6];
-        let r7 = block[base + 7];
+        let r0 = (block[base] as i16) as i32;
+        let r1 = (block[base + 1] as i16) as i32;
+        let r2 = (block[base + 2] as i16) as i32;
+        let r3 = (block[base + 3] as i16) as i32;
+        let r4 = (block[base + 4] as i16) as i32;
+        let r5 = (block[base + 5] as i16) as i32;
+        let r6 = (block[base + 6] as i16) as i32;
+        let r7 = (block[base + 7] as i16) as i32;
 
         if (r1 | r2 | r3 | r4 | r5 | r6 | r7) == 0 {
-            let v = r0.wrapping_shl(2);
+            let v = (((r0 + 1) >> 1) as i16) as i32;
             mid[row] = [v; 8];
             continue;
         }
@@ -1125,22 +1301,21 @@ fn idct_and_put(
             .wrapping_sub(W1.wrapping_mul(r7));
 
         mid[row] = [
-            a0.wrapping_add(b0) >> RSHIFT,
-            a1.wrapping_add(b1) >> RSHIFT,
-            a2.wrapping_add(b2) >> RSHIFT,
-            a3.wrapping_add(b3) >> RSHIFT,
-            a3.wrapping_sub(b3) >> RSHIFT,
-            a2.wrapping_sub(b2) >> RSHIFT,
-            a1.wrapping_sub(b1) >> RSHIFT,
-            a0.wrapping_sub(b0) >> RSHIFT,
+            ((a0.wrapping_add(b0) >> RSHIFT) as i16) as i32,
+            ((a1.wrapping_add(b1) >> RSHIFT) as i16) as i32,
+            ((a2.wrapping_add(b2) >> RSHIFT) as i16) as i32,
+            ((a3.wrapping_add(b3) >> RSHIFT) as i16) as i32,
+            ((a3.wrapping_sub(b3) >> RSHIFT) as i16) as i32,
+            ((a2.wrapping_sub(b2) >> RSHIFT) as i16) as i32,
+            ((a1.wrapping_sub(b1) >> RSHIFT) as i16) as i32,
+            ((a0.wrapping_sub(b0) >> RSHIFT) as i16) as i32,
         ];
     }
 
-    // Pass 2: 8 columns in parallel (LLVM auto-vectorizes across col 0..8)
-    let cbias = 1i32 << (cshift - 1);
     let mut out = [[0u16; 8]; 8];
     for col in 0..8 {
-        let a_base = W4.wrapping_mul(mid[0][col]).wrapping_add(cbias);
+        let c0 = (mid[0][col] as i16).wrapping_add(8192) as i32;
+        let a_base = W4.wrapping_mul(c0.wrapping_add(CROUND));
         let a0 = a_base
             .wrapping_add(W2.wrapping_mul(mid[2][col]))
             .wrapping_add(W4.wrapping_mul(mid[4][col]))
@@ -1179,14 +1354,14 @@ fn idct_and_put(
             .wrapping_add(W3.wrapping_mul(mid[5][col]))
             .wrapping_sub(W1.wrapping_mul(mid[7][col]));
 
-        out[0][col] = (((a0.wrapping_add(b0) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[1][col] = (((a1.wrapping_add(b1) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[2][col] = (((a2.wrapping_add(b2) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[3][col] = (((a3.wrapping_add(b3) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[4][col] = (((a3.wrapping_sub(b3) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[5][col] = (((a2.wrapping_sub(b2) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[6][col] = (((a1.wrapping_sub(b1) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
-        out[7][col] = (((a0.wrapping_sub(b0) >> cshift) + bias_post).clamp(min_v, max_v)) as u16;
+        out[0][col] = (((a0.wrapping_add(b0) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[1][col] = (((a1.wrapping_add(b1) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[2][col] = (((a2.wrapping_add(b2) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[3][col] = (((a3.wrapping_add(b3) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[4][col] = (((a3.wrapping_sub(b3) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[5][col] = (((a2.wrapping_sub(b2) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[6][col] = (((a1.wrapping_sub(b1) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
+        out[7][col] = (((a0.wrapping_sub(b0) >> CSHIFT) as i16) as i32).clamp(MIN_V, MAX_V) as u16;
     }
 
     if interior && row_step == 1 {

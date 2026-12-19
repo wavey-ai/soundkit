@@ -6,7 +6,7 @@ use soundkit_prores::{decode_frame_into, decode_frame_mt as prores_decode_mt, Pr
 use std::env;
 use std::fs::File;
 use std::hint::black_box;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
 fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
@@ -133,14 +133,69 @@ fn verify_against_raw(codec: &str, mov_path: &str, ref_raw_path: &str) -> Result
     Ok(())
 }
 
+fn dump_raw(codec: &str, mov_path: &str, max_frames: usize, threads: usize) -> Result<(), String> {
+    let packets = load_mov_frames(mov_path, max_frames)?;
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 20, stdout.lock());
+    let mut row_buf = Vec::new();
+    match codec {
+        "prores" => {
+            let mut reusable = prores_decode_mt(&packets[0], threads).map_err(|e| e.to_string())?;
+            for pkt in &packets {
+                decode_frame_into(pkt, &mut reusable, threads).map_err(|e| e.to_string())?;
+                for p in &reusable.planes {
+                    let w = p.width as usize;
+                    row_buf.clear();
+                    row_buf.reserve(w * 2);
+                    for y in 0..p.height as usize {
+                        row_buf.clear();
+                        for &s in &p.samples[y * p.stride..y * p.stride + w] {
+                            row_buf.extend_from_slice(&s.to_le_bytes());
+                        }
+                        out.write_all(&row_buf).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        "dnx" => {
+            for pkt in &packets {
+                let f = dnx_decode_mt(pkt, threads).map_err(|e| e.to_string())?;
+                for p in &f.planes {
+                    let w = p.width as usize;
+                    row_buf.clear();
+                    row_buf.reserve(w * 2);
+                    for y in 0..p.height as usize {
+                        row_buf.clear();
+                        for &s in &p.samples[y * p.stride..y * p.stride + w] {
+                            row_buf.extend_from_slice(&s.to_le_bytes());
+                        }
+                        out.write_all(&row_buf).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+        other => return Err(format!("unknown codec {other}")),
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     if args.len() == 5 && args[1] == "verify" {
         return verify_against_raw(&args[2], &args[3], &args[4]);
     }
+    if (args.len() == 5 || args.len() == 6) && args[1] == "dump-raw" {
+        let max_frames: usize = args[4].parse().map_err(|_| "bad max_frames")?;
+        let threads: usize = args
+            .get(5)
+            .map(|s| s.parse().map_err(|_| "bad threads"))
+            .transpose()?
+            .unwrap_or(1);
+        return dump_raw(&args[2], &args[3], max_frames, threads);
+    }
     if args.len() < 5 {
         return Err(
-            "usage: mezzanine-bench <prores|dnx> <path.mov> <threads> <max_frames>".to_string(),
+            "usage: mezzanine-bench <prores|dnx> <path.mov> <threads> <max_frames> | dump-raw <prores|dnx> <path.mov> <max_frames> [threads] | verify <prores|dnx> <path.mov> <ref.raw>".to_string(),
         );
     }
     let codec = &args[1];

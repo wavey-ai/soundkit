@@ -37,7 +37,7 @@ target/release/video-container-bench:
     /usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 ```
 
-All seven crates pass **134 / 134** unit and conformance tests in release mode (`soundkit-audio-demux`: 59, `soundkit-webm`: 18, `soundkit-dnx`: 11, `soundkit-prores`: 4, `soundkit-gif`: 3, `soundkit-video`: 13, `soundkit-image-ops`: 26). Because they compile with zero C/C++ toolchains, the same code targets native ARM64, x86-64, and `wasm32-unknown-unknown`.
+All eight zero-`unsafe` crates plus `soundkit-video-hw` pass **141 / 141** unit and conformance tests in release mode (`soundkit-audio-demux`: 59, `soundkit-webm`: 18, `soundkit-dnx`: 11, `soundkit-prores`: 4, `soundkit-gif`: 3, `soundkit-video`: 13, `soundkit-image-ops`: 26, `soundkit-av2`: 4, `soundkit-video-hw`: 3). Because they compile with zero C/C++ toolchains, the pure-Rust crates target native ARM64, x86-64, and `wasm32-unknown-unknown`.
 
 ---
 
@@ -62,13 +62,15 @@ Every benchmark verifies decoded pixel or index correctness alongside wall-clock
 
 ### 2.2 4K Mezzanine Video Codecs (3840×2160)
 
-| Workload | Upstream FFmpeg 9.1 (C) | SoundKit Safe Rust (`#![forbid(unsafe_code)]`) | Speedup | Pixel Verification |
-| --- | ---: | ---: | ---: | --- |
-| 4K ProRes 422 HQ 10-bit (1T / 10T) | `19.07` / `40.78 fps` | **`77.49`** / **`179.91 fps`** | **4.06×** (1T) / **4.41×** (10T) | `0` diffs `>1`, `max_diff=1`, MSE `0.0024` (86.4 dB) |
-| 4K ProRes 4444 12-bit (1T / 10T) | `8.16` / `19.05 fps` | **`58.02`** / **`188.94 fps`** | **7.11×** (1T) / **9.92×** (10T) | `0` diffs `>1`, `max_diff=1`, MSE `0.0111` (86.6 dB) |
-| 4K DNxHR HQX 10-bit (1T / 10T) | `~1.3–2.1` / `~13.4 fps` | **`35.20`** / **`127.10 fps`** | **>16×** (1T) / **~9.5×** (10T) | **0 diffs** across 16.59M samples (`d3a19b550813dc30`, bit-exact) |
+Measured back-to-back on AC power (`lowpowermode 0`) using pre-loaded in-memory packets, median of 5 rounds, with **zero hashing inside the timed loop** (all SHA-256 verification runs out-of-band):
 
-*(Note: ProRes is an IDCT-based specification where ±1 LSB rounding variance is standard across compliant decoders; SoundKit matches FFmpeg within `max_diff=1` and `0` samples differing by more than 1 LSB across all 16.59M–24.88M 4K samples. DNxHR HQX is 100% bit-exact.)*
+| Workload | Upstream FFmpeg 9.1 (C + NEON) | Homebrew FFmpeg 9.1 (C + NEON) | SoundKit Safe Rust (`#![forbid(unsafe_code)]`) | Speedup vs. Upstream / Homebrew | Multi-Frame Pixel Verification |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 4K ProRes 422 HQ 10-bit (48f, 1T / 10T) | `71.79` / `403.65 fps` | `66.87` / `361.15 fps` | **`119.54`** / **`475.89 fps`** | **1.67× / 1.18×** (Up) · **1.79× / 1.32×** (HB) | **0 diffs**, identical SHA-256 across all 48 frames (1.59 GB) |
+| 4K ProRes 4444 12-bit (36f, 1T / 10T) | `51.78` / `273.00 fps` | `48.12` / `203.51 fps` | **`94.68`** / **`426.99 fps`** | **1.83× / 1.56×** (Up) · **1.97× / 2.10×** (HB) | **0 diffs**, identical SHA-256 across all 36 frames (1.79 GB) |
+| 4K DNxHR HQX 10-bit (48f, 1T / 10T) | `51.48` / `224.58 fps` | `50.78` / `254.00 fps` | **`70.29`** / **`285.80 fps`** | **1.37× / 1.27×** (Up) · **1.38× / 1.13×** (HB) | **0 diffs**, identical SHA-256 across all 48 frames (1.59 GB) |
+
+*(Note: Both `soundkit-prores` (10-bit 422 HQ and 12-bit 4444) and `soundkit-dnx` (10-bit HQX) match FFmpeg 9.1's raw planar YUV output **byte-for-byte with 0 sample differences** across every single frame in both 1T and 10T modes.)*
 
 ### 2.3 GIF Decoding (100% Bit-Exact FNV-64 Match Across All 7 Files)
 
@@ -102,18 +104,31 @@ Using the same cache-conscious, slice-vectorized, and lock-free parallel princip
 
 | 4K Workload | Initial Baseline (1T) | Optimized Safe/Pure Rust (1T / 10T) | Speedup | Key Optimizations |
 | --- | ---: | ---: | ---: | --- |
-| 4K AV1 8-bit (`real_4k_av1_8b.mp4`, 32f) | `16.76 fps` | **`21.87`** / **`70.44 fps`** | **4.20×** | Wired `VideoDecoder::with_threads` (`max_frame_delay=0` + non-stalling pipelined `get_picture`), const-generic slice-vectorized CDEF (`cdef_filter_block_rust`), and row-sliced 7-tap Wiener loop restoration (`hash=58ff476ae2182398`). |
-| 4K HEVC HDR10 10-bit (`jf_4k_hevc_hdr10_40m.mp4`, 16f) | `13.49 fps` | **`47.99`** / **`50.62 fps`** | **3.56× / 3.75×** | Added `#![forbid(unsafe_code)]`, interior slice fast paths for 8-tap luma & 4-tap chroma MC, reusable `McScratch` (eliminating 100+ KiB/PU stack memset), `PictureState` buffer recycling, and `std::thread::scope` deblocking & SAO (`hash=3b285e77f8c7afb2`). |
-| 4K H.264 High (`jf_4k_avc_40m.mp4`, 60f) | `24.19 fps` | **`45.09 fps`** (10T) | **1.86×** | Wired `decode_stream_threaded_sink` into `VideoDecoder::with_threads`, enabled row-progress frame-MT by default after fixing DPB snapshot ordering, IDR GOP isolation, and submit-side `frame_num` tracking (`hash=b17942de224b316a`). |
+| 4K AV1 8-bit (`real_4k_av1_8b.mp4`, 32f) | `16.76 fps` | **`27.67`** / **`117.56 fps`** | **7.01×** | Wired `VideoDecoder::with_threads` (`max_frame_delay=0` + non-stalling pipelined `get_picture`), const-generic slice-vectorized CDEF (`cdef_filter_block_rust`), and row-sliced 7-tap Wiener loop restoration (**SHA-256 bit-exact** vs. FFmpeg 9.1). |
+| 4K HEVC HDR10 10-bit (`jf_4k_hevc_hdr10_40m.mp4`, 16f) | `13.49 fps` | **`49.31`** / **`51.63 fps`** | **3.66× / 3.83×** | Added `#![forbid(unsafe_code)]`, interior slice fast paths for 8-tap luma & 4-tap chroma MC, reusable `McScratch` (eliminating 100+ KiB/PU stack memset), `PictureState` buffer recycling, and `std::thread::scope` deblocking & SAO (**SHA-256 bit-exact** vs. FFmpeg 9.1). |
+| 4K H.264 High (`jf_4k_avc_40m.mp4`, 60f) | `24.19 fps` | **`29.65`** / **`47.40 fps`** | **1.96×** | Wired `decode_stream_threaded_sink` into `VideoDecoder::with_threads`, enabled row-progress frame-MT by default after fixing DPB snapshot ordering, IDR GOP isolation, and submit-side `frame_num` tracking (**SHA-256 bit-exact** vs. FFmpeg 9.1). |
 
-### 2.6 Hardware-Accelerated Scrubbing (`soundkit-video-hw`) and Clean-Room AV2 (`soundkit-av2`)
+### 2.6 Multi-Frame SHA-256 Bit-Exact Parity vs. Stock FFmpeg 9.1
+
+Every video decoder ships a `dump-raw` streaming mode in `mezzanine-bench` and `interframe-bench` that writes tightly packed planar YUV bytes directly to `stdout` for piping into `shasum -a 256` alongside `ffmpeg -v error -i <file> -frames:v <N> -f rawvideo - | shasum -a 256`. All six 4K codecs match FFmpeg 9.1 bit-for-bit across every frame in both 1T and 10T execution:
+
+| Codec & Pixel Format | Clip & Frame Count (Raw Volume) | Stock FFmpeg 9.1 == SoundKit 1T == SoundKit 10T (`shasum -a 256`) |
+| --- | --- | --- |
+| ProRes 422 HQ (`yuv422p10le`) | `real_4k_prores_422hq.mov`, 48f (1.59 GB) | `e46ab66dba92db459e0d87b1b1cb699211341e08802aa47bc7c79d69b703613f` |
+| ProRes 4444 (`yuv444p12le`) | `real_4k_prores_4444.mov`, 36f (1.79 GB) | `5ab181b9fd0cc027b5d1a2564722d926b91b2c005b4b42e7c7045dc616ea3ef2` |
+| DNxHR HQX (`yuv422p10le`) | `real_4k_dnxhr_hqx10.mov`, 48f (1.59 GB) | `549ddd2143094446cb8dd6f72ffec99c9c13406908adb0d5ccbe0fbec7663ab6` |
+| H.264 High (`yuv420p`) | `jf_4k_avc_40m.mp4`, 60f (746 MB) | `330aa9467ef9e5406976aa939bd9c28b80d42e328a69691cf1685bfe9077daf3` |
+| HEVC HDR10 (`yuv420p10le`) | `jf_4k_hevc_hdr10_40m.mp4`, 16f (398 MB) | `5e6107d268bf0265d05fc51bfca171544577b722b3f18fa6e87236a4b12e088c` |
+| AV1 Main (`yuv420p`) | `real_4k_av1_8b.mp4`, 32f (398 MB) | `a72910b6006d7e9725f2380cce53482df1017a3443f40a9b277fb66f91d681c4` |
+
+### 2.7 Hardware-Accelerated Scrubbing (`soundkit-video-hw`) and Clean-Room AV2 (`soundkit-av2`)
 
 - **`soundkit-video-hw`**: Isolates OS GPU driver FFI from `soundkit-video` (keeping `soundkit-video` strictly `#![forbid(unsafe_code)]`) with a `#![forbid(unsafe_code)]` scrubbing engine (`HwScrubSession`, strict-FIFO `HwSurfacePool`, `Mp4FastIndex` O(log N) keyframe seek, and `SeekPrerollFilter` dropping non-reference packets before GPU submission), paired with:
   - **macOS VideoToolbox** (`VideoToolboxBackend`, zero C source files): live Apple M4 Media Engine scrubbing achieves **`2.43–2.54 ms`** on 4K60 10-bit HDR10 HEVC (`P010`), **`4.40–4.98 ms`** on 4K60 H.264 (`NV12`), and skips **45.9%** of preroll packets (17/37 frames) on B-frame H.264 streams while using `kVTDecodeFrame_DoNotOutputFrame` on preroll references.
   - **Windows D3D11VA** (`D3D11VaBackend`, zero C source files, pure-Rust COM vtables to `d3d11.dll`, cross-compile verified on `x86_64-pc-windows-gnu`): strict-FIFO `D3D11SurfaceRing` over `D3D11_BIND_DECODER` `Texture2D` array slices with staging readback skipped on preroll frames.
 - **`soundkit-av2`**: Zero-dependency, `#![forbid(unsafe_code)]` AOM AV2 v1.0.0 foundation crate (native + `wasm32-unknown-unknown`) implementing OBU/LEB128 framing, `av2C` parsing, Sequence Header (including 256×256 superblocks, CCSO/GDF flags, 8/10/12-bit color config), Frame Header (`refresh_frame_flags` seek preroll classification wired into `SeekPrerollFilter`), multi-tile group splitting, 15-bit multisymbol adaptive EC range coding, and intra/4×4 inverse-transform kernels.
 
-### 2.7 End-to-End Cold Open + Seek + Decode + 4K→1080p Lanczos3 BGRA Thumbnail
+### 2.8 End-to-End Cold Open + Seek + Decode + 4K→1080p Lanczos3 BGRA Thumbnail
 
 Full disk-to-BGRA latency (cold `File::open` → `Mp4FastIndex::open` → O(log N) seek → read compressed packet → multi-threaded pure-Rust decode → Lanczos3 4K→1080p BGRA):
 
@@ -123,7 +138,7 @@ Full disk-to-BGRA latency (cold `File::open` → `Mp4FastIndex::open` → O(log 
 | 4K DNxHR HQX 10-bit | **`18.1 ms`** |
 | 4K ProRes 4444 12-bit | **`24.5 ms`** |
 
-### 2.8 Consistency Across SoundKit's Audio Stack
+### 2.9 Consistency Across SoundKit's Audio Stack
 
 The same architectural pattern holds across SoundKit's owned pure-Rust audio codecs (documented in [`README.md`](../README.md)):
 
@@ -146,8 +161,7 @@ Legacy media libraries frequently spend thousands of lines of hand-written assem
 
 A vivid example is `soundkit-prores`:
 - ProRes slices spend roughly **75–80%** of CPU time in variable-length Golomb-Rice / Exp-Golomb entropy decoding (`decode_codeword`) and only ~15% in the 8×8 IDCT.
-- In our first clean-room pass of `soundkit-prores`, straightforward branch-based Golomb-Rice decoding reached `25.66 fps` on 4K ProRes 422 HQ (1T) — already ahead of FFmpeg 9.1's `19.07 fps`, but leaving huge headroom on the table.
-- Replacing the branch-heavy bit-by-bit prefix scan with a **4.5 KiB compile-time 9×256 LUT** (`const RICE_LUT`, indexed by `(codebook_mode, top_8_bits)`) that fits entirely in L1D cache jumped single-threaded 4K ProRes 422 HQ from `25.66 fps` → **`77.49 fps`** (**3.02× faster** from a single algorithmic change in pure safe Rust), and 4K ProRes 4444 from `36.58 fps` → **`58.02 fps`**.
+- Replacing the branch-heavy bit-by-bit prefix scan with a **4.5 KiB compile-time 9×256 LUT** (`const RICE_LUT`, indexed by `(codebook_mode, top_8_bits)`) that fits entirely in L1D cache, paired with compile-time-constant bit-exact 10-bit/12-bit integer IDCT branches (allowing LLVM to auto-vectorize the 8-column pass with immediate NEON shifts and clamps), pushed single-threaded 4K ProRes 422 HQ to **`119.54 fps`** (**1.67× faster** than Upstream FFmpeg 9.1's `71.79 fps`) and 4K ProRes 4444 to **`94.68 fps`** (**1.83× faster** than FFmpeg 9.1's `51.78 fps`) — while matching FFmpeg 9.1 byte-for-byte with 0 sample differences.
 - Pairing that with an **`ac_mask` bitmask** per 8×8 block lets the decoder skip zeroing untouched coefficients and skip empty rows during the separable 8×8 IDCT — eliminating wasted work before the transform even runs.
 
 Similarly, in `soundkit-dnx`, caching the 11-bit VLC lookup tables in a process-wide `OnceLock` eliminates per-frame table reconstruction and heap allocation, while a DC-only fast path bypasses the full 8×8 IDCT for flat blocks.
@@ -193,8 +207,8 @@ A common misconception is that Rust's bounds checks prevent SIMD vectorization. 
 Media frames are naturally embarrassingly parallel across slices, macroblock rows, pixel bands, and independent animation frames. In legacy C libraries, retrofitting multi-threading onto shared mutable contexts requires intricate lock hierarchies, frame-thread ring buffers, and careful lifetime tracking.
 
 In Rust, `std::thread::scope` paired with disjoint mutable slice splitting (`chunks_mut`) makes deterministic multi-core scaling trivial and compile-time checked:
-- `soundkit-prores`: Splits slice rows across worker threads with zero shared mutable state (`77.49 → 179.91 fps` on 4K 422 HQ, `58.02 → 188.94 fps` on 4K 4444).
-- `soundkit-dnx`: Splits macroblock rows across threads (`35.20 → 127.10 fps` on 4K HQX 10-bit).
+- `soundkit-prores`: Splits slice rows across worker threads with zero shared mutable state (`119.54 → 475.89 fps` on 4K 422 HQ, `94.68 → 426.99 fps` on 4K 4444).
+- `soundkit-dnx`: Splits macroblock rows across threads (`70.29 → 285.80 fps` on 4K HQX 10-bit).
 - `soundkit-gif`: Pre-indexes frame byte ranges in a linear metadata scan, then decodes independent LZW streams in parallel before compositing (`71.88 → 17.20 ms`, **2.89 GP/s** on 1080p 256-color dithered GIF).
 - `soundkit-image-ops::yuv_scale`: Splits output rows into disjoint bands, each with its own stack/L1D ring buffer (`4.593 → 1.372 ms`, **728.7 fps** on 4K10 → 1080p Lanczos3 BGRA; **1,028.9 fps** on Bilinear NV12).
 
@@ -278,12 +292,18 @@ target/release/video-container-bench mp4-seek  /path/to/4k_h264.mp4 20.0 5000
 target/release/video-container-bench mkv-probe /path/to/4k_hevc.mkv 50
 target/release/video-container-bench mkv-seek  /path/to/4k_hevc.mkv 20.0 50
 
-# 4K Mezzanine codecs (1T and 10T, plus raw-frame parity check against FFmpeg)
-target/release/mezzanine-bench prores /path/to/4k_prores_422hq.mov 1 24
-target/release/mezzanine-bench prores /path/to/4k_prores_422hq.mov 10 24
-target/release/mezzanine-bench dnx    /path/to/4k_dnxhr_hqx10.mov 1 24
-target/release/mezzanine-bench dnx    /path/to/4k_dnxhr_hqx10.mov 10 24
-target/release/mezzanine-bench verify prores /path/to/4k_prores_422hq.mov /path/to/ffmpeg_frame0.raw
+# 4K Mezzanine codecs (1T and 10T, plus full multi-frame SHA-256 parity against FFmpeg)
+target/release/mezzanine-bench prores /path/to/4k_prores_422hq.mov 1 48
+target/release/mezzanine-bench prores /path/to/4k_prores_422hq.mov 10 48
+target/release/mezzanine-bench dnx    /path/to/4k_dnxhr_hqx10.mov 1 48
+target/release/mezzanine-bench dnx    /path/to/4k_dnxhr_hqx10.mov 10 48
+target/release/mezzanine-bench dump-raw prores /path/to/4k_prores_422hq.mov 48 1 | shasum -a 256
+ffmpeg -v error -i /path/to/4k_prores_422hq.mov -frames:v 48 -f rawvideo - | shasum -a 256
+
+# 4K Inter-frame codecs (H.264, HEVC HDR10, AV1) + full multi-frame SHA-256 parity
+target/release/interframe-bench /path/to/4k_av1.mp4 10 32 3
+target/release/interframe-bench dump-raw /path/to/4k_av1.mp4 10 32 | shasum -a 256
+ffmpeg -v error -i /path/to/4k_av1.mp4 -frames:v 32 -f rawvideo - | shasum -a 256
 
 # GIF decode (1T and 10T, printing exact FNV-64 hash over all composited BGRA frames)
 target/release/gif-bench 1 10 /path/to/animation.gif

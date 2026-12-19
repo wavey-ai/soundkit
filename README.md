@@ -141,10 +141,10 @@ SoundKit LL-HLS. Other import formats remain decode-only.
 | FLAC | `soundkit-flac` / `wavey-flac` | Yes | Pure-Rust packet and stream FLAC codec. On Apple Silicon `arm64`, 5 ms stereo S24 packet encoding runs **2.68–3.29x faster than C `libFLAC 1.5.0`** (`-O3 -mcpu=native`) at identical compression ratio, and register-window Rice decode runs up to **2.49x faster**; see [`soundkit-flac/README.md`](soundkit-flac/README.md). |
 | Vorbis | `soundkit-vorbis` owned decoder | Yes | No external codec package or FFI boundary. SoundKit beat libvorbis C by 8.65% on x86-64; zero-allocation steady-state packet decode, packed 1 KiB Huffman LUTs, and AArch64 NEON IMDCT/overlap-add/PCM16 cut Apple Silicon decode 1.50x vs baseline and beat C `libvorbis 1.3.7`. |
 | ALAC | `soundkit-alac` owned decoder | Yes | No external codec package or FFI boundary. Across the 20-file real-music corpus, SoundKit used 13.51% less elapsed time than FFmpeg C at 16-bit and 11.58% less at 24-bit; 64-bit Rice decode, sliding-register LPC (portable + NEON), and zero-memset PCM packing deliver a 1.38x Apple Silicon speedup with 100% byte-exact lossless PCM. |
-| H.264, HEVC, VP9, AV1 | `soundkit-video` | Yes | `#![forbid(unsafe_code)]`; multi-threaded pure-Rust decode reaches **70.44 fps** (4K AV1 10T), **50.62 fps** (4K 10-bit HDR10 HEVC 10T / 47.99 fps 1T), and **45.09 fps** (4K H.264 10T) with 100% bit-exact parity, plus `SeekPrerollFilter` and `FrameSurfacePool`. |
+| H.264, HEVC, VP9, AV1 | `soundkit-video` | Yes | `#![forbid(unsafe_code)]`; multi-threaded pure-Rust decode reaches **117.56 fps** (4K AV1 10T / 27.67 fps 1T), **51.63 fps** (4K 10-bit HDR10 HEVC 10T / 49.31 fps 1T), and **47.40 fps** (4K H.264 10T / 29.65 fps 1T) with **100% multi-frame SHA-256 parity** vs. FFmpeg 9.1, plus `SeekPrerollFilter` and `FrameSurfacePool`. |
 | AV2 (v1.0.0) | `soundkit-av2` | Core parser + EC/intra | Zero-dependency, `#![forbid(unsafe_code)]` AOM AV2 v1.0.0 OBU/`av2C`/Sequence Header (256×256 superblocks, CCSO/GDF)/Frame Header/Tile Group splitter, seek preroll classifier, 15-bit multisymbol EC coder, and intra/transform kernels. |
-| ProRes (422 Proxy/LT/SQ/HQ, 4444/XQ) | `soundkit-prores` owned decoder | Yes | Zero-dependency, `#![forbid(unsafe_code)]` Rust with 4.5 KiB compile-time Golomb-Rice LUT and `ac_mask` skipping: **77.49 fps (1T) / 179.91 fps (10T)** on 4K 422 HQ (4.06–4.41× FFmpeg 9.1) and **58.02 fps (1T) / 188.94 fps (10T)** on 4K 4444 (7.11–9.92× FFmpeg 9.1); `0` diffs `>1` (86.4–86.6 dB). |
-| DNxHD and DNxHR | `soundkit-dnx` owned decoder | Yes | Zero-dependency, `#![forbid(unsafe_code)]` Rust with `OnceLock` VLC cache, 64-bit `BitReader`, and 8-lane IDCT: **35.20 fps (1T) / 127.10 fps (10T)** on 4K DNxHR HQX 10-bit (>16× 1T / ~9.5× 10T vs. FFmpeg 9.1); **0 diffs** (bit-exact across 16.59M samples). |
+| ProRes (422 Proxy/LT/SQ/HQ, 4444/XQ) | `soundkit-prores` owned decoder | Yes | Zero-dependency, `#![forbid(unsafe_code)]` Rust with 4.5 KiB compile-time Golomb-Rice LUT, `ac_mask` skipping, and bit-exact 10/12-bit integer IDCT: **119.54 fps (1T) / 475.89 fps (10T)** on 4K 422 HQ (1.67× / 1.18× FFmpeg 9.1) and **94.68 fps (1T) / 426.99 fps (10T)** on 4K 4444 (1.83× / 1.56× FFmpeg 9.1); **0 diffs** (**100% multi-frame SHA-256 parity** across all 48/36 frames). |
+| DNxHD and DNxHR | `soundkit-dnx` owned decoder | Yes | Zero-dependency, `#![forbid(unsafe_code)]` Rust with `OnceLock` VLC cache, 64-bit `BitReader`, and 8-lane IDCT: **70.29 fps (1T) / 285.80 fps (10T)** on 4K DNxHR HQX 10-bit (1.37× / 1.27× FFmpeg 9.1); **0 diffs** (**100% multi-frame SHA-256 parity** across all 48 frames). |
 | GIF | `soundkit-gif` owned decoder | Yes | Zero-dependency, `#![forbid(unsafe_code)]` Rust with 16-byte cache-packed LZW entries and parallel frame decode: **3.6–15.2× faster** than FFmpeg 9.1 and **1.3–8.7× faster** than Google Wuffs v0.4; 100% bit-exact FNV-64 match across all test files. |
 | 8/10/12-bit HDR YUV scaling & tone-mapping | `soundkit-image-ops::yuv_scale` | Yes | `#![forbid(unsafe_code)]` Rust with 60 KiB L1D 16-row ring buffer, Q14 symmetric 2:1 Lanczos3/Bicubic/Bilinear, and PQ/HLG LUTs: **4.59 ms (218 fps 1T) / 1.37 ms (729 fps 10T)** for 4K10 → 1080p Lanczos3 BGRA (9.04× 1T / 30.3× 10T vs. FFmpeg 9.1 `swscale`, `0` diffs vs. exact scalar Q14 reference). |
 
@@ -159,20 +159,20 @@ SoundKit's video container, mezzanine codec, GIF, and HDR scaling crates (`sound
 
 What these results prove is that **clean-room, zero-`unsafe` Rust with modern algorithms, cache-conscious data layout, and LLVM auto-vectorization beats decades-old C + partial assembly in real workloads — with zero C dependencies and zero memory-safety risk.**
 
-Measured on Apple M4 (macOS ARM64) against **Upstream FFmpeg 9.1** (`0cad0744d7`, Clang 21) and **Google Wuffs v0.4** (`-O3` / `-mcpu=native`):
+Measured on Apple M4 (macOS ARM64, AC power, in-memory packets, zero hashing inside timed loops) against **Upstream FFmpeg 9.1** (`0cad0744d7`, Clang 21) and **Google Wuffs v0.4** (`-O3` / `-mcpu=native`), with **100% multi-frame SHA-256 parity** verified against `ffmpeg -f rawvideo - | shasum -a 256` across all six 4K video codecs (ProRes 422 HQ, ProRes 4444, DNxHR HQX, H.264, HEVC HDR10, AV1) and all GIFs:
 
 | Workload | Reference Baseline (C) | SoundKit Safe Rust (`#![forbid(unsafe_code)]`) | Speedup |
 | --- | ---: | ---: | ---: |
 | 4K60 H.264 MP4 open/probe | `25.68 ms` (FFmpeg 9.1) | **`0.0548 ms`** | **469×** |
 | Cue-less 4K60 HEVC MKV seek (`@20s`) | `17.58 ms` (FFmpeg 9.1) | **`0.1774 ms`** | **99×** |
-| 4K ProRes 422 HQ 10-bit (1T / 10T) | `19.07` / `40.78 fps` (FFmpeg 9.1) | **`77.49`** / **`179.91 fps`** | **4.06× / 4.41×** |
-| 4K ProRes 4444 12-bit (1T / 10T) | `8.16` / `19.05 fps` (FFmpeg 9.1) | **`58.02`** / **`188.94 fps`** | **7.11× / 9.92×** |
-| 4K DNxHR HQX 10-bit (1T / 10T) | `~1.3–2.1` / `~13.4 fps` (FFmpeg 9.1) | **`35.20`** / **`127.10 fps`** | **>16× / ~9.5×** |
+| 4K ProRes 422 HQ 10-bit (1T / 10T, SHA-256 exact) | `71.79` / `403.65 fps` (FFmpeg 9.1) | **`119.54`** / **`475.89 fps`** | **1.67× / 1.18×** |
+| 4K ProRes 4444 12-bit (1T / 10T, SHA-256 exact) | `51.78` / `273.00 fps` (FFmpeg 9.1) | **`94.68`** / **`426.99 fps`** | **1.83× / 1.56×** |
+| 4K DNxHR HQX 10-bit (1T / 10T, SHA-256 exact) | `51.48` / `224.58 fps` (FFmpeg 9.1) | **`70.29`** / **`285.80 fps`** | **1.37× / 1.27×** |
 | 1080p 256-color GIF (1T / 10T, bit-exact) | `261.18 ms` (FF9.1) · `105.88 ms` (Wuffs) | **`71.88 ms`** / **`17.20 ms`** | **3.6–15.2× vs. FF9.1** · **1.5–6.2× vs. Wuffs** |
 | 4K10 → 1080p BGRA Lanczos3 (1T / 10T) | `41.51 ms` (FFmpeg 9.1 `swscale` 1T) | **`4.593 ms`** / **`1.372 ms`** | **9.04× (1T) / 30.3× (10T)** |
-| 4K AV1 8-bit decode (1T / 10T, bit-exact) | `16.76 fps` (initial 1T baseline) | **`21.87`** / **`70.44 fps`** | **4.20×** (pure Rust, zero C/asm) |
-| 4K HEVC HDR10 10-bit decode (1T / 10T, bit-exact) | `13.49 fps` (initial 1T baseline) | **`47.99`** / **`50.62 fps`** | **3.56× / 3.75×** (`#![forbid(unsafe_code)]`) |
-| 4K H.264 High decode (1T / 10T, bit-exact) | `24.19 fps` (1T baseline) | **`45.09 fps`** (10T) | **1.86×** (`#![forbid(unsafe_code)]`) |
+| 4K AV1 8-bit decode (1T / 10T, SHA-256 exact) | `16.76 fps` (initial 1T baseline) | **`27.67`** / **`117.56 fps`** | **7.01×** (pure Rust, zero C/asm) |
+| 4K HEVC HDR10 10-bit decode (1T / 10T, SHA-256 exact) | `13.49 fps` (initial 1T baseline) | **`49.31`** / **`51.63 fps`** | **3.66× / 3.83×** (`#![forbid(unsafe_code)]`) |
+| 4K H.264 High decode (1T / 10T, SHA-256 exact) | `24.19 fps` (initial 1T baseline) | **`29.65`** / **`47.40 fps`** | **1.96×** (`#![forbid(unsafe_code)]`) |
 | 4K Hardware Scrubbing (`soundkit-video-hw`, VideoToolbox) | — | **`2.43 ms`** (4K10 HEVC) · **`4.40 ms`** (4K H.264) | Live Apple Silicon Media Engine + D3D11VA COM |
 
 Why it works — and where the honest boundaries lie (identical-algorithm hand-tuned assembly, inter-frame H.264/HEVC/AV1 SIMD vs. GPU hardware decode, and negative experiments we measured and reverted) — are documented in full in [`docs/SAFE_RUST_MEDIA_PERFORMANCE.md`](docs/SAFE_RUST_MEDIA_PERFORMANCE.md).
