@@ -138,7 +138,30 @@ Full disk-to-BGRA latency (cold `File::open` → `Mp4FastIndex::open` → O(log 
 | 4K DNxHR HQX 10-bit | **`18.1 ms`** |
 | 4K ProRes 4444 12-bit | **`24.5 ms`** |
 
-### 2.9 Consistency Across SoundKit's Audio Stack
+### 2.9 Dedicated Idle Linux Server Verification (16-vCPU ARM64 Graviton4 NEON/SVE2 & 16-vCPU AMD64 EPYC 9R14 AVX-512)
+
+To eliminate laptop thermal/background variance and verify cross-architecture auto-vectorization, the exact same `#![forbid(unsafe_code)]` Rust code (compiled with `RUSTFLAGS="-C target-cpu=native"`, `ldd` showing only `libc.so.6` / `libgcc_s.so.1` / `libm.so.6`) was benchmarked back-to-back against **Upstream FFmpeg 9.1 (`0cad0744d7`, Clang 18, `--enable-libdav1d`, `-O3 -mcpu=native` / `-march=native`)** on two dedicated idle AWS EC2 Ubuntu 24.04 instances:
+
+- **ARM64 (`c8g.4xlarge`)**: 16-core AWS Graviton4 (Neoverse-V2, NEON + SVE2)
+- **AMD64 (`c7a.4xlarge`)**: 16-core AMD EPYC 9R14 (Zen 4, AVX2 + AVX-512)
+
+All **6 / 6** multi-frame 4K video outputs matched Upstream FFmpeg 9.1 bit-for-bit (`sha256sum` identical to the digests in Section 2.6) on both ARM64 and AMD64, and all **394 / 394** (ARM64) and **389 / 389** (AMD64) pure-Rust audio crate release tests passed.
+
+| Workload (16-vCPU Dedicated Idle Linux) | ARM64 Graviton4: FFmpeg 9.1 → **SoundKit Rust** | AMD64 EPYC 9R14: FFmpeg 9.1 → **SoundKit Rust** |
+| --- | --- | --- |
+| 4K ProRes 422 HQ 10b (1T / 16T, SHA-256 exact) | `42.4` / `447.1 fps` → **`77.4`** / **`955.7 fps`** (**1.82× / 2.14×**) | `61.1` / `213.3 fps` → **`71.8`** / **`764.5 fps`** (**1.17× / 3.58×**) |
+| 4K ProRes 4444 12b (1T / 16T, SHA-256 exact) | `30.1` / `279.7 fps` → **`61.7`** / **`765.3 fps`** (**2.05× / 2.74×**) | `43.3` / `109.9 fps` → **`62.1`** / **`655.2 fps`** (**1.43× / 5.96×**) |
+| 4K DNxHR HQX 10b (1T / 16T, SHA-256 exact) | `33.6` / `422.2 fps` → **`47.0`** / **`618.3 fps`** (**1.40× / 1.46×**) | `52.1` / `343.6 fps` → `44.0` / **`521.9 fps`** (`0.84×` / **1.52×**) |
+| 4K HEVC HDR10 10b (16T, 48f, SHA-256 exact) | `206.9 fps` → **`165.6 fps`** (`0.80×` pure safe Rust) | `103.9 fps` → **`126.7 fps`** (**1.22× faster than FF9.1!**) |
+| 4K H.264 High (16T, 120f, SHA-256 exact) | `636.3 fps` → **`159.3 fps`** (pure safe Rust) | `477.1 fps` → **`122.1 fps`** (pure safe Rust) |
+| 4K AV1 8-bit (16T, 32f, SHA-256 exact) | `511.5 fps` (`libdav1d`) → **`205.2 fps`** (pure Rust) | `422.0 fps` (`libdav1d`) → **`136.8 fps`** (pure Rust) |
+| 4K60 H.264 MP4 open/probe | `26.27 ms` → **`0.0046 ms`** (**5,710×**) | `28.77 ms` → **`0.0106 ms`** (**2,714×**) |
+| Cue-less 4K60 HEVC MKV seek (`@20s`) | `8.38 ms` → **`0.1447 ms`** (**57.9×**) | `11.31 ms` → **`0.1249 ms`** (**90.6×**) |
+| 1080p 256-color GIF (24f, 1T / 16T, bit-exact) | `232.7 ms` (1T) → **`84.6 ms`** / **`11.88 ms`** (**4.19 GP/s, 19.6×**) | `206.7 ms` (1T) → **`101.2 ms`** / **`19.91 ms`** (**2.50 GP/s, 10.4×**) |
+| 4K10 → 1080p BGRA Lanczos3 (1T / 16T) | `28.90 ms` (1T) → **`14.73 ms`** / **`1.135 ms`** (**881 fps, 25.5×**) | `31.27 ms` (1T) → **`4.606 ms`** / **`0.663 ms`** (**1,508 fps, 47.2×**) |
+| Pure-Rust Audio Codecs (13 crates, 1T) | FLAC 5 ms pkt: **`1.52 µs` enc / `1.21 µs` dec** (3,281× / 4,143× RT); Opus HQ CELT: **`219×` enc / `561×` dec**; AAC-LC: **`1,462×` RT**; ALAC: **`973×` RT**; MP3: **`5,792×` RT**; Vorbis: **`3,920×` RT** | FLAC 5 ms pkt: **`1.04 µs` enc / `1.32 µs` dec** (4,808× / 3,788× RT); Opus HQ CELT: **`208×` enc / `504×` dec**; AAC-LC: **`2,438×` RT**; ALAC: **`1,158×` RT**; MP3: **`7,389×` RT**; Vorbis: **`4,416×` RT** |
+
+### 2.10 Consistency Across SoundKit's Audio Stack
 
 The same architectural pattern holds across SoundKit's owned pure-Rust audio codecs (documented in [`README.md`](../README.md)):
 
