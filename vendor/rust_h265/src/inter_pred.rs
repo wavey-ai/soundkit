@@ -9,7 +9,7 @@
 //! Low-level MC functions (`mc_luma`, `mc_chroma`, `mc_luma_i32`, `mc_chroma_i32`,
 //! `ref_sample`) are generic over `P: Pixel` for multi-bit-depth support.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::cu_tree::PictureState;
 use crate::dpb::DecodedPicture;
@@ -1232,11 +1232,439 @@ fn mc_chroma_with_tmp<P: Pixel>(
 /// For uni-prediction (L0 or L1 only), the prediction is written directly.
 /// For bi-prediction (both L0 and L1), the two predictions are averaged:
 /// `dst = (predL0 + predL1 + 1) >> 1`.
+/// Gather a `(w + 7) x (h + 7)` luma reference window from a row-synchronized
+/// `ProgressivePicture` into `patch` (border-clamped, zero-unsafe).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gather_prog_luma<P: Pixel>(
+    prog: &crate::dpb::ProgressivePicture,
+    x_int: i32,
+    y_int: i32,
+    w: usize,
+    h: usize,
+    patch: &mut [P],
+) -> (usize, usize) {
+    let pw = w + 7;
+    let ph = h + 7;
+    let ref_w = prog.width as i32;
+    let ref_h = prog.height as i32;
+    let ctb_size = prog.ctb_size;
+    let max_sy = (y_int + h as i32 + 3).clamp(0, ref_h - 1) as usize;
+    prog.wait_for_row(max_sy / ctb_size);
+
+    let x_start = x_int - 3;
+    let x_interior = x_start >= 0 && x_start + pw as i32 <= ref_w;
+    for dy in 0..ph {
+        let sy = (y_int - 3 + dy as i32).clamp(0, ref_h - 1) as usize;
+        let ry = sy / ctb_size;
+        let local_y = sy - ry * ctb_size;
+        let row_data = prog.rows[ry].get().expect("progressive row waited");
+        let src_plane = P::extract_slice(&row_data.y);
+        let src_row = &src_plane[local_y * prog.width..][..prog.width];
+        let dst_row = &mut patch[dy * pw..][..pw];
+        if x_interior {
+            let xs = x_start as usize;
+            dst_row.copy_from_slice(&src_row[xs..xs + pw]);
+        } else {
+            for dx in 0..pw {
+                let sx = (x_start + dx as i32).clamp(0, ref_w - 1) as usize;
+                dst_row[dx] = src_row[sx];
+            }
+        }
+    }
+    (pw, ph)
+}
+
+/// Gather a `(w_c + 3) x (h_c + 3)` chroma reference window (`is_v`: false=U, true=V)
+/// from a row-synchronized `ProgressivePicture` into `patch`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gather_prog_chroma<P: Pixel>(
+    prog: &crate::dpb::ProgressivePicture,
+    is_v: bool,
+    x_int_c: i32,
+    y_int_c: i32,
+    w_c: usize,
+    h_c: usize,
+    patch: &mut [P],
+) -> (usize, usize) {
+    let pw = w_c + 3;
+    let ph = h_c + 3;
+    let ref_w_c = (prog.width / 2) as i32;
+    let ref_h_c = (prog.height / 2) as i32;
+    let stride_c = prog.width / 2;
+    let ctb_c = prog.ctb_size / 2;
+    let max_sy_c = (y_int_c + h_c as i32 + 1).clamp(0, ref_h_c - 1) as usize;
+    prog.wait_for_row(max_sy_c / ctb_c);
+
+    let x_start = x_int_c - 1;
+    let x_interior = x_start >= 0 && x_start + pw as i32 <= ref_w_c;
+    for dy in 0..ph {
+        let sy_c = (y_int_c - 1 + dy as i32).clamp(0, ref_h_c - 1) as usize;
+        let ry = sy_c / ctb_c;
+        let local_y = sy_c - ry * ctb_c;
+        let row_data = prog.rows[ry].get().expect("progressive chroma row waited");
+        let src_plane = P::extract_slice(if is_v { &row_data.v } else { &row_data.u });
+        let src_row = &src_plane[local_y * stride_c..][..stride_c];
+        let dst_row = &mut patch[dy * pw..][..pw];
+        if x_interior {
+            let xs = x_start as usize;
+            dst_row.copy_from_slice(&src_row[xs..xs + pw]);
+        } else {
+            for dx in 0..pw {
+                let sx = (x_start + dx as i32).clamp(0, ref_w_c - 1) as usize;
+                dst_row[dx] = src_row[sx];
+            }
+        }
+    }
+    (pw, ph)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mc_luma_ref_with_tmp<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_pic: &DecodedPicture,
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+    ref_patch: &mut crate::pixel::PixelData,
+) {
+    if let Some(prog) = ref_pic.progressive.as_ref() {
+        let x_int = x0 + (mv_x as i32 >> 2);
+        let y_int = y0 + (mv_y as i32 >> 2);
+        let ref_h = prog.height as i32;
+        let y_lo = y_int - 3;
+        let y_hi = y_int + h as i32 + 3;
+        if y_lo >= 0 && y_hi < ref_h && (y_lo as usize / prog.ctb_size) == (y_hi as usize / prog.ctb_size) {
+            let ry = y_lo as usize / prog.ctb_size;
+            prog.wait_for_row(ry);
+            let row_data = prog.rows[ry].get().expect("progressive row waited");
+            let row_y0 = (ry * prog.ctb_size) as i32;
+            let row_h = ((ry + 1) * prog.ctb_size).min(prog.height) - ry * prog.ctb_size;
+            mc_luma_with_tmp::<P>(
+                dst,
+                dst_stride,
+                P::extract_slice(&row_data.y),
+                prog.width,
+                prog.width as i32,
+                row_h as i32,
+                x0,
+                y0 - row_y0,
+                w,
+                h,
+                mv_x,
+                mv_y,
+                bit_depth,
+                tmp,
+            );
+        } else {
+            let patch = P::extract_slice_mut(ref_patch);
+            let (pw, ph) = gather_prog_luma::<P>(prog, x_int, y_int, w, h, patch);
+            mc_luma_with_tmp::<P>(
+                dst,
+                dst_stride,
+                patch,
+                pw,
+                pw as i32,
+                ph as i32,
+                3,
+                3,
+                w,
+                h,
+                mv_x & 3,
+                mv_y & 3,
+                bit_depth,
+                tmp,
+            );
+        }
+    } else {
+        mc_luma_with_tmp::<P>(
+            dst,
+            dst_stride,
+            P::extract_slice(&ref_pic.y),
+            ref_pic.width as usize,
+            ref_pic.width as i32,
+            ref_pic.height as i32,
+            x0,
+            y0,
+            w,
+            h,
+            mv_x,
+            mv_y,
+            bit_depth,
+            tmp,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mc_luma_i32_ref_with_tmp<P: Pixel>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_pic: &DecodedPicture,
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+    ref_patch: &mut crate::pixel::PixelData,
+) {
+    if let Some(prog) = ref_pic.progressive.as_ref() {
+        let x_int = x0 + (mv_x as i32 >> 2);
+        let y_int = y0 + (mv_y as i32 >> 2);
+        let ref_h = prog.height as i32;
+        let y_lo = y_int - 3;
+        let y_hi = y_int + h as i32 + 3;
+        if y_lo >= 0 && y_hi < ref_h && (y_lo as usize / prog.ctb_size) == (y_hi as usize / prog.ctb_size) {
+            let ry = y_lo as usize / prog.ctb_size;
+            prog.wait_for_row(ry);
+            let row_data = prog.rows[ry].get().expect("progressive row waited");
+            let row_y0 = (ry * prog.ctb_size) as i32;
+            let row_h = ((ry + 1) * prog.ctb_size).min(prog.height) - ry * prog.ctb_size;
+            mc_luma_i32_with_tmp::<P>(
+                dst,
+                dst_stride,
+                P::extract_slice(&row_data.y),
+                prog.width,
+                prog.width as i32,
+                row_h as i32,
+                x0,
+                y0 - row_y0,
+                w,
+                h,
+                mv_x,
+                mv_y,
+                bit_depth,
+                tmp,
+            );
+        } else {
+            let patch = P::extract_slice_mut(ref_patch);
+            let (pw, ph) = gather_prog_luma::<P>(prog, x_int, y_int, w, h, patch);
+            mc_luma_i32_with_tmp::<P>(
+                dst,
+                dst_stride,
+                patch,
+                pw,
+                pw as i32,
+                ph as i32,
+                3,
+                3,
+                w,
+                h,
+                mv_x & 3,
+                mv_y & 3,
+                bit_depth,
+                tmp,
+            );
+        }
+    } else {
+        mc_luma_i32_with_tmp::<P>(
+            dst,
+            dst_stride,
+            P::extract_slice(&ref_pic.y),
+            ref_pic.width as usize,
+            ref_pic.width as i32,
+            ref_pic.height as i32,
+            x0,
+            y0,
+            w,
+            h,
+            mv_x,
+            mv_y,
+            bit_depth,
+            tmp,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mc_chroma_ref_with_tmp<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_pic: &DecodedPicture,
+    is_v: bool,
+    x0_c: i32,
+    y0_c: i32,
+    w_c: usize,
+    h_c: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+    ref_patch: &mut crate::pixel::PixelData,
+) {
+    if let Some(prog) = ref_pic.progressive.as_ref() {
+        let x_int_c = x0_c + (mv_x as i32 >> 3);
+        let y_int_c = y0_c + (mv_y as i32 >> 3);
+        let ref_h_c = (prog.height / 2) as i32;
+        let ctb_c = prog.ctb_size / 2;
+        let y_lo = y_int_c - 1;
+        let y_hi = y_int_c + h_c as i32 + 1;
+        if y_lo >= 0 && y_hi < ref_h_c && (y_lo as usize / ctb_c) == (y_hi as usize / ctb_c) {
+            let ry = y_lo as usize / ctb_c;
+            prog.wait_for_row(ry);
+            let row_data = prog.rows[ry].get().expect("progressive chroma row waited");
+            let row_y0_c = (ry * ctb_c) as i32;
+            let row_h_c = ((ry + 1) * ctb_c).min(prog.height / 2) - ry * ctb_c;
+            mc_chroma_with_tmp::<P>(
+                dst,
+                dst_stride,
+                P::extract_slice(if is_v { &row_data.v } else { &row_data.u }),
+                prog.width / 2,
+                (prog.width / 2) as i32,
+                row_h_c as i32,
+                x0_c,
+                y0_c - row_y0_c,
+                w_c,
+                h_c,
+                mv_x,
+                mv_y,
+                bit_depth,
+                tmp,
+            );
+        } else {
+            let patch = P::extract_slice_mut(ref_patch);
+            let (pw, ph) = gather_prog_chroma::<P>(prog, is_v, x_int_c, y_int_c, w_c, h_c, patch);
+            mc_chroma_with_tmp::<P>(
+                dst,
+                dst_stride,
+                patch,
+                pw,
+                pw as i32,
+                ph as i32,
+                1,
+                1,
+                w_c,
+                h_c,
+                mv_x & 7,
+                mv_y & 7,
+                bit_depth,
+                tmp,
+            );
+        }
+    } else {
+        mc_chroma_with_tmp::<P>(
+            dst,
+            dst_stride,
+            P::extract_slice(if is_v { &ref_pic.v } else { &ref_pic.u }),
+            (ref_pic.width / 2) as usize,
+            (ref_pic.width / 2) as i32,
+            (ref_pic.height / 2) as i32,
+            x0_c,
+            y0_c,
+            w_c,
+            h_c,
+            mv_x,
+            mv_y,
+            bit_depth,
+            tmp,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mc_chroma_i32_ref_with_tmp<P: Pixel>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_pic: &DecodedPicture,
+    is_v: bool,
+    x0_c: i32,
+    y0_c: i32,
+    w_c: usize,
+    h_c: usize,
+    mv_x: i16,
+    mv_y: i16,
+    bit_depth: u8,
+    tmp: &mut [i32],
+    ref_patch: &mut crate::pixel::PixelData,
+) {
+    if let Some(prog) = ref_pic.progressive.as_ref() {
+        let x_int_c = x0_c + (mv_x as i32 >> 3);
+        let y_int_c = y0_c + (mv_y as i32 >> 3);
+        let ref_h_c = (prog.height / 2) as i32;
+        let ctb_c = prog.ctb_size / 2;
+        let y_lo = y_int_c - 1;
+        let y_hi = y_int_c + h_c as i32 + 1;
+        if y_lo >= 0 && y_hi < ref_h_c && (y_lo as usize / ctb_c) == (y_hi as usize / ctb_c) {
+            let ry = y_lo as usize / ctb_c;
+            prog.wait_for_row(ry);
+            let row_data = prog.rows[ry].get().expect("progressive chroma row waited");
+            let row_y0_c = (ry * ctb_c) as i32;
+            let row_h_c = ((ry + 1) * ctb_c).min(prog.height / 2) - ry * ctb_c;
+            mc_chroma_i32_with_tmp::<P>(
+                dst,
+                dst_stride,
+                P::extract_slice(if is_v { &row_data.v } else { &row_data.u }),
+                prog.width / 2,
+                (prog.width / 2) as i32,
+                row_h_c as i32,
+                x0_c,
+                y0_c - row_y0_c,
+                w_c,
+                h_c,
+                mv_x,
+                mv_y,
+                bit_depth,
+                tmp,
+            );
+        } else {
+            let patch = P::extract_slice_mut(ref_patch);
+            let (pw, ph) = gather_prog_chroma::<P>(prog, is_v, x_int_c, y_int_c, w_c, h_c, patch);
+            mc_chroma_i32_with_tmp::<P>(
+                dst,
+                dst_stride,
+                patch,
+                pw,
+                pw as i32,
+                ph as i32,
+                1,
+                1,
+                w_c,
+                h_c,
+                mv_x & 7,
+                mv_y & 7,
+                bit_depth,
+                tmp,
+            );
+        }
+    } else {
+        mc_chroma_i32_with_tmp::<P>(
+            dst,
+            dst_stride,
+            P::extract_slice(if is_v { &ref_pic.v } else { &ref_pic.u }),
+            (ref_pic.width / 2) as usize,
+            (ref_pic.width / 2) as i32,
+            (ref_pic.height / 2) as i32,
+            x0_c,
+            y0_c,
+            w_c,
+            h_c,
+            mv_x,
+            mv_y,
+            bit_depth,
+            tmp,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn motion_compensation_pu<P: Pixel>(
     state: &mut PictureState<P>,
-    ref_frames_l0: &[Rc<DecodedPicture>],
-    ref_frames_l1: &[Rc<DecodedPicture>],
+    ref_frames_l0: &[Arc<DecodedPicture>],
+    ref_frames_l1: &[Arc<DecodedPicture>],
     x0: u32,
     y0: u32,
     n_pb_w: u32,
@@ -1255,8 +1683,8 @@ pub fn motion_compensation_pu<P: Pixel>(
         return;
     }
 
-    let pic_w = state.width as i32;
-    let pic_h = state.height as i32;
+    let _pic_w = state.width as i32;
+    let _pic_h = state.height as i32;
     let y_stride = state.y_stride;
     let uv_stride = state.uv_stride;
     let w = n_pb_w as usize;
@@ -1286,16 +1714,10 @@ pub fn motion_compensation_pu<P: Pixel>(
 
         // L0
         {
-            let rw = ref_pic_l0.width as i32;
-            let rh = ref_pic_l0.height as i32;
-            let rs = ref_pic_l0.width as usize;
-            mc_luma_i32_with_tmp::<P>(
+            mc_luma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l0_y,
                 w,
-                P::extract_slice(&ref_pic_l0.y),
-                rs,
-                rw,
-                rh,
+                ref_pic_l0,
                 x0 as i32,
                 y0 as i32,
                 w,
@@ -1304,58 +1726,46 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mvf.mv[0].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
-            let rw_c = (ref_pic_l0.width / 2) as i32;
-            let rh_c = (ref_pic_l0.height / 2) as i32;
-            let rs_c = (ref_pic_l0.width / 2) as usize;
-            let mv_x_c = mvf.mv[0].x;
-            let mv_y_c = mvf.mv[0].y;
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l0_u,
                 w_c,
-                P::extract_slice(&ref_pic_l0.u),
-                rs_c,
-                rw_c,
-                rh_c,
+                ref_pic_l0,
+                false,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
                 h_c,
-                mv_x_c,
-                mv_y_c,
+                mvf.mv[0].x,
+                mvf.mv[0].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l0_v,
                 w_c,
-                P::extract_slice(&ref_pic_l0.v),
-                rs_c,
-                rw_c,
-                rh_c,
+                ref_pic_l0,
+                true,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
                 h_c,
-                mv_x_c,
-                mv_y_c,
+                mvf.mv[0].x,
+                mvf.mv[0].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
         }
 
         // L1
         {
-            let rw = ref_pic_l1.width as i32;
-            let rh = ref_pic_l1.height as i32;
-            let rs = ref_pic_l1.width as usize;
-            mc_luma_i32_with_tmp::<P>(
+            mc_luma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l1_y,
                 w,
-                P::extract_slice(&ref_pic_l1.y),
-                rs,
-                rw,
-                rh,
+                ref_pic_l1,
                 x0 as i32,
                 y0 as i32,
                 w,
@@ -1364,43 +1774,37 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mvf.mv[1].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
-            let rw_c = (ref_pic_l1.width / 2) as i32;
-            let rh_c = (ref_pic_l1.height / 2) as i32;
-            let rs_c = (ref_pic_l1.width / 2) as usize;
-            let mv_x_c = mvf.mv[1].x;
-            let mv_y_c = mvf.mv[1].y;
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l1_u,
                 w_c,
-                P::extract_slice(&ref_pic_l1.u),
-                rs_c,
-                rw_c,
-                rh_c,
+                ref_pic_l1,
+                false,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
                 h_c,
-                mv_x_c,
-                mv_y_c,
+                mvf.mv[1].x,
+                mvf.mv[1].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut scratch.pred_l1_v,
                 w_c,
-                P::extract_slice(&ref_pic_l1.v),
-                rs_c,
-                rw_c,
-                rh_c,
+                ref_pic_l1,
+                true,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
                 h_c,
-                mv_x_c,
-                mv_y_c,
+                mvf.mv[1].x,
+                mvf.mv[1].y,
                 bit_depth,
                 &mut scratch.tmp,
+                &mut scratch.ref_patch,
             );
         }
 
@@ -1453,17 +1857,11 @@ pub fn motion_compensation_pu<P: Pixel>(
         };
 
         if !weighted_pred_flag {
-            let ref_y = P::extract_slice(&ref_list.y);
-            let ref_u = P::extract_slice(&ref_list.u);
-            let ref_v = P::extract_slice(&ref_list.v);
             let y_off = (y0 as usize) * y_stride + (x0 as usize);
-            mc_luma_with_tmp::<P>(
+            mc_luma_ref_with_tmp::<P>(
                 &mut state.y_plane[y_off..],
                 y_stride,
-                ref_y,
-                ref_list.width as usize,
-                pic_w,
-                pic_h,
+                ref_list,
                 x0 as i32,
                 y0 as i32,
                 w,
@@ -1472,24 +1870,20 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
 
             let w_c = w / 2;
             let h_c = h / 2;
             let x0_c = (x0 / 2) as i32;
             let y0_c = (y0 / 2) as i32;
-            let ref_w_c = (ref_list.width / 2) as i32;
-            let ref_h_c = (ref_list.height / 2) as i32;
-            let ref_uv_stride = (ref_list.width / 2) as usize;
 
             let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
-            mc_chroma_with_tmp::<P>(
+            mc_chroma_ref_with_tmp::<P>(
                 &mut state.u_plane[c_off..],
                 uv_stride,
-                ref_u,
-                ref_uv_stride,
-                ref_w_c,
-                ref_h_c,
+                ref_list,
+                false,
                 x0_c,
                 y0_c,
                 w_c,
@@ -1498,14 +1892,13 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
-            mc_chroma_with_tmp::<P>(
+            mc_chroma_ref_with_tmp::<P>(
                 &mut state.v_plane[c_off..],
                 uv_stride,
-                ref_v,
-                ref_uv_stride,
-                ref_w_c,
-                ref_h_c,
+                ref_list,
+                true,
                 x0_c,
                 y0_c,
                 w_c,
@@ -1514,6 +1907,7 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
         } else {
             let wt = pred_weight_table;
@@ -1537,13 +1931,10 @@ pub fn motion_compensation_pu<P: Pixel>(
                 )
             };
 
-            mc_luma_i32_with_tmp::<P>(
+            mc_luma_i32_ref_with_tmp::<P>(
                 &mut state.mc_scratch.pred_l0_y,
                 w,
-                P::extract_slice(&ref_list.y),
-                ref_list.width as usize,
-                pic_w,
-                pic_h,
+                ref_list,
                 x0 as i32,
                 y0 as i32,
                 w,
@@ -1552,6 +1943,7 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
             let mc_sh = crate::pixel::mc_shift(bit_depth) as i32;
             let shift = mc_sh + luma_denom as i32;
@@ -1570,9 +1962,6 @@ pub fn motion_compensation_pu<P: Pixel>(
 
             let w_c = w / 2;
             let h_c = h / 2;
-            let ref_w_c = (ref_list.width / 2) as i32;
-            let ref_h_c = (ref_list.height / 2) as i32;
-            let ref_uv_stride = (ref_list.width / 2) as usize;
             let c_shift = mc_sh + chroma_denom as i32;
             let c_round = if c_shift > 0 {
                 1i32 << (c_shift - 1)
@@ -1580,13 +1969,11 @@ pub fn motion_compensation_pu<P: Pixel>(
                 0
             };
 
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut state.mc_scratch.pred_l0_u,
                 w_c,
-                P::extract_slice(&ref_list.u),
-                ref_uv_stride,
-                ref_w_c,
-                ref_h_c,
+                ref_list,
+                false,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
@@ -1595,14 +1982,13 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
-            mc_chroma_i32_with_tmp::<P>(
+            mc_chroma_i32_ref_with_tmp::<P>(
                 &mut state.mc_scratch.pred_l0_v,
                 w_c,
-                P::extract_slice(&ref_list.v),
-                ref_uv_stride,
-                ref_w_c,
-                ref_h_c,
+                ref_list,
+                true,
                 (x0 / 2) as i32,
                 (y0 / 2) as i32,
                 w_c,
@@ -1611,6 +1997,7 @@ pub fn motion_compensation_pu<P: Pixel>(
                 mv.y,
                 bit_depth,
                 &mut state.mc_scratch.tmp,
+                &mut state.mc_scratch.ref_patch,
             );
 
             let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
@@ -1731,8 +2118,8 @@ fn mc_chroma_from_ref_uv<P: Pixel>(
 #[allow(clippy::too_many_arguments)]
 pub fn motion_compensation_cu<P: Pixel>(
     state: &mut PictureState<P>,
-    ref_frames_l0: &[Rc<DecodedPicture>],
-    ref_frames_l1: &[Rc<DecodedPicture>],
+    ref_frames_l0: &[Arc<DecodedPicture>],
+    ref_frames_l1: &[Arc<DecodedPicture>],
     x0: u32,
     y0: u32,
     cb_size: u32,

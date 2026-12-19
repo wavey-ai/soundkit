@@ -18,21 +18,134 @@
 //! decode, without resorting to raw pointers or indices that would be
 //! invalidated when the DPB is compacted.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::pixel::PixelData;
 use crate::sps::Sps;
 
+/// One CTB row of finalized (deblocked + SAO'd) pixels and motion-vector fields,
+/// published incrementally by a frame-MT worker thread so downstream inter frames
+/// can reference rows as soon as they finish without waiting for the entire frame.
+#[derive(Debug)]
+pub struct RowSliceData {
+    pub y: PixelData,
+    pub u: PixelData,
+    pub v: PixelData,
+    pub mvf: Vec<crate::cu_tree::MvField>,
+}
+
+/// Row-synchronized progressive reference picture backing zero-`unsafe` Frame-MT.
+#[derive(Debug)]
+pub struct ProgressivePicture {
+    pub ctb_size: usize,
+    pub pic_h_ctbs: usize,
+    pub width: usize,
+    pub height: usize,
+    pub log2_min_pu_size: u8,
+    pub min_pu_width: usize,
+    pub rows: Vec<OnceLock<RowSliceData>>,
+    pub ready_rows: AtomicUsize,
+    pub done: AtomicBool,
+    wake: (Mutex<usize>, Condvar),
+}
+
+impl ProgressivePicture {
+    pub fn new(
+        width: usize,
+        height: usize,
+        ctb_size: usize,
+        log2_min_pu_size: u8,
+        min_pu_width: usize,
+    ) -> Self {
+        let pic_h_ctbs = height.div_ceil(ctb_size);
+        let mut rows = Vec::with_capacity(pic_h_ctbs);
+        for _ in 0..pic_h_ctbs {
+            rows.push(OnceLock::new());
+        }
+        Self {
+            ctb_size,
+            pic_h_ctbs,
+            width,
+            height,
+            log2_min_pu_size,
+            min_pu_width,
+            rows,
+            ready_rows: AtomicUsize::new(0),
+            done: AtomicBool::new(false),
+            wake: (Mutex::new(0), Condvar::new()),
+        }
+    }
+
+    #[inline]
+    pub fn publish_row(&self, ry: usize, data: RowSliceData) {
+        let _ = self.rows[ry].set(data);
+        let next = ry + 1;
+        self.ready_rows.store(next, Ordering::Release);
+        let (lock, cv) = &self.wake;
+        if let Ok(mut guard) = lock.lock() {
+            if next > *guard {
+                *guard = next;
+            }
+            cv.notify_all();
+        }
+    }
+
+    pub fn mark_done(&self) {
+        self.done.store(true, Ordering::Release);
+        let (lock, cv) = &self.wake;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = self.pic_h_ctbs;
+            cv.notify_all();
+        }
+    }
+
+    #[inline]
+    pub fn wait_for_row(&self, ry: usize) {
+        let target = ry.min(self.pic_h_ctbs.saturating_sub(1));
+        if self.ready_rows.load(Ordering::Acquire) > target || self.done.load(Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..128 {
+            std::hint::spin_loop();
+            if self.ready_rows.load(Ordering::Acquire) > target || self.done.load(Ordering::Acquire)
+            {
+                return;
+            }
+        }
+        let (lock, cv) = &self.wake;
+        if let Ok(mut guard) = lock.lock() {
+            while *guard <= target && !self.done.load(Ordering::Acquire) {
+                match cv.wait(guard) {
+                    Ok(g) => guard = g,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 /// How this picture is currently marked in the DPB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PictureReferenceStatus {
     /// No future slice can reference this picture.
-    UnusedForReference,
+    UnusedForReference = 0,
     /// Short-term reference (POC delta relative to the current picture).
-    ShortTerm,
+    ShortTerm = 1,
     /// Long-term reference (identified by POC LSB).
-    LongTerm,
+    LongTerm = 2,
+}
+
+impl PictureReferenceStatus {
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ShortTerm,
+            2 => Self::LongTerm,
+            _ => Self::UnusedForReference,
+        }
+    }
 }
 
 /// One decoded picture's planes + metadata.
@@ -51,11 +164,10 @@ pub struct DecodedPicture {
     /// non-positive for RASL / RADL pictures, which Phase 3d-1 doesn't
     /// decode anyway).
     pub poc: i32,
-    /// Reference marking state. Mutable since a picture's state changes
-    /// over its lifetime in the DPB.
-    pub reference_status: RefCell<PictureReferenceStatus>,
+    /// Reference marking state. Atomic so `DecodedPicture` is `Send + Sync` for Frame-MT.
+    pub reference_status: AtomicU8,
     /// Whether the picture has been output yet (emitted as a `Frame`).
-    pub output: RefCell<bool>,
+    pub output: AtomicBool,
 
     /// Phase 3e: per min-PU motion field stored when inserting into the DPB.
     /// Used by temporal merge/AMVP candidate derivation (spec 8.5.3.2.3 / 8.5.3.2.7).
@@ -70,6 +182,9 @@ pub struct DecodedPicture {
     /// Used to compute POC distances for temporal MV scaling.
     /// `ref_pic_list_pocs[0]` = L0 POCs, `ref_pic_list_pocs[1]` = L1 POCs.
     pub ref_pic_list_pocs: [Vec<i32>; 2],
+    /// Optional row-synchronized backing store for Frame-MT decoding.
+    /// When `Some`, MC and temporal MVP read rows as soon as they are published.
+    pub progressive: Option<Arc<ProgressivePicture>>,
 }
 
 impl DecodedPicture {
@@ -88,13 +203,14 @@ impl DecodedPicture {
             width,
             height,
             poc,
-            reference_status: RefCell::new(PictureReferenceStatus::ShortTerm),
-            output: RefCell::new(false),
+            reference_status: AtomicU8::new(PictureReferenceStatus::ShortTerm as u8),
+            output: AtomicBool::new(false),
             tab_mvf: Vec::new(),
             log2_min_pu_size: 2,
             min_pu_width: 0,
             log2_ctb_size: 0,
             ref_pic_list_pocs: [Vec::new(), Vec::new()],
+            progressive: None,
         }
     }
 
@@ -121,22 +237,53 @@ impl DecodedPicture {
             width,
             height,
             poc,
-            reference_status: RefCell::new(PictureReferenceStatus::ShortTerm),
-            output: RefCell::new(false),
+            reference_status: AtomicU8::new(PictureReferenceStatus::ShortTerm as u8),
+            output: AtomicBool::new(false),
             tab_mvf,
             log2_min_pu_size,
             min_pu_width,
             log2_ctb_size,
             ref_pic_list_pocs,
+            progressive: None,
+        }
+    }
+
+    /// Create an in-flight `DecodedPicture` backed by row-synchronized `ProgressivePicture`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_progressive(
+        width: u32,
+        height: u32,
+        poc: i32,
+        log2_min_pu_size: u8,
+        min_pu_width: usize,
+        log2_ctb_size: u8,
+        ref_pic_list_pocs: [Vec<i32>; 2],
+        progressive: Arc<ProgressivePicture>,
+    ) -> Self {
+        Self {
+            y: PixelData::U8(Vec::new()),
+            u: PixelData::U8(Vec::new()),
+            v: PixelData::U8(Vec::new()),
+            width,
+            height,
+            poc,
+            reference_status: AtomicU8::new(PictureReferenceStatus::ShortTerm as u8),
+            output: AtomicBool::new(true),
+            tab_mvf: Vec::new(),
+            log2_min_pu_size,
+            min_pu_width,
+            log2_ctb_size,
+            ref_pic_list_pocs,
+            progressive: Some(progressive),
         }
     }
 
     pub fn mark(&self, status: PictureReferenceStatus) {
-        *self.reference_status.borrow_mut() = status;
+        self.reference_status.store(status as u8, Ordering::Release);
     }
 
     pub fn reference_status(&self) -> PictureReferenceStatus {
-        *self.reference_status.borrow()
+        PictureReferenceStatus::from_u8(self.reference_status.load(Ordering::Acquire))
     }
 
     pub fn is_reference(&self) -> bool {
@@ -144,6 +291,14 @@ impl DecodedPicture {
             self.reference_status(),
             PictureReferenceStatus::UnusedForReference
         )
+    }
+
+    pub fn set_output(&self, val: bool) {
+        self.output.store(val, Ordering::Release);
+    }
+
+    pub fn is_output(&self) -> bool {
+        self.output.load(Ordering::Acquire)
     }
 }
 
@@ -155,7 +310,7 @@ impl DecodedPicture {
 /// display ordering.
 #[derive(Debug, Default)]
 pub struct DecodedPictureBuffer {
-    pictures: Vec<Rc<DecodedPicture>>,
+    pictures: Vec<Arc<DecodedPicture>>,
     /// Maximum number of pictures that may sit in the DPB at once
     /// (`sps_max_dec_pic_buffering_minus1 + 1`). Zero means "unbounded";
     /// the caller will fill it in from the active SPS.
@@ -193,7 +348,7 @@ impl DecodedPictureBuffer {
     /// Insert a freshly decoded picture into the DPB. The new picture
     /// starts out marked as `ShortTerm` per HEVC conventions; callers
     /// that need a different initial state can `mark()` it afterwards.
-    pub fn insert(&mut self, pic: Rc<DecodedPicture>) {
+    pub fn insert(&mut self, pic: Arc<DecodedPicture>) {
         self.pictures.push(pic);
     }
 
@@ -209,13 +364,13 @@ impl DecodedPictureBuffer {
 
     /// Find a picture by POC. Returns `Some(...)` for the first match,
     /// `None` if no picture in the DPB has the given POC.
-    pub fn find_by_poc(&self, poc: i32) -> Option<Rc<DecodedPicture>> {
+    pub fn find_by_poc(&self, poc: i32) -> Option<Arc<DecodedPicture>> {
         self.pictures.iter().find(|p| p.poc == poc).cloned()
     }
 
     /// Find a short-term reference picture by POC. Like `find_by_poc`
     /// but skips pictures that aren't currently marked as ST references.
-    pub fn find_st_ref(&self, poc: i32) -> Option<Rc<DecodedPicture>> {
+    pub fn find_st_ref(&self, poc: i32) -> Option<Arc<DecodedPicture>> {
         self.pictures
             .iter()
             .find(|p| p.poc == poc && p.reference_status() == PictureReferenceStatus::ShortTerm)
@@ -225,7 +380,7 @@ impl DecodedPictureBuffer {
     /// Find a long-term reference picture by POC LSB. Checks the picture's
     /// full POC's low bits against `poc_lsb`, which mirrors how HEVC LT
     /// refs are identified (spec 8.3.2).
-    pub fn find_lt_ref_by_lsb(&self, poc_lsb: u32, max_poc_lsb: i32) -> Option<Rc<DecodedPicture>> {
+    pub fn find_lt_ref_by_lsb(&self, poc_lsb: u32, max_poc_lsb: i32) -> Option<Arc<DecodedPicture>> {
         self.pictures
             .iter()
             .find(|p| {
@@ -249,7 +404,7 @@ impl DecodedPictureBuffer {
     /// call after every picture insertion.
     pub fn cleanup_unused(&mut self) {
         self.pictures
-            .retain(|p| p.is_reference() || !*p.output.borrow());
+            .retain(|p| p.is_reference() || !p.is_output());
     }
 
     /// Phase 3d-1 stub: return the next picture in output order if the
@@ -257,13 +412,13 @@ impl DecodedPictureBuffer {
     /// we don't yet handle reorder-aware output, this always returns None
     /// — the `Decoder` emits each picture immediately after it is decoded.
     /// Phase 3d-3+ will replace this with a real bumping process.
-    pub fn bump(&mut self) -> Option<Rc<DecodedPicture>> {
+    pub fn bump(&mut self) -> Option<Arc<DecodedPicture>> {
         None
     }
 
     /// Direct access to the pictures list, for iteration by the caller
     /// when deriving the reference picture set.
-    pub fn pictures(&self) -> &[Rc<DecodedPicture>] {
+    pub fn pictures(&self) -> &[Arc<DecodedPicture>] {
         &self.pictures
     }
 }
@@ -422,8 +577,8 @@ pub fn apply_ref_pic_list_modification(
 pub fn resolve_ref_pics(
     dpb: &DecodedPictureBuffer,
     pocs: &[i32],
-) -> Result<Vec<Rc<DecodedPicture>>, crate::error::DecodeError> {
-    let mut out: Vec<Rc<DecodedPicture>> = Vec::with_capacity(pocs.len());
+) -> Result<Vec<Arc<DecodedPicture>>, crate::error::DecodeError> {
+    let mut out: Vec<Arc<DecodedPicture>> = Vec::with_capacity(pocs.len());
     for poc in pocs {
         // First try ST, then LT, then any-status (fallback for edge cases
         // where the marking hasn't settled yet, e.g. first slice of a new
@@ -458,7 +613,7 @@ mod tests {
     #[test]
     fn insert_and_lookup_by_poc() {
         let mut dpb = DecodedPictureBuffer::new();
-        let pic = Rc::new(DecodedPicture::new(
+        let pic = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![0; 16 * 16]),
             PixelData::U8(vec![0; 8 * 8]),
             PixelData::U8(vec![0; 8 * 8]),
@@ -474,7 +629,7 @@ mod tests {
 
     #[test]
     fn mark_short_term_reference() {
-        let pic = Rc::new(DecodedPicture::new(
+        let pic = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -492,7 +647,7 @@ mod tests {
     #[test]
     fn cleanup_drops_unreferenced_and_output() {
         let mut dpb = DecodedPictureBuffer::new();
-        let a = Rc::new(DecodedPicture::new(
+        let a = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -501,8 +656,8 @@ mod tests {
             0,
         ));
         a.mark(PictureReferenceStatus::UnusedForReference);
-        *a.output.borrow_mut() = true;
-        let b = Rc::new(DecodedPicture::new(
+        a.set_output(true);
+        let b = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -606,7 +761,7 @@ mod tests {
     #[test]
     fn resolve_ref_pics_looks_up_by_poc() {
         let mut dpb = DecodedPictureBuffer::new();
-        let p0 = Rc::new(DecodedPicture::new(
+        let p0 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -614,7 +769,7 @@ mod tests {
             0,
             2,
         ));
-        let p1 = Rc::new(DecodedPicture::new(
+        let p1 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -641,7 +796,7 @@ mod tests {
     #[test]
     fn resolve_ref_pics_prefers_short_term() {
         let mut dpb = DecodedPictureBuffer::new();
-        let p = Rc::new(DecodedPicture::new(
+        let p = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -664,7 +819,7 @@ mod tests {
     #[test]
     fn resolve_ref_pics_finds_long_term() {
         let mut dpb = DecodedPictureBuffer::new();
-        let p = Rc::new(DecodedPicture::new(
+        let p = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -687,7 +842,7 @@ mod tests {
     #[test]
     fn resolve_ref_pics_fallback_unmarked() {
         let mut dpb = DecodedPictureBuffer::new();
-        let p = Rc::new(DecodedPicture::new(
+        let p = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -707,7 +862,7 @@ mod tests {
         use crate::decoder::Decoder;
 
         let mut dpb = DecodedPictureBuffer::new();
-        let p0 = Rc::new(DecodedPicture::new(
+        let p0 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -715,7 +870,7 @@ mod tests {
             0,
             0,
         ));
-        let p4 = Rc::new(DecodedPicture::new(
+        let p4 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -723,7 +878,7 @@ mod tests {
             0,
             4,
         ));
-        let p8 = Rc::new(DecodedPicture::new(
+        let p8 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -761,7 +916,7 @@ mod tests {
 
         let mut dpb = DecodedPictureBuffer::new();
         // Two pictures: POC 3 (ST ref) and POC 19 (LT ref by LSB=3 with max_lsb=16).
-        let p3 = Rc::new(DecodedPicture::new(
+        let p3 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -769,7 +924,7 @@ mod tests {
             0,
             3,
         ));
-        let p19 = Rc::new(DecodedPicture::new(
+        let p19 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -805,7 +960,7 @@ mod tests {
         let mut dpb = DecodedPictureBuffer::new();
         // Two pictures with the SAME POC LSB (3) but different full POCs.
         // log2_max_poc_lsb=4 → max_poc_lsb=16
-        let p3 = Rc::new(DecodedPicture::new(
+        let p3 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -813,7 +968,7 @@ mod tests {
             0,
             3,
         ));
-        let p19 = Rc::new(DecodedPicture::new(
+        let p19 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
@@ -850,7 +1005,7 @@ mod tests {
 
         let mut dpb = DecodedPictureBuffer::new();
         // POC 19 has LSB=3 (19%16=3)
-        let p19 = Rc::new(DecodedPicture::new(
+        let p19 = Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),

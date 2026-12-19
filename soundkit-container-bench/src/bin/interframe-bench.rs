@@ -95,13 +95,14 @@ fn load_mp4_stream(path: &str, max_frames: usize) -> Result<PreparedStream, Stri
     })
 }
 
-fn run_once(
+fn run_once_with_decoder(
+    dec: &mut VideoDecoder,
     stream: &PreparedStream,
     threads: usize,
     compute_hash: bool,
 ) -> Result<(usize, u64, f64), String> {
+    dec.reset();
     let t0 = Instant::now();
-    let mut dec = VideoDecoder::new(stream.codec)?.with_threads(threads);
     let mut hash = 14695981039346656037u64;
     let mut frames_out = 0usize;
 
@@ -243,12 +244,13 @@ fn main() -> Result<(), String> {
     let rounds: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3);
 
     let stream = load_mp4_stream(path, max_frames)?;
+    let mut dec = VideoDecoder::new(stream.codec)?.with_threads(threads);
     // Warmup + exact FNV-64 hash verification (excluded from timed rounds)
-    let (frames_out, hash, _) = run_once(&stream, threads, true)?;
+    let (frames_out, hash, _) = run_once_with_decoder(&mut dec, &stream, threads, true)?;
 
     let mut fps_runs = Vec::with_capacity(rounds);
     for _ in 0..rounds {
-        let (n, _, dt) = run_once(&stream, threads, false)?;
+        let (n, _, dt) = run_once_with_decoder(&mut dec, &stream, threads, false)?;
         if n != frames_out {
             return Err(format!("frame count mismatch: {n} vs {frames_out}"));
         }

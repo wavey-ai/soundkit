@@ -694,3 +694,205 @@ pub fn deblock_picture_mt<P: Pixel>(
         }
     }
 }
+
+/// Apply in-loop deblocking for a single CTB row `ry` (vertical then horizontal
+/// luma and chroma edges within `[ry * ctb_size .. (ry + 1) * ctb_size)`).
+///
+/// Bit-exact with `deblock_picture` when called sequentially for `ry = 0..pic_h_ctbs`
+/// immediately after CTB row `ry` finishes reconstruction. Once row `ry` completes,
+/// all pixels in CTB row `ry - 1` PLUS the top pixel row of CTB row `ry` are 100%
+/// finalized for SAO.
+pub fn deblock_ctb_row<P: Pixel>(
+    state: &mut PictureState<P>,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    ry: usize,
+) {
+    let pic_w = state.width as usize;
+    let pic_h = state.height as usize;
+    let ctb_size = 1usize << state.log2_ctb_size;
+    let y0 = ry * ctb_size;
+    if y0 >= pic_h {
+        return;
+    }
+    let y1 = (y0 + ctb_size).min(pic_h);
+    let stride_y = state.y_stride;
+    let stride_uv = state.uv_stride;
+    let beta_offset = (sh.slice_beta_offset_div2 + pps.pps_beta_offset_div2) * 2;
+    let tc_offset = (sh.slice_tc_offset_div2 + pps.pps_tc_offset_div2) * 2;
+    let bit_depth_luma = sps.bit_depth_luma;
+    let bit_depth_chroma = sps.bit_depth_chroma;
+
+    // 1. Luma vertical edges in [y0..y1)
+    let mut y = y0;
+    while y < y1 {
+        let mut x = 8usize;
+        while x < pic_w {
+            if !skip_vertical_slice_boundary(state, x, y) {
+                let bs0 = read_bs(&state.bs_vertical, pic_w, x, y);
+                let bs1 = read_bs(&state.bs_vertical, pic_w, x, y + 4);
+                if bs0 != 0 || bs1 != 0 {
+                    let qp_avg = (get_qp_y(state, x as i32 - 1, y as i32)
+                        + get_qp_y(state, x as i32, y as i32)
+                        + 1)
+                        >> 1;
+                    let pix_base = y * stride_y + x;
+                    filter_luma_edge::<P>(
+                        &mut state.y_plane,
+                        pix_base,
+                        1,
+                        stride_y as isize,
+                        qp_avg,
+                        bs0,
+                        bs1,
+                        beta_offset,
+                        tc_offset,
+                        bit_depth_luma,
+                    );
+                }
+            }
+            x += 8;
+        }
+        y += 8;
+    }
+
+    // 2. Luma horizontal edges in [y0.max(8)..y1)
+    let mut y = y0.max(8);
+    while y < y1 {
+        let mut x = 0usize;
+        while x < pic_w {
+            if !skip_horizontal_slice_boundary(state, x, y) {
+                let bs0 = read_bs(&state.bs_horizontal, pic_w, x, y);
+                let bs1 = read_bs(&state.bs_horizontal, pic_w, x + 4, y);
+                if bs0 != 0 || bs1 != 0 {
+                    let qp_avg = (get_qp_y(state, x as i32, y as i32 - 1)
+                        + get_qp_y(state, x as i32, y as i32)
+                        + 1)
+                        >> 1;
+                    let pix_base = y * stride_y + x;
+                    filter_luma_edge::<P>(
+                        &mut state.y_plane,
+                        pix_base,
+                        stride_y as isize,
+                        1,
+                        qp_avg,
+                        bs0,
+                        bs1,
+                        beta_offset,
+                        tc_offset,
+                        bit_depth_luma,
+                    );
+                }
+            }
+            x += 8;
+        }
+        y += 8;
+    }
+
+    // 3. Chroma vertical + horizontal edges (4:2:0) in [y0..y1)
+    if sps.chroma_format_idc == 1 {
+        struct ChromaEdge {
+            pix_base: usize,
+            xstride: isize,
+            ystride: isize,
+            qp0_avg: i32,
+            qp1_avg: i32,
+            bs0: i32,
+            bs1: i32,
+        }
+        let mut edges: Vec<ChromaEdge> = Vec::new();
+
+        let mut y_l = y0;
+        while y_l < y1 {
+            let mut x_l = 16usize;
+            while x_l < pic_w {
+                if !skip_vertical_slice_boundary(state, x_l, y_l) {
+                    let bs0 = read_bs(&state.bs_vertical, pic_w, x_l, y_l);
+                    let bs1 = read_bs(&state.bs_vertical, pic_w, x_l, y_l + 8);
+                    if bs0 == 2 || bs1 == 2 {
+                        let qp0_avg = (get_qp_y(state, x_l as i32 - 1, y_l as i32)
+                            + get_qp_y(state, x_l as i32, y_l as i32)
+                            + 1)
+                            >> 1;
+                        let qp1_avg = (get_qp_y(state, x_l as i32 - 1, y_l as i32 + 8)
+                            + get_qp_y(state, x_l as i32, y_l as i32 + 8)
+                            + 1)
+                            >> 1;
+                        edges.push(ChromaEdge {
+                            pix_base: (y_l >> 1) * stride_uv + (x_l >> 1),
+                            xstride: 1,
+                            ystride: stride_uv as isize,
+                            qp0_avg,
+                            qp1_avg,
+                            bs0,
+                            bs1,
+                        });
+                    }
+                }
+                x_l += 16;
+            }
+            y_l += 16;
+        }
+
+        let mut y_l = y0.max(16);
+        while y_l < y1 {
+            let mut x_l = 0usize;
+            while x_l < pic_w {
+                if !skip_horizontal_slice_boundary(state, x_l, y_l) {
+                    let bs0 = read_bs(&state.bs_horizontal, pic_w, x_l, y_l);
+                    let bs1 = read_bs(&state.bs_horizontal, pic_w, x_l + 8, y_l);
+                    if bs0 == 2 || bs1 == 2 {
+                        let qp0_avg = (get_qp_y(state, x_l as i32, y_l as i32 - 1)
+                            + get_qp_y(state, x_l as i32, y_l as i32)
+                            + 1)
+                            >> 1;
+                        let qp1_avg = (get_qp_y(state, x_l as i32 + 8, y_l as i32 - 1)
+                            + get_qp_y(state, x_l as i32 + 8, y_l as i32)
+                            + 1)
+                            >> 1;
+                        edges.push(ChromaEdge {
+                            pix_base: (y_l >> 1) * stride_uv + (x_l >> 1),
+                            xstride: stride_uv as isize,
+                            ystride: 1,
+                            qp0_avg,
+                            qp1_avg,
+                            bs0,
+                            bs1,
+                        });
+                    }
+                }
+                x_l += 16;
+            }
+            y_l += 16;
+        }
+
+        for c_idx in 1..=2 {
+            let qp_offset = if c_idx == 1 {
+                pps.pps_cb_qp_offset
+            } else {
+                pps.pps_cr_qp_offset
+            };
+            let plane = if c_idx == 1 {
+                &mut state.u_plane
+            } else {
+                &mut state.v_plane
+            };
+            for e in &edges {
+                filter_chroma_edge::<P>(
+                    plane,
+                    e.pix_base,
+                    e.xstride,
+                    e.ystride,
+                    e.qp0_avg,
+                    e.qp1_avg,
+                    qp_offset,
+                    tc_offset,
+                    e.bs0,
+                    e.bs1,
+                    bit_depth_chroma,
+                );
+            }
+        }
+    }
+}

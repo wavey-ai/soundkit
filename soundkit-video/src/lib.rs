@@ -455,12 +455,18 @@ impl VideoFrame {
     feature = "prores",
     feature = "dnx"
 ))]
+#[cfg(feature = "hevc")]
+struct HevcDecoderState {
+    decoder: rust_h265::Decoder,
+    pending_ts: std::collections::VecDeque<(Option<i64>, Option<u64>)>,
+}
+
 enum DecoderState {
     Disabled,
     #[cfg(feature = "h264")]
     H264(Box<rusty_h264_decoder::Decoder>),
     #[cfg(feature = "hevc")]
-    Hevc(Box<rust_h265::Decoder>),
+    Hevc(Box<HevcDecoderState>),
     #[cfg(feature = "vp9")]
     Vp9(Box<vp9dec::Decoder>),
     #[cfg(feature = "av1")]
@@ -500,7 +506,10 @@ impl VideoDecoder {
             #[cfg(feature = "h264")]
             VideoCodec::H264 => DecoderState::H264(Box::new(rusty_h264_decoder::Decoder::new())),
             #[cfg(feature = "hevc")]
-            VideoCodec::Hevc => DecoderState::Hevc(Box::new(rust_h265::Decoder::new())),
+            VideoCodec::Hevc => DecoderState::Hevc(Box::new(HevcDecoderState {
+                decoder: rust_h265::Decoder::new(),
+                pending_ts: std::collections::VecDeque::new(),
+            })),
             #[cfg(feature = "vp9")]
             VideoCodec::Vp9 => DecoderState::Vp9(Box::new(vp9dec::Decoder::new())),
             #[cfg(feature = "av1")]
@@ -546,8 +555,25 @@ impl VideoDecoder {
             }
         }
         #[cfg(feature = "hevc")]
-        if let DecoderState::Hevc(ref mut decoder) = self.state {
-            decoder.set_threads(threads);
+        if let DecoderState::Hevc(ref mut state) = self.state {
+            state.decoder.set_threads(threads);
+        }
+    }
+
+    /// Reset stream/DPB state for a seek or new stream while keeping worker pools warm.
+    pub fn reset(&mut self) {
+        #[cfg(feature = "h264")]
+        if let DecoderState::H264(ref mut decoder) = self.state {
+            **decoder = rusty_h264_decoder::Decoder::new();
+        }
+        #[cfg(feature = "hevc")]
+        if let DecoderState::Hevc(ref mut state) = self.state {
+            state.decoder.reset_stream();
+            state.pending_ts.clear();
+        }
+        #[cfg(feature = "av1")]
+        if let DecoderState::Av1(ref mut decoder) = self.state {
+            decoder.flush();
         }
     }
 
@@ -613,11 +639,30 @@ impl VideoDecoder {
                 .map(|frame| vec![h264_frame(frame, pts, duration)])
                 .unwrap_or_default(),
             #[cfg(feature = "hevc")]
-            DecoderState::Hevc(decoder) => {
+            DecoderState::Hevc(state) => {
+                let nals = rust_h265::parse_annex_b(access_unit);
+                let vcl_count = nals.iter().filter(|n| n.nal_unit_type.is_vcl()).count();
+                let is_single_slice_au = vcl_count == 1;
                 let mut output = Vec::new();
-                for nal in rust_h265::parse_annex_b(access_unit) {
-                    if let Some(frame) = decoder
-                        .decode_nal(&nal)
+                for nal in &nals {
+                    if self.threads > 1 {
+                        if nal.nal_unit_type.is_vcl() && is_single_slice_au {
+                            state.pending_ts.push_back((pts, duration));
+                        }
+                        let decoded = state
+                            .decoder
+                            .decode_nal_mt_bytes(nal, is_single_slice_au)
+                            .map_err(|error| format!("HEVC decode failed: {error}"))?;
+                        for frame in decoded {
+                            let (f_pts, f_dur) = state
+                                .pending_ts
+                                .pop_front()
+                                .unwrap_or((pts, duration));
+                            output.push(hevc_frame_bytes(frame, f_pts, f_dur));
+                        }
+                    } else if let Some(frame) = state
+                        .decoder
+                        .decode_nal(nal)
                         .map_err(|error| format!("HEVC decode failed: {error}"))?
                     {
                         output.push(hevc_frame(frame, pts, duration));
@@ -756,10 +801,16 @@ impl VideoDecoder {
                 ))
             }
             #[cfg(feature = "hevc")]
-            DecoderState::Hevc(decoder) => decoder
-                .flush()
-                .map(|frame| vec![hevc_frame(frame, None, None)])
-                .unwrap_or_default(),
+            DecoderState::Hevc(state) => state
+                .decoder
+                .flush_all_bytes()
+                .map_err(|error| format!("HEVC flush failed: {error}"))?
+                .into_iter()
+                .map(|frame| {
+                    let (f_pts, f_dur) = state.pending_ts.pop_front().unwrap_or((None, None));
+                    hevc_frame_bytes(frame, f_pts, f_dur)
+                })
+                .collect(),
             #[cfg(feature = "av1")]
             DecoderState::Av1(decoder) => {
                 let frames = drain_av1(decoder)?;
@@ -895,7 +946,17 @@ fn plane_u8(width: u32, height: u32, data: Vec<u8>) -> VideoPlane {
 #[cfg(any(feature = "hevc", feature = "vp9"))]
 fn plane_u16(width: u32, height: u32, data: Vec<u16>) -> VideoPlane {
     let mut bytes = vec![0u8; data.len() * 2];
-    for (target, sample) in bytes.chunks_exact_mut(2).zip(&data) {
+    let mut out_chunks = bytes.chunks_exact_mut(16);
+    let mut in_chunks = data.chunks_exact(8);
+    for (dst, src) in out_chunks.by_ref().zip(in_chunks.by_ref()) {
+        for i in 0..8 {
+            let le = src[i].to_le_bytes();
+            dst[i * 2] = le[0];
+            dst[i * 2 + 1] = le[1];
+        }
+    }
+    let rem_dst = out_chunks.into_remainder();
+    for (target, sample) in rem_dst.chunks_exact_mut(2).zip(in_chunks.remainder()) {
         target.copy_from_slice(&sample.to_le_bytes());
     }
     VideoPlane {
@@ -927,6 +988,48 @@ fn h264_frame(
             plane_u8(width, height, frame.y),
             plane_u8(width.div_ceil(2), height.div_ceil(2), frame.u),
             plane_u8(width.div_ceil(2), height.div_ceil(2), frame.v),
+        ],
+    }
+}
+
+#[cfg(feature = "hevc")]
+fn hevc_frame_bytes(
+    frame: rust_h265::FrameBytes,
+    pts: Option<i64>,
+    duration: Option<u64>,
+) -> VideoFrame {
+    let width = frame.width;
+    let height = frame.height;
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    VideoFrame {
+        width,
+        height,
+        bit_depth: frame.bit_depth,
+        color_model: VideoColorModel::Ycbcr,
+        chroma_sampling: ChromaSampling::Cs420,
+        has_alpha: false,
+        pts,
+        duration,
+        planes: vec![
+            VideoPlane {
+                width,
+                height,
+                stride: width,
+                data: frame.y,
+            },
+            VideoPlane {
+                width: cw,
+                height: ch,
+                stride: cw,
+                data: frame.u,
+            },
+            VideoPlane {
+                width: cw,
+                height: ch,
+                stride: cw,
+                data: frame.v,
+            },
         ],
     }
 }

@@ -728,6 +728,36 @@ impl Decoder {
         Self::default()
     }
 
+    /// Decode a single Annex-B NAL payload (starting at the NAL header byte, without start code).
+    pub(crate) fn decode_raw_nal(&mut self, nal: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
+        if nal.is_empty() {
+            return Ok(None);
+        }
+        let nal_type = NalUnitType::from_id(nal[0]);
+        let rbsp = {
+            let _s = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecRbsp);
+            emulation_unprevent(&nal[1..])
+        };
+        match nal_type {
+            NalUnitType::Sps => {
+                let s = Sps::parse(&rbsp)?;
+                self.sps.insert(s.seq_parameter_set_id, s);
+                Ok(None)
+            }
+            NalUnitType::Pps => {
+                let p = Pps::parse(&rbsp)?;
+                self.pps.insert(p.pic_parameter_set_id, p);
+                Ok(None)
+            }
+            NalUnitType::IdrSlice | NalUnitType::NonIdrSlice => {
+                let nal_ref_idc = (nal[0] >> 5) & 3;
+                let is_idr = nal_type == NalUnitType::IdrSlice;
+                self.decode_slice(&rbsp, is_idr, nal_ref_idc)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Decodes a complete Annex-B access unit, returning the reconstructed,
     /// cropped frame if the access unit contained a coded picture.
     pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {

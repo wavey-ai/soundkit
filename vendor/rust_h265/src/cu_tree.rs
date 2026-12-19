@@ -11,7 +11,7 @@
 //! (`hls_coding_quadtree`, `hls_coding_unit`, `hls_prediction_unit`,
 //! `luma_intra_pred_mode`) so that decoded values match byte-for-byte.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::cabac::{CabacContexts, CabacReader};
 use crate::cabac_tables::ctx;
@@ -131,11 +131,11 @@ pub struct SliceParams {
     /// `ref_pic_list_pocs[0][i]` is the POC of the picture at L0 index `i`.
     pub ref_pic_list_pocs: [Vec<i32>; 2],
     /// Phase 3d-6: actual reference frame pixel data for L0 MC.
-    pub ref_frames_l0: Vec<Rc<DecodedPicture>>,
+    pub ref_frames_l0: Vec<Arc<DecodedPicture>>,
     /// Phase 3d-6: actual reference frame pixel data for L1 MC.
-    pub ref_frames_l1: Vec<Rc<DecodedPicture>>,
+    pub ref_frames_l1: Vec<Arc<DecodedPicture>>,
     /// Phase 3e: collocated reference picture for temporal MVP.
-    pub collocated_ref: Option<Rc<DecodedPicture>>,
+    pub collocated_ref: Option<Arc<DecodedPicture>>,
     /// Phase 3e: `slice_temporal_mvp_enabled_flag` from the slice header.
     pub slice_temporal_mvp_enabled_flag: bool,
     /// Phase 3e: `collocated_from_l0_flag` from the slice header.
@@ -171,6 +171,7 @@ pub struct McScratch {
     pub pred_l1_u: Vec<i32>,
     pub pred_l1_v: Vec<i32>,
     pub tmp: Vec<i32>,
+    pub ref_patch: crate::pixel::PixelData,
 }
 
 impl Default for McScratch {
@@ -183,6 +184,16 @@ impl Default for McScratch {
             pred_l1_u: vec![0i32; 32 * 32],
             pred_l1_v: vec![0i32; 32 * 32],
             tmp: vec![0i32; 71 * 64],
+            ref_patch: crate::pixel::PixelData::U8(Vec::new()),
+        }
+    }
+}
+
+impl McScratch {
+    pub fn for_pixel<P: Pixel>() -> Self {
+        Self {
+            ref_patch: P::wrap_vec(vec![P::zero(); 72 * 72]),
+            ..Self::default()
         }
     }
 }
@@ -446,7 +457,7 @@ impl<P: Pixel> PictureState<P> {
                 let pic_w_in_ctbs = w.div_ceil(ctb_size);
                 (pic_w_in_ctbs * tb_per_ctb) as usize
             },
-            mc_scratch: McScratch::default(),
+            mc_scratch: McScratch::for_pixel::<P>(),
         }
     }
 
@@ -473,6 +484,41 @@ impl<P: Pixel> PictureState<P> {
         self.v_plane = vec![P::zero(); ((w_aligned / 2) * (h_aligned / 2)) as usize];
         self.tab_mvf = vec![MvField::default(); self.min_pu_width * min_pu_height];
 
+        self.tab_ct_depth.fill(0);
+        self.tab_ipm.fill(INTRA_DC);
+        self.tab_qp_y.fill(0);
+        self.bs_vertical.fill(0);
+        self.bs_horizontal.fill(0);
+        self.tab_cbf_luma.fill(0);
+        for s in &mut self.sao_params {
+            *s = crate::sao::SaoParams::default();
+        }
+        self.tab_slice_addr_rs.fill(-1);
+        self.filter_slice_edges.fill(true);
+        self.tab_skip_flag.fill(0);
+
+        self.last_luma_pred_mode = 0;
+        self.last_chroma_pred_mode = 0;
+        self.cu_count = 0;
+        self.last_split_transform_flag = false;
+        self.last_cbf_luma = false;
+        self.last_cbf_cb = false;
+        self.last_cbf_cr = false;
+        self.last_cu_qp_delta = 0;
+        self.is_cu_qp_delta_coded = false;
+        self.is_cu_chroma_qp_offset_coded = false;
+        self.cu_qp_offset_cb = 0;
+        self.cu_qp_offset_cr = 0;
+        self.last_qp_y = 0;
+        self.qpy_pred = 0;
+        self.first_qp_group = false;
+        self.last_luma_residual = None;
+    }
+
+    /// Reset per-frame metadata in place while keeping pixel planes and `tab_mvf`
+    /// allocations alive (used by Frame-MT workers that publish rows via SAO).
+    pub fn reset_in_place(&mut self) {
+        self.tab_mvf.fill(MvField::default());
         self.tab_ct_depth.fill(0);
         self.tab_ipm.fill(INTRA_DC);
         self.tab_qp_y.fill(0);
@@ -1379,7 +1425,7 @@ fn temporal_luma_motion_vector<P: Pixel>(
     x: usize, // 0 for L0, 1 for L1
 ) -> Option<Mv> {
     let col_ref = slice_params.collocated_ref.as_ref()?;
-    if col_ref.tab_mvf.is_empty() {
+    if col_ref.progressive.is_none() && col_ref.tab_mvf.is_empty() {
         return None;
     }
 
@@ -1387,6 +1433,23 @@ fn temporal_luma_motion_vector<P: Pixel>(
     let min_pu_width = col_ref.min_pu_width;
     let log2_min_pu = col_ref.log2_min_pu_size;
     let log2_ctb = state.log2_ctb_size;
+
+    let read_col_mvf = |xc: usize, yc: usize| -> Option<MvField> {
+        let x_pu = xc >> log2_min_pu;
+        let y_pu = yc >> log2_min_pu;
+        if let Some(prog) = col_ref.progressive.as_ref() {
+            let ry = yc / prog.ctb_size;
+            if ry >= prog.pic_h_ctbs {
+                return None;
+            }
+            prog.wait_for_row(ry);
+            let row_data = prog.rows[ry].get()?;
+            let local_y_pu = (yc - ry * prog.ctb_size) >> log2_min_pu;
+            row_data.mvf.get(local_y_pu * min_pu_width + x_pu).copied()
+        } else {
+            col_ref.tab_mvf.get(y_pu * min_pu_width + x_pu).copied()
+        }
+    };
 
     // Bottom-right collocated position (spec 8.5.3.2.3).
     let xbr = x0 + n_pb_w;
@@ -1402,10 +1465,7 @@ fn temporal_luma_motion_vector<P: Pixel>(
         // Align to 16-pixel grid (matches FFmpeg `& ~15`).
         let xc = (xbr & !15) as usize;
         let yc = (ybr & !15) as usize;
-        let x_pu = xc >> log2_min_pu;
-        let y_pu = yc >> log2_min_pu;
-        if y_pu * min_pu_width + x_pu < col_ref.tab_mvf.len() {
-            let temp_col = col_ref.tab_mvf[y_pu * min_pu_width + x_pu];
+        if let Some(temp_col) = read_col_mvf(xc, yc) {
             result = derive_temporal_colocated_mvs(
                 temp_col,
                 ref_idx_lx,
@@ -1421,10 +1481,7 @@ fn temporal_luma_motion_vector<P: Pixel>(
     if result.is_none() {
         let xc = ((x0 + (n_pb_w >> 1)) & !15) as usize;
         let yc = ((y0 + (n_pb_h >> 1)) & !15) as usize;
-        let x_pu = xc >> log2_min_pu;
-        let y_pu = yc >> log2_min_pu;
-        if y_pu * min_pu_width + x_pu < col_ref.tab_mvf.len() {
-            let temp_col = col_ref.tab_mvf[y_pu * min_pu_width + x_pu];
+        if let Some(temp_col) = read_col_mvf(xc, yc) {
             result = derive_temporal_colocated_mvs(
                 temp_col,
                 ref_idx_lx,

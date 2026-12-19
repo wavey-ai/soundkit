@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use soundkit_audio_demux::Mp4FastIndex;
-use soundkit_dnx::{decode_frame_mt as dnx_decode_mt, DnxFrame};
+use soundkit_dnx::{decode_frame_into as dnx_decode_into, decode_frame_mt as dnx_decode_mt, DnxFrame};
 use soundkit_prores::{decode_frame_into, decode_frame_mt as prores_decode_mt, ProResFrame};
 use std::env;
 use std::fs::File;
@@ -237,20 +237,19 @@ fn main() -> Result<(), String> {
             );
         }
         "dnx" => {
-            let mut first = dnx_decode_mt(&packets[0], threads).map_err(|e| e.to_string())?;
+            let mut reusable = dnx_decode_mt(&packets[0], threads).map_err(|e| e.to_string())?;
             for (i, pkt) in packets.iter().enumerate() {
-                let f = dnx_decode_mt(pkt, threads).map_err(|e| e.to_string())?;
+                dnx_decode_into(pkt, &mut reusable, threads).map_err(|e| e.to_string())?;
                 if i < 16 {
-                    hash = hash_dnx_frame(hash, &f);
+                    hash = hash_dnx_frame(hash, &reusable);
                 }
-                first = f;
             }
             let mut fps_vals = Vec::with_capacity(5);
             for _ in 0..5 {
                 let t0 = Instant::now();
                 for pkt in &packets {
-                    let f = dnx_decode_mt(pkt, threads).map_err(|e| e.to_string())?;
-                    black_box(f);
+                    dnx_decode_into(pkt, &mut reusable, threads).map_err(|e| e.to_string())?;
+                    black_box(&reusable);
                 }
                 let dt = t0.elapsed().as_secs_f64();
                 fps_vals.push(packets.len() as f64 / dt);
@@ -260,9 +259,9 @@ fn main() -> Result<(), String> {
             println!(
                 "DNX    ({threads}T, {}f) {path}: {fps:.2} fps hash={hash:016x} ({}x{} {}b) first8={:?}",
                 packets.len(),
-                first.width,
-                first.height,
-                first.bit_depth,
+                reusable.width,
+                reusable.height,
+                reusable.bit_depth,
                 &f0.planes[0].samples[..8]
             );
         }

@@ -558,7 +558,7 @@ fn decode_picture(
             (0..y_rows.len()).map(|_| None).collect()
         };
 
-        let mut row_strips: Vec<(usize, &mut [u16], &mut [u16], &mut [u16], Option<&mut [u16]>)> =
+        let row_strips: Vec<(usize, &mut [u16], &mut [u16], &mut [u16], Option<&mut [u16]>)> =
             y_rows
                 .drain(..)
                 .zip(u_rows.drain(..))
@@ -569,51 +569,73 @@ fn decode_picture(
                 .collect();
 
         let num_workers = threads.min(mb_height);
-        let rows_per_worker = mb_height.div_ceil(num_workers);
-        let mut errors: Vec<Option<ProResError>> = (0..num_workers).map(|_| None).collect();
         let jobs_ref = &jobs;
-
-        std::thread::scope(|s| {
-            for (band, err_slot) in row_strips
-                .chunks_mut(rows_per_worker)
-                .zip(errors.iter_mut())
-            {
-                s.spawn(move || {
-                    let mut scratch = SliceScratch::new();
-                    for (row_mb, y_strip, u_strip, v_strip, a_strip) in band.iter_mut() {
-                        let row_h = height.saturating_sub(*row_mb * 16).min(16);
-                        let job_start = *row_mb * slices_per_row;
-                        let job_end = (job_start + slices_per_row).min(jobs_ref.len());
-                        for job in &jobs_ref[job_start..job_end] {
-                            if let Err(e) = decode_slice(
-                                &data[job.data_start..job.data_end],
-                                hdr,
-                                scan,
-                                job.mb_count,
-                                job.x_mb * 16,
-                                0,
-                                1,
-                                row_h,
-                                y_width,
-                                y_stride,
-                                c_width,
-                                c_stride,
-                                y_strip,
-                                u_strip,
-                                v_strip,
-                                a_strip.as_deref_mut(),
-                                &mut scratch,
-                            ) {
-                                *err_slot = Some(e);
-                                return;
+        // Group into 2-row work units and dynamically steal so P-cores on
+        // heterogeneous CPUs (e.g. Apple M-series) never sit idle waiting on E-cores.
+        let mut work_units: Vec<Vec<(usize, &mut [u16], &mut [u16], &mut [u16], Option<&mut [u16]>)>> =
+            Vec::with_capacity(mb_height.div_ceil(2));
+        let mut it = row_strips.into_iter();
+        while let Some(r0) = it.next() {
+            let mut unit = Vec::with_capacity(2);
+            unit.push(r0);
+            if let Some(r1) = it.next() {
+                unit.push(r1);
+            }
+            work_units.push(unit);
+        }
+        // Reverse so `pop()` hands out top-to-bottom rows in cache-friendly order.
+        work_units.reverse();
+        let queue = std::sync::Mutex::new(work_units);
+        let first_err: std::sync::Mutex<Option<ProResError>> = std::sync::Mutex::new(None);
+        let run_worker = || {
+            let mut scratch = SliceScratch::new();
+            loop {
+                let Some(mut unit) = queue.lock().unwrap().pop() else {
+                    break;
+                };
+                for (row_mb, y_strip, u_strip, v_strip, a_strip) in unit.iter_mut() {
+                    let row_h = height.saturating_sub(*row_mb * 16).min(16);
+                    let job_start = *row_mb * slices_per_row;
+                    let job_end = (job_start + slices_per_row).min(jobs_ref.len());
+                    for job in &jobs_ref[job_start..job_end] {
+                        if let Err(e) = decode_slice(
+                            &data[job.data_start..job.data_end],
+                            hdr,
+                            scan,
+                            job.mb_count,
+                            job.x_mb * 16,
+                            0,
+                            1,
+                            row_h,
+                            y_width,
+                            y_stride,
+                            c_width,
+                            c_stride,
+                            y_strip,
+                            u_strip,
+                            v_strip,
+                            a_strip.as_deref_mut(),
+                            &mut scratch,
+                        ) {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
                             }
+                            return;
                         }
                     }
-                });
+                }
             }
+        };
+
+        std::thread::scope(|s| {
+            for _ in 1..num_workers {
+                s.spawn(run_worker);
+            }
+            run_worker();
         });
 
-        for err in errors.into_iter().flatten() {
+        if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
         }
     }

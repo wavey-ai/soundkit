@@ -46,6 +46,7 @@ mod cabac_tables;
 mod cu_tree;
 #[allow(dead_code)]
 mod deblock;
+mod frame_mt;
 #[allow(dead_code)]
 mod inter_pred;
 #[allow(dead_code)]
@@ -82,6 +83,7 @@ pub mod nal;
 
 // --- Top-level re-exports for convenience ---
 pub use decoder::{Decoder, Frame};
+pub use frame_mt::FrameBytes;
 pub use error::DecodeError;
 pub use nal::{NalUnit, NalUnitType, parse_annex_b, parse_hvcc, parse_nal};
 pub use pixel::{Pixel, PixelData};

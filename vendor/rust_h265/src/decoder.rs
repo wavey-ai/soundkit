@@ -16,7 +16,8 @@
 //! `PictureState` on the first slice of the picture and finalizes the
 //! picture (deblock + SAO) when the CTB count reaches the picture total.
 
-use std::rc::Rc;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::cabac::{CabacContexts, CabacReader};
 use crate::cu_tree::{PictureState, decode_coding_quadtree};
@@ -143,13 +144,13 @@ struct PictureInProgress {
 /// Single-tile (`num_tile_columns = 1 && num_tile_rows = 1`) degenerates to
 /// identity tables and `tile_id` = 0 everywhere, preserving raster scan.
 #[derive(Debug, Clone)]
-struct TileScanTables {
+pub(crate) struct TileScanTables {
     /// Raster → tile-scan. Kept for completeness (we currently only need the
     /// inverse during decode) and for future parallel / out-of-order work.
     #[allow(dead_code)]
-    ctb_addr_rs_to_ts: Vec<u32>,
-    ctb_addr_ts_to_rs: Vec<u32>,
-    tile_id: Vec<u32>,
+    pub(crate) ctb_addr_rs_to_ts: Vec<u32>,
+    pub(crate) ctb_addr_ts_to_rs: Vec<u32>,
+    pub(crate) tile_id: Vec<u32>,
 }
 
 impl TileScanTables {
@@ -250,7 +251,9 @@ pub struct Decoder {
     pps: Option<Pps>,
     /// Phase 3c-2: cached tile-scan tables for the active (SPS, PPS) pair.
     /// Rebuilt lazily on the first slice following a parameter-set change.
-    tile_tables: Option<TileScanTables>,
+    tile_tables: Option<Arc<TileScanTables>>,
+    sps_arc: Option<Arc<Sps>>,
+    pps_arc: Option<Arc<Pps>>,
     /// The picture currently being assembled from one or more slice segments.
     /// Phase 3c-1: created on the first slice segment, finalized and
     /// returned as a `Frame` when all CTBs have been decoded.
@@ -275,14 +278,18 @@ pub struct Decoder {
     /// Phase 3d-2: RefPicList0 for the current P/B slice, built per spec
     /// 8.3.2 after RPS marking. Empty for I slices. Consumed by Phase 3d-5
     /// AMVP to populate `SliceParams::ref_pic_list_pocs`.
-    current_ref_list_l0: Vec<Rc<DecodedPicture>>,
+    current_ref_list_l0: Vec<Arc<DecodedPicture>>,
     /// Phase 3d-2: RefPicList1 for the current B slice. Empty for P and I
     /// slices. Consumed by Phase 3d-5 AMVP.
-    current_ref_list_l1: Vec<Rc<DecodedPicture>>,
+    current_ref_list_l1: Vec<Arc<DecodedPicture>>,
     /// Recycled PictureState buffers (avoids rebuilding Z-scan tables & metadata vecs per frame).
     recycled_state: Option<PictureStateEnum>,
-    /// Worker thread count for parallel deblocking and SAO.
+    /// Worker thread count for parallel deblocking/SAO and Frame-MT.
     threads: usize,
+    /// Persistent Frame-MT worker pool (lazily started when `threads > 1`).
+    mt_pool: Option<crate::frame_mt::HevcThreadPool>,
+    /// Ordered FIFO of in-flight Frame-MT result slots.
+    mt_in_flight: VecDeque<Arc<crate::frame_mt::FrameResultSlot>>,
 }
 
 /// Crop a decoded picture's planes to the conformance window and build a Frame.
@@ -378,9 +385,368 @@ impl Decoder {
         Self::default()
     }
 
-    /// Configure worker thread count for parallel deblocking and SAO.
+    /// Configure worker thread count for Frame-MT and parallel deblocking/SAO.
     pub fn set_threads(&mut self, threads: usize) {
-        self.threads = threads.max(1);
+        let t = threads.max(1);
+        if t != self.threads {
+            let _ = self.drain_mt_queue();
+            self.mt_pool = None;
+            self.threads = t;
+        }
+    }
+
+    fn drain_mt_queue(&mut self) -> Result<Vec<Frame>, DecodeError> {
+        let mut out = Vec::with_capacity(self.mt_in_flight.len());
+        while let Some(slot) = self.mt_in_flight.pop_front() {
+            if let crate::frame_mt::FrameOutput::Pixels(f) = slot.wait()? {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    fn drain_mt_queue_bytes(&mut self) -> Result<Vec<crate::frame_mt::FrameBytes>, DecodeError> {
+        let mut out = Vec::with_capacity(self.mt_in_flight.len());
+        while let Some(slot) = self.mt_in_flight.pop_front() {
+            match slot.wait()? {
+                crate::frame_mt::FrameOutput::Bytes(b) => out.push(b),
+                crate::frame_mt::FrameOutput::Pixels(f) => out.push(Self::frame_to_bytes(f)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn frame_to_bytes(f: Frame) -> crate::frame_mt::FrameBytes {
+        let to_bytes = |pd: PixelData| match pd {
+            PixelData::U8(v) => v,
+            PixelData::U16(v) => {
+                let mut out = vec![0u8; v.len() * 2];
+                for (d, s) in out.chunks_exact_mut(2).zip(&v) {
+                    d.copy_from_slice(&s.to_le_bytes());
+                }
+                out
+            }
+        };
+        crate::frame_mt::FrameBytes {
+            y: to_bytes(f.y),
+            u: to_bytes(f.u),
+            v: to_bytes(f.v),
+            width: f.width,
+            height: f.height,
+            pic_order_cnt: f.pic_order_cnt,
+            bit_depth: f.bit_depth,
+        }
+    }
+
+    /// Reset bitstream/DPB state for a new stream or seek while keeping the
+    /// persistent Frame-MT worker pool and recycled buffers warm (equivalent to
+    /// `avcodec_flush_buffers`).
+    pub fn reset_stream(&mut self) {
+        let _ = self.drain_mt_queue();
+        self.dpb.clear();
+        self.current_picture = None;
+        self.prev_tid0_poc = 0;
+        self.current_rps = ReferencePictureSets::default();
+        self.current_ref_list_l0.clear();
+        self.current_ref_list_l1.clear();
+    }
+
+    /// Feed one NAL unit with Frame-MT enabled when `threads > 1` and
+    /// `is_single_slice_au` is true, returning pre-packed byte frames built
+    /// directly inside the worker threads (zero main-thread pixel copy).
+    pub fn decode_nal_mt_bytes(
+        &mut self,
+        nal: &NalUnit<'_>,
+        is_single_slice_au: bool,
+    ) -> Result<Vec<crate::frame_mt::FrameBytes>, DecodeError> {
+        if self.threads <= 1 || !is_single_slice_au || !nal.nal_unit_type.is_vcl() {
+            let mut out = Vec::new();
+            if nal.nal_unit_type.is_vcl() || nal.nal_unit_type == NalUnitType::Sps {
+                out.extend(self.drain_mt_queue_bytes()?);
+            }
+            if let Some(frame) = self.decode_nal(nal)? {
+                out.push(Self::frame_to_bytes(frame));
+            }
+            return Ok(out);
+        }
+
+        let raw = self.dispatch_single_slice_mt(nal, nal.nal_unit_type, true)?;
+        Ok(raw
+            .into_iter()
+            .map(|o| match o {
+                crate::frame_mt::FrameOutput::Bytes(b) => b,
+                crate::frame_mt::FrameOutput::Pixels(f) => Self::frame_to_bytes(f),
+            })
+            .collect())
+    }
+
+    /// Drain all in-flight Frame-MT byte frames plus any pending sequential frame.
+    pub fn flush_all_bytes(&mut self) -> Result<Vec<crate::frame_mt::FrameBytes>, DecodeError> {
+        let mut out = self.drain_mt_queue_bytes()?;
+        if let Some(frame) = self.flush() {
+            out.push(Self::frame_to_bytes(frame));
+        }
+        Ok(out)
+    }
+
+    /// Feed one NAL unit with Frame-MT enabled when `threads > 1` and
+    /// `is_single_slice_au` is true (a single VCL NAL covering the full picture).
+    /// Returns zero or more completed frames in decode order. Call [`flush_all`]
+    /// at EOF to collect remaining in-flight frames.
+    pub fn decode_nal_mt(
+        &mut self,
+        nal: &NalUnit<'_>,
+        is_single_slice_au: bool,
+    ) -> Result<Vec<Frame>, DecodeError> {
+        if self.threads <= 1 || !is_single_slice_au || !nal.nal_unit_type.is_vcl() {
+            let mut out = Vec::new();
+            if nal.nal_unit_type.is_vcl() {
+                out.extend(self.drain_mt_queue()?);
+            } else if nal.nal_unit_type == NalUnitType::Sps {
+                // Drain before potential bit-depth change / DPB clear.
+                out.extend(self.drain_mt_queue()?);
+            }
+            if let Some(frame) = self.decode_nal(nal)? {
+                out.push(frame);
+            }
+            return Ok(out);
+        }
+
+        let raw = self.dispatch_single_slice_mt(nal, nal.nal_unit_type, false)?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|o| match o {
+                crate::frame_mt::FrameOutput::Pixels(f) => Some(f),
+                crate::frame_mt::FrameOutput::Bytes(_) => None,
+            })
+            .collect())
+    }
+
+    /// Drain all in-flight Frame-MT frames plus any pending sequential frame.
+    pub fn flush_all(&mut self) -> Result<Vec<Frame>, DecodeError> {
+        let mut out = self.drain_mt_queue()?;
+        if let Some(frame) = self.flush() {
+            out.push(frame);
+        }
+        Ok(out)
+    }
+
+    fn dispatch_single_slice_mt(
+        &mut self,
+        nal: &NalUnit<'_>,
+        nut: NalUnitType,
+        want_bytes: bool,
+    ) -> Result<Vec<crate::frame_mt::FrameOutput>, DecodeError> {
+        if self.current_picture.is_some() {
+            let mut out = Vec::new();
+            while let Some(slot) = self.mt_in_flight.pop_front() {
+                out.push(slot.wait()?);
+            }
+            if let Some(frame) = self.decode_slice(nal, nut)? {
+                out.push(if want_bytes {
+                    crate::frame_mt::FrameOutput::Bytes(Self::frame_to_bytes(frame))
+                } else {
+                    crate::frame_mt::FrameOutput::Pixels(frame)
+                });
+            }
+            return Ok(out);
+        }
+
+        // Ensure PPS tile geometry and Arc-cached parameter sets are ready.
+        {
+            let sps = self
+                .sps
+                .as_ref()
+                .ok_or(DecodeError::InvalidSyntax("slice without active SPS"))?;
+            let pps = self
+                .pps
+                .as_mut()
+                .ok_or(DecodeError::InvalidSyntax("slice without active PPS"))?;
+            if pps.column_widths_in_ctbs.is_empty() {
+                pps.resolve_tile_geometry(sps)?;
+                self.pps_arc = None;
+            }
+            if self.tile_tables.is_none() {
+                self.tile_tables = Some(Arc::new(TileScanTables::build(sps, pps)));
+            }
+            if self.sps_arc.is_none() {
+                self.sps_arc = Some(Arc::new(sps.clone()));
+            }
+            if self.pps_arc.is_none() {
+                self.pps_arc = Some(Arc::new(pps.clone()));
+            }
+        }
+
+        let sps_arc = Arc::clone(self.sps_arc.as_ref().expect("sps_arc"));
+        let pps_arc = Arc::clone(self.pps_arc.as_ref().expect("pps_arc"));
+        let tile_tables = Arc::clone(self.tile_tables.as_ref().expect("tile_tables"));
+
+        let mut sh = parse_slice_segment_header(&nal.rbsp, nut, &sps_arc, &pps_arc)?;
+        sh.temporal_id = nal.temporal_id;
+
+        if !sh.first_slice_segment_in_pic_flag || sh.dependent_slice_segment_flag {
+            let mut out = Vec::new();
+            while let Some(slot) = self.mt_in_flight.pop_front() {
+                out.push(slot.wait()?);
+            }
+            if let Some(frame) = self.decode_slice(nal, nut)? {
+                out.push(if want_bytes {
+                    crate::frame_mt::FrameOutput::Bytes(Self::frame_to_bytes(frame))
+                } else {
+                    crate::frame_mt::FrameOutput::Pixels(frame)
+                });
+            }
+            return Ok(out);
+        }
+
+        if nut.is_idr() {
+            sh.poc = 0;
+        } else {
+            sh.poc = Self::compute_poc(
+                self.prev_tid0_poc,
+                sh.slice_pic_order_cnt_lsb,
+                sps_arc.log2_max_pic_order_cnt_lsb,
+                nut,
+            );
+        }
+
+        // Derive RPS, mark DPB, and build reference lists on the main thread
+        // (mirrors sequential decode_slice).
+        self.dpb.configure_from_sps(&sps_arc);
+        let rps = Self::derive_rps_from_slice_header_parts(
+            &sh,
+            &sps_arc.st_ref_pic_sets,
+            sps_arc.log2_max_pic_order_cnt_lsb,
+        );
+        Self::apply_rps_marking(&rps, &self.dpb, sps_arc.log2_max_pic_order_cnt_lsb);
+        self.current_rps = rps;
+        self.current_ref_list_l0.clear();
+        self.current_ref_list_l1.clear();
+        if sh.slice_type != SliceType::I {
+            let (l0, l1) = Self::build_ref_pic_lists(&self.current_rps, &self.dpb, &sh)?;
+            self.current_ref_list_l0 = l0;
+            self.current_ref_list_l1 = l1;
+        }
+
+        let ref_list_l0_pocs: Vec<i32> = self.current_ref_list_l0.iter().map(|p| p.poc).collect();
+        let ref_list_l1_pocs: Vec<i32> = self.current_ref_list_l1.iter().map(|p| p.poc).collect();
+        let collocated_ref = if sh.slice_temporal_mvp_enabled_flag && sh.slice_type != SliceType::I
+        {
+            let col_list = if sh.collocated_from_l0_flag {
+                &self.current_ref_list_l0
+            } else {
+                &self.current_ref_list_l1
+            };
+            col_list.get(sh.collocated_ref_idx as usize).cloned()
+        } else {
+            None
+        };
+
+        let slice_params = crate::cu_tree::SliceParams {
+            slice_type: sh.slice_type,
+            max_num_merge_cand: sh.max_num_merge_cand,
+            num_ref_idx_l0_active: sh.num_ref_idx_l0_active_minus1 + 1,
+            num_ref_idx_l1_active: if sh.slice_type == SliceType::B {
+                sh.num_ref_idx_l1_active_minus1 + 1
+            } else {
+                0
+            },
+            mvd_l1_zero_flag: sh.mvd_l1_zero_flag,
+            log2_parallel_merge_level: (pps_arc.log2_parallel_merge_level_minus2 + 2) as u8,
+            poc: sh.poc,
+            ref_pic_list_pocs: [ref_list_l0_pocs.clone(), ref_list_l1_pocs.clone()],
+            ref_frames_l0: self.current_ref_list_l0.clone(),
+            ref_frames_l1: self.current_ref_list_l1.clone(),
+            collocated_ref,
+            slice_temporal_mvp_enabled_flag: sh.slice_temporal_mvp_enabled_flag,
+            collocated_from_l0_flag: sh.collocated_from_l0_flag,
+            slice_cb_qp_offset: sh.slice_cb_qp_offset,
+            slice_cr_qp_offset: sh.slice_cr_qp_offset,
+            cu_chroma_qp_offset_enabled_flag: sh.cu_chroma_qp_offset_enabled_flag,
+            weighted_pred_flag: (pps_arc.weighted_pred_flag && sh.slice_type == SliceType::P)
+                || (pps_arc.weighted_bipred_flag && sh.slice_type == SliceType::B),
+            pred_weight_table: sh.pred_weight_table.clone(),
+        };
+
+        // Update prev_tid0_poc before inserting the new progressive picture into DPB.
+        let is_tid0 = sh.temporal_id == 0
+            && !matches!(
+                nut,
+                NalUnitType::TrailN
+                    | NalUnitType::TsaN
+                    | NalUnitType::StsaN
+                    | NalUnitType::RadlN
+                    | NalUnitType::RadlR
+                    | NalUnitType::RaslN
+                    | NalUnitType::RaslR
+            );
+        if nut.is_irap() {
+            self.prev_tid0_poc = 0;
+        } else if is_tid0 {
+            self.prev_tid0_poc = sh.poc;
+        }
+
+        // Insert progressive reference placeholder into DPB immediately so the next
+        // frame can reference its rows as they are published.
+        let pic_width = sps_arc.pic_width_in_luma_samples;
+        let pic_height = sps_arc.pic_height_in_luma_samples;
+        let ctb_size = 1u32 << sps_arc.ctb_log2_size_y;
+        let w_aligned = pic_width.div_ceil(ctb_size) * ctb_size;
+        let log2_min_pu_size = 2u8;
+        let min_pu_width = (w_aligned >> log2_min_pu_size) as usize;
+        let progressive = Arc::new(crate::dpb::ProgressivePicture::new(
+            pic_width as usize,
+            pic_height as usize,
+            ctb_size as usize,
+            log2_min_pu_size,
+            min_pu_width,
+        ));
+        let decoded_pic = Arc::new(DecodedPicture::new_progressive(
+            pic_width,
+            pic_height,
+            sh.poc,
+            log2_min_pu_size,
+            min_pu_width,
+            sps_arc.ctb_log2_size_y,
+            [ref_list_l0_pocs, ref_list_l1_pocs],
+            Arc::clone(&progressive),
+        ));
+        decoded_pic.mark(PictureReferenceStatus::ShortTerm);
+        self.dpb.insert(decoded_pic);
+        self.dpb.cleanup_unused();
+
+        // Lazily spin up persistent worker pool.
+        let threads = self.threads.max(1);
+        let pool = self
+            .mt_pool
+            .get_or_insert_with(|| crate::frame_mt::HevcThreadPool::new(threads));
+        if pool.num_threads() != threads {
+            *pool = crate::frame_mt::HevcThreadPool::new(threads);
+        }
+
+        let slot = Arc::new(crate::frame_mt::FrameResultSlot::new());
+        pool.submit(crate::frame_mt::FrameJob {
+            rbsp: nal.rbsp.to_vec(),
+            epb_positions: nal.epb_positions.clone(),
+            sh,
+            sps: sps_arc,
+            pps: pps_arc,
+            tile_tables,
+            slice_params,
+            progressive,
+            slot: Arc::clone(&slot),
+            want_bytes,
+        });
+        self.mt_in_flight.push_back(slot);
+
+        let max_in_flight = (threads * 2).clamp(12, 24);
+        let mut out = Vec::new();
+        while self.mt_in_flight.len() >= max_in_flight {
+            if let Some(oldest) = self.mt_in_flight.pop_front() {
+                out.push(oldest.wait()?);
+            }
+        }
+        Ok(out)
     }
 
     /// Feed one NAL unit. Returns `Ok(Some(frame))` when a picture has just
@@ -399,11 +765,13 @@ impl Decoder {
                     self.current_picture = None;
                 }
                 self.sps = Some(new_sps);
+                self.sps_arc = None;
                 self.tile_tables = None;
                 Ok(None)
             }
             NalUnitType::Pps => {
                 self.pps = Some(parse_pps(&nal.rbsp)?);
+                self.pps_arc = None;
                 self.tile_tables = None;
                 Ok(None)
             }
@@ -478,7 +846,7 @@ impl Decoder {
                 pps.resolve_tile_geometry(sps)?;
             }
             if self.tile_tables.is_none() {
-                self.tile_tables = Some(TileScanTables::build(sps, pps));
+                self.tile_tables = Some(Arc::new(TileScanTables::build(sps, pps)));
             }
         }
 
@@ -1051,7 +1419,7 @@ impl Decoder {
         let decoded_pic = with_picture_state!(&mut pic.state, |state| {
             let (y, u, v, tab_mvf, log2_min_pu_size, min_pu_width, log2_ctb_size) =
                 state.take_planes_and_mvf();
-            Rc::new(DecodedPicture::new_with_mvf(
+            Arc::new(DecodedPicture::new_with_mvf(
                 y,
                 u,
                 v,
@@ -1066,7 +1434,7 @@ impl Decoder {
             ))
         });
         decoded_pic.mark(PictureReferenceStatus::ShortTerm);
-        *decoded_pic.output.borrow_mut() = true;
+        decoded_pic.set_output(true);
         self.dpb.insert(decoded_pic);
         self.dpb.cleanup_unused();
         self.recycled_state = Some(pic.state);
@@ -1238,7 +1606,7 @@ impl Decoder {
         rps: &ReferencePictureSets,
         dpb: &DecodedPictureBuffer,
         sh: &SliceHeader,
-    ) -> Result<(Vec<Rc<DecodedPicture>>, Vec<Rc<DecodedPicture>>), DecodeError> {
+    ) -> Result<(Vec<Arc<DecodedPicture>>, Vec<Arc<DecodedPicture>>), DecodeError> {
         let num_poc_total_curr = rps.num_poc_total_curr();
         let active_l0 = sh.num_ref_idx_l0_active_minus1 as usize + 1;
         let num_rps_curr_temp_list0 = active_l0.max(num_poc_total_curr);
@@ -1443,8 +1811,8 @@ mod tests {
         }
     }
 
-    fn test_decoded_picture(poc: i32) -> Rc<DecodedPicture> {
-        Rc::new(DecodedPicture::new(
+    fn test_decoded_picture(poc: i32) -> Arc<DecodedPicture> {
+        Arc::new(DecodedPicture::new(
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),
             PixelData::U8(vec![]),

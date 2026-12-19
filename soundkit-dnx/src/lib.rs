@@ -143,6 +143,81 @@ pub fn decode_frame_mt(data: &[u8], threads: usize) -> Result<DnxFrame, DnxError
     decoder.finish()
 }
 
+/// Decode one complete DNxHD or DNxHR frame into an existing `DnxFrame`,
+/// reusing its plane sample buffers when dimensions and chroma sampling match.
+pub fn decode_frame_into(
+    data: &[u8],
+    frame: &mut DnxFrame,
+    threads: usize,
+) -> Result<(), DnxError> {
+    let cid = read_u32(data, 0x28)?;
+    let profile = LegacyProfile::for_cid(cid);
+    if profile.is_some_and(|p| p.interlaced) {
+        *frame = decode_frame_mt(data, threads)?;
+        return Ok(());
+    }
+    let header = Header::parse(data)?;
+    let supported = matches!(
+        (header.cid, header.bit_depth, header.is_444),
+        (1235, 10, false)
+            | (1237 | 1238 | 1253, 8, false)
+            | (1241, 10, false)
+            | (1270, 10 | 12, true)
+            | (1271, 10 | 12, false)
+            | (1272..=1274, 8, false)
+    );
+    if !supported || header.interlaced {
+        *frame = decode_frame_mt(data, threads)?;
+        return Ok(());
+    }
+    let c_width = if header.is_444 {
+        header.width
+    } else {
+        header.width.div_ceil(2)
+    };
+    let can_reuse = frame.planes.len() == 3
+        && frame.planes[0].width == header.width as u32
+        && frame.planes[0].height == header.height as u32
+        && frame.planes[0].stride == header.width
+        && frame.planes[0].samples.len() == header.width * header.height
+        && frame.planes[1].width == c_width as u32
+        && frame.planes[1].height == header.height as u32
+        && frame.planes[1].stride == c_width
+        && frame.planes[1].samples.len() == c_width * header.height
+        && frame.planes[2].samples.len() == c_width * header.height;
+
+    if !can_reuse {
+        *frame = decode_frame_mt(data, threads)?;
+        return Ok(());
+    }
+
+    let tables = CodecTables::for_header(header)?;
+    let vlcs = cached_vlc_set(tables)?;
+    let mut dummy = [
+        DnxPlane { width: 0, height: 0, stride: 0, samples: Vec::new() },
+        DnxPlane { width: 0, height: 0, stride: 0, samples: Vec::new() },
+        DnxPlane { width: 0, height: 0, stride: 0, samples: Vec::new() },
+    ];
+    std::mem::swap(&mut frame.planes, &mut dummy);
+    let mut decoder = Decoder {
+        data,
+        header,
+        tables,
+        planes: dummy,
+        color_model: (!header.is_444).then_some(DnxColorModel::Ycbcr),
+        vlcs,
+        field: 0,
+    };
+    let res = decoder.decode_rows_mt(threads);
+    std::mem::swap(&mut frame.planes, &mut decoder.planes);
+    res?;
+    frame.width = header.width as u32;
+    frame.height = header.height as u32;
+    frame.bit_depth = header.bit_depth;
+    frame.color_model = decoder.color_model.unwrap_or(DnxColorModel::Ycbcr);
+    Ok(())
+}
+
 /// Backwards-compatible name for callers that require HQX specifically.
 pub fn decode_hqx_frame(data: &[u8]) -> Result<DnxFrame, DnxError> {
     let frame = decode_frame(data)?;
@@ -571,7 +646,6 @@ impl<'a> Decoder<'a> {
         }
 
         let num_workers = threads.min(mb_height);
-        let rows_per_worker = mb_height.div_ceil(num_workers);
         let y_stride = self.planes[0].stride;
         let c_stride = self.planes[1].stride;
         let y_width = self.planes[0].width as usize;
@@ -583,29 +657,43 @@ impl<'a> Decoder<'a> {
         let vlcs = self.vlcs;
 
         let [p0, p1, p2] = &mut self.planes;
-        let y_chunk = rows_per_worker * 16 * y_stride;
-        let c_chunk = rows_per_worker * 16 * c_stride;
+        let y_row_chunk = 16 * y_stride;
+        let c_row_chunk = 16 * c_stride;
+        let mut work_units: Vec<(usize, usize, &mut [u16], &mut [u16], &mut [u16])> =
+            Vec::with_capacity(mb_height.div_ceil(2));
+        let mut y_iter = p0.samples.chunks_mut(y_row_chunk * 2);
+        let mut u_iter = p1.samples.chunks_mut(c_row_chunk * 2);
+        let mut v_iter = p2.samples.chunks_mut(c_row_chunk * 2);
+        let mut row_start = 0usize;
+        while row_start < mb_height {
+            let row_end = (row_start + 2).min(mb_height);
+            let Some(y_slice) = y_iter.next() else { break };
+            let Some(u_slice) = u_iter.next() else { break };
+            let Some(v_slice) = v_iter.next() else { break };
+            work_units.push((row_start, row_end, y_slice, u_slice, v_slice));
+            row_start = row_end;
+        }
+        work_units.reverse();
+        let queue = std::sync::Mutex::new(work_units);
         let mut results: Vec<Result<Option<DnxColorModel>, DnxError>> =
             (0..num_workers).map(|_| Ok(None)).collect();
 
         std::thread::scope(|s| {
-            let mut y_iter = p0.samples.chunks_mut(y_chunk);
-            let mut u_iter = p1.samples.chunks_mut(c_chunk);
-            let mut v_iter = p2.samples.chunks_mut(c_chunk);
-            for (worker_idx, slot) in results.iter_mut().enumerate() {
-                let row_start = worker_idx * rows_per_worker;
-                if row_start >= mb_height {
-                    break;
-                }
-                let row_end = (row_start + rows_per_worker).min(mb_height);
-                let Some(y_slice) = y_iter.next() else { break };
-                let Some(u_slice) = u_iter.next() else { break };
-                let Some(v_slice) = v_iter.next() else { break };
-                s.spawn(move || {
-                    let mut local_cm: Option<DnxColorModel> =
-                        (!header.is_444).then_some(DnxColorModel::Ycbcr);
+            let (first_slot, rest_slots) = results.split_first_mut().unwrap();
+            let queue_ref = &queue;
+            let run_worker = move |slot: &mut Result<Option<DnxColorModel>, DnxError>| {
+                let mut local_cm: Option<DnxColorModel> =
+                    (!header.is_444).then_some(DnxColorModel::Ycbcr);
+                loop {
+                    let Some((row_start, row_end, y_slice, u_slice, v_slice)) =
+                        queue_ref.lock().unwrap().pop()
+                    else {
+                        break;
+                    };
                     let base_px_y = row_start * 16;
-                    let strip_h = height.saturating_sub(base_px_y).min((row_end - row_start) * 16);
+                    let strip_h = height
+                        .saturating_sub(base_px_y)
+                        .min((row_end - row_start) * 16);
                     for y in row_start..row_end {
                         let local_y = (y - row_start) * 16;
                         if let Err(err) = decode_row_into_strips(
@@ -629,9 +717,13 @@ impl<'a> Decoder<'a> {
                             return;
                         }
                     }
-                    *slot = Ok(local_cm);
-                });
+                }
+                *slot = Ok(local_cm);
+            };
+            for slot in rest_slots.iter_mut() {
+                s.spawn(move || run_worker(slot));
             }
+            run_worker(first_slot);
         });
 
         for res in results {

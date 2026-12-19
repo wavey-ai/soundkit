@@ -776,3 +776,173 @@ pub fn apply_sao_picture_mt<P: Pixel>(
         }
     }
 }
+
+/// Apply SAO for a single CTB row `ry`, reading pre-SAO deblocked pixels directly
+/// from `state.{y,u,v}_plane` (no whole-picture clone!) and returning tightly-packed
+/// row planes `(out_y, out_u, out_v)` with strides `pic_w` and `pic_w / 2`.
+pub fn apply_sao_ctb_row_into<P: Pixel>(
+    state: &PictureState<P>,
+    sps: &Sps,
+    sh: &SliceHeader,
+    ry: usize,
+) -> (Vec<P>, Vec<P>, Vec<P>) {
+    let pic_w = state.width as usize;
+    let pic_h = state.height as usize;
+    let ctb_size = 1usize << sps.ctb_log2_size_y;
+    let pic_w_in_ctbs = pic_w.div_ceil(ctb_size);
+    let pic_h_in_ctbs = pic_h.div_ceil(ctb_size);
+    let y0 = ry * ctb_size;
+    let row_h = (y0 + ctb_size).min(pic_h).saturating_sub(y0);
+
+    let mut out_y = vec![P::zero(); row_h * pic_w];
+    for dy in 0..row_h {
+        let sr = &state.y_plane[(y0 + dy) * state.y_stride..][..pic_w];
+        out_y[dy * pic_w..(dy + 1) * pic_w].copy_from_slice(sr);
+    }
+
+    let (pic_w_c, pic_h_c, ctb_c, y0_c, row_h_c) = if sps.chroma_format_idc == 1 {
+        let pwc = pic_w / 2;
+        let phc = pic_h / 2;
+        let cc = ctb_size / 2;
+        let yc = ry * cc;
+        let rhc = (yc + cc).min(phc).saturating_sub(yc);
+        (pwc, phc, cc, yc, rhc)
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+    let mut out_u = vec![P::zero(); row_h_c * pic_w_c];
+    let mut out_v = vec![P::zero(); row_h_c * pic_w_c];
+    if sps.chroma_format_idc == 1 {
+        for dy in 0..row_h_c {
+            let su = &state.u_plane[(y0_c + dy) * state.uv_stride..][..pic_w_c];
+            let sv = &state.v_plane[(y0_c + dy) * state.uv_stride..][..pic_w_c];
+            out_u[dy * pic_w_c..(dy + 1) * pic_w_c].copy_from_slice(su);
+            out_v[dy * pic_w_c..(dy + 1) * pic_w_c].copy_from_slice(sv);
+        }
+    }
+
+    if !sps.sample_adaptive_offset_enabled_flag
+        || (!sh.slice_sao_luma_flag && !sh.slice_sao_chroma_flag)
+    {
+        return (out_y, out_u, out_v);
+    }
+
+    let bit_depth_y = sps.bit_depth_luma;
+    let bit_depth_c = sps.bit_depth_chroma;
+
+    for rx in 0..pic_w_in_ctbs {
+        let ctb_rs = ry * pic_w_in_ctbs + rx;
+        let sao = &state.sao_params[ctb_rs];
+
+        let no_cross_left = rx > 0 && sao_skip_slice_boundary(state, ctb_rs, ctb_rs - 1);
+        let no_cross_right =
+            rx + 1 < pic_w_in_ctbs && sao_skip_slice_boundary(state, ctb_rs, ctb_rs + 1);
+        let no_cross_top = ry > 0 && sao_skip_slice_boundary(state, ctb_rs, ctb_rs - pic_w_in_ctbs);
+        let no_cross_bottom = ry + 1 < pic_h_in_ctbs
+            && sao_skip_slice_boundary(state, ctb_rs, ctb_rs + pic_w_in_ctbs);
+
+        if sh.slice_sao_luma_flag && sao.type_idx[0] != SaoType::NotApplied {
+            let x0 = rx * ctb_size;
+            let w = (x0 + ctb_size).min(pic_w) - x0;
+            let h = row_h;
+            match sao.type_idx[0] {
+                SaoType::Band => {
+                    let band_shift = (bit_depth_y - 5) as u32;
+                    let mut band_table = [0i16; 32];
+                    for k in 0..4usize {
+                        band_table[(sao.band_position[0] as usize + k) & 31] =
+                            sao.offset_val[0][k + 1];
+                    }
+                    for y in 0..h {
+                        let sr = &state.y_plane[(y0 + y) * state.y_stride + x0..][..w];
+                        let dr = &mut out_y[y * pic_w + x0..][..w];
+                        for x in 0..w {
+                            let cur = sr[x].to_i32();
+                            let off = band_table[(cur >> band_shift) as usize] as i32;
+                            dr[x] = P::from_i32_clamped(cur + off, bit_depth_y);
+                        }
+                    }
+                }
+                SaoType::Edge => sao_edge_filter_offset::<P>(
+                    &mut out_y,
+                    &state.y_plane,
+                    pic_w,
+                    state.y_stride,
+                    &sao.offset_val[0],
+                    sao.eo_class[0],
+                    w,
+                    h,
+                    x0,
+                    y0,
+                    0,
+                    pic_w,
+                    pic_h,
+                    no_cross_left,
+                    no_cross_right,
+                    no_cross_top,
+                    no_cross_bottom,
+                    bit_depth_y,
+                ),
+                SaoType::NotApplied => {}
+            }
+        }
+
+        if sh.slice_sao_chroma_flag && sps.chroma_format_idc == 1 {
+            let x0_c = rx * ctb_c;
+            let w_c = (x0_c + ctb_c).min(pic_w_c) - x0_c;
+            let h_c = row_h_c;
+            for c_idx in 1..=2 {
+                if sao.type_idx[c_idx] == SaoType::NotApplied {
+                    continue;
+                }
+                let (dst_plane, src_plane) = if c_idx == 1 {
+                    (&mut out_u, &state.u_plane)
+                } else {
+                    (&mut out_v, &state.v_plane)
+                };
+                match sao.type_idx[c_idx] {
+                    SaoType::Band => {
+                        let band_shift = (bit_depth_c - 5) as u32;
+                        let mut band_table = [0i16; 32];
+                        for k in 0..4usize {
+                            band_table[(sao.band_position[c_idx] as usize + k) & 31] =
+                                sao.offset_val[c_idx][k + 1];
+                        }
+                        for y in 0..h_c {
+                            let sr = &src_plane[(y0_c + y) * state.uv_stride + x0_c..][..w_c];
+                            let dr = &mut dst_plane[y * pic_w_c + x0_c..][..w_c];
+                            for x in 0..w_c {
+                                let cur = sr[x].to_i32();
+                                let off = band_table[(cur >> band_shift) as usize] as i32;
+                                dr[x] = P::from_i32_clamped(cur + off, bit_depth_c);
+                            }
+                        }
+                    }
+                    SaoType::Edge => sao_edge_filter_offset::<P>(
+                        dst_plane,
+                        src_plane,
+                        pic_w_c,
+                        state.uv_stride,
+                        &sao.offset_val[c_idx],
+                        sao.eo_class[c_idx],
+                        w_c,
+                        h_c,
+                        x0_c,
+                        y0_c,
+                        0,
+                        pic_w_c,
+                        pic_h_c,
+                        no_cross_left,
+                        no_cross_right,
+                        no_cross_top,
+                        no_cross_bottom,
+                        bit_depth_c,
+                    ),
+                    SaoType::NotApplied => {}
+                }
+            }
+        }
+    }
+
+    (out_y, out_u, out_v)
+}
