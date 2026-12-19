@@ -171,11 +171,13 @@ Measured on Apple M4 (macOS ARM64, AC power, in-memory packets, zero hashing ins
 | 1080p 256-color GIF (1T / 10T, bit-exact) | `261.18 ms` (FF9.1) · `105.88 ms` (Wuffs) | **`71.88 ms`** / **`17.20 ms`** | **3.6–15.2× vs. FF9.1** · **1.5–6.2× vs. Wuffs** |
 | 4K10 → 1080p BGRA Lanczos3 (1T / 10T) | `41.51 ms` (FFmpeg 9.1 `swscale` 1T) | **`4.593 ms`** / **`1.372 ms`** | **9.04× (1T) / 30.3× (10T)** |
 | 4K AV1 8-bit decode (1T / 10T, SHA-256 exact) | `16.76 fps` (initial 1T baseline) | **`27.67`** / **`117.56 fps`** | **7.01×** (pure Rust, zero C/asm) |
-| 4K HEVC HDR10 10-bit decode (1T / 10T, SHA-256 exact) | `13.49 fps` (initial 1T baseline) | **`49.31`** / **`51.63 fps`** | **3.66× / 3.83×** (`#![forbid(unsafe_code)]`) |
-| 4K H.264 High decode (1T / 10T, SHA-256 exact) | `24.19 fps` (initial 1T baseline) | **`29.65`** / **`47.40 fps`** | **1.96×** (`#![forbid(unsafe_code)]`) |
+| 4K HEVC HDR10 10-bit decode (1T / 4T, SHA-256 exact) | `13.49 fps` (initial 1T baseline) | **`49.31`** / **`129.51 fps`** | **3.66× / 9.60×** (`#![forbid(unsafe_code)]`) |
+| 4K H.264 High decode (1T / 10T, SHA-256 exact) | `24.19 fps` (initial 1T baseline) | **`29.65`** / **`103.66 fps`** (120f) | **4.29×** (`#![forbid(unsafe_code)]`) |
 | 4K Hardware Scrubbing (`soundkit-video-hw`, VideoToolbox) | — | **`2.43 ms`** (4K10 HEVC) · **`4.40 ms`** (4K H.264) | Live Apple Silicon Media Engine + D3D11VA COM |
 
-Why it works — and where the honest boundaries lie (identical-algorithm hand-tuned assembly, inter-frame H.264/HEVC/AV1 SIMD vs. GPU hardware decode, and negative experiments we measured and reverted) — are documented in full in [`docs/SAFE_RUST_MEDIA_PERFORMANCE.md`](docs/SAFE_RUST_MEDIA_PERFORMANCE.md).
+Dedicated idle 16-vCPU Linux server verification (AWS Graviton4 ARM64 `c8g.4xlarge` NEON/SVE2 and AMD EPYC 9R14 `c7a.4xlarge` AVX-512, 6/6 multi-frame SHA-256 exact vs. Upstream FFmpeg 9.1, plus 394/394 ARM64 and 389/389 AMD64 pure-Rust audio tests passing): up to **`955.7 fps`** 4K ProRes 422 HQ (2.14× ARM64 / 3.58× AMD64 vs. FFmpeg 9.1), **`765.3 fps`** 4K ProRes 4444 (2.74× ARM64 / 5.96× AMD64), **`618.3 fps`** 4K DNxHR HQX (1.46–1.52×), **`126.7 fps`** 4K10 HEVC on AMD64 16T (1.22× vs. FFmpeg 9.1), **`4.19 GP/s`** 1080p GIF, and **`1,508 fps`** 4K10→1080p Lanczos3 BGRA.
+
+Why it works — and where the honest boundaries lie (identical-algorithm hand-tuned assembly, inter-frame H.264/HEVC/AV1 SIMD vs. GPU hardware decode, and negative experiments we measured and reverted) — are documented in full in [`docs/SAFE_RUST_MEDIA_PERFORMANCE.md`](docs/SAFE_RUST_MEDIA_PERFORMANCE.md) and [`docs/VIDEO_STACK_ENGINEERING_LOG_2026-12.md`](docs/VIDEO_STACK_ENGINEERING_LOG_2026-12.md).
 
 ## Native Media Pipeline
 
