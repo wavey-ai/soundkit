@@ -19,7 +19,8 @@ use crate::dpb::DecodedPicture;
 use crate::error::DecodeError;
 use crate::inter_pred;
 use crate::intra_pred::{
-    ReferenceAvailability, add_residual, build_reference_samples, filter_reference_samples,
+    MAX_REF_LEN, ReferenceAvailability, add_residual, build_reference_samples_into,
+    filter_reference_samples,
     predict_angular, predict_dc, predict_planar,
 };
 use crate::inverse_transform::apply_inverse_transform;
@@ -2108,6 +2109,9 @@ fn inter_boundary_strength(
     curr_ref_pocs: &[Vec<i32>; 2],
     neigh_ref_pocs: &[Vec<i32>; 2],
 ) -> u8 {
+    if curr == neigh && std::ptr::eq(curr_ref_pocs, neigh_ref_pocs) {
+        return 0;
+    }
     // Both bi-pred
     if curr.pred_flag == 3 && neigh.pred_flag == 3 {
         let curr_l0_poc = curr_ref_pocs[0]
@@ -3819,7 +3823,10 @@ fn predict_intra_luma<P: Pixel>(
     let pic_w = state.width as usize;
     let pic_h = state.height as usize;
     let avail = compute_luma_avail_inner(state, x0, y0, size as u32, constrained_intra_pred_flag);
-    let (mut top, mut left) = build_reference_samples(
+    let ref_len = 2 * size + 1;
+    let mut top_buf = [P::zero(); MAX_REF_LEN];
+    let mut left_buf = [P::zero(); MAX_REF_LEN];
+    build_reference_samples_into(
         &state.y_plane,
         state.y_stride,
         pic_w,
@@ -3829,7 +3836,11 @@ fn predict_intra_luma<P: Pixel>(
         log2_size,
         state.bit_depth,
         avail,
+        &mut top_buf,
+        &mut left_buf,
     );
+    let top = &mut top_buf[..ref_len];
+    let left = &mut left_buf[..ref_len];
 
     // Reference sample filtering (spec 8.4.4.2.3). Applied for all non-DC
     // modes at size > 4. The function handles the DC and size exclusions
@@ -3837,8 +3848,8 @@ fn predict_intra_luma<P: Pixel>(
     // we only filtered modes 2..34.
     if mode != 1 {
         filter_reference_samples(
-            &mut top,
-            &mut left,
+            top,
+            left,
             log2_size,
             mode,
             sps.strong_intra_smoothing_enabled_flag,
@@ -4123,15 +4134,18 @@ fn predict_intra_chroma<P: Pixel>(
     );
     let dst_stride = state.uv_stride;
 
+    let ref_len = 2 * size + 1;
+    let mut top_buf = [P::zero(); MAX_REF_LEN];
+    let mut left_buf = [P::zero(); MAX_REF_LEN];
     for plane_idx in 0..2 {
         let c_idx = (plane_idx + 1) as u8; // 1 = Cb, 2 = Cr
-        let (mut top, mut left) = {
+        {
             let src_plane = if plane_idx == 0 {
                 &state.u_plane
             } else {
                 &state.v_plane
             };
-            build_reference_samples(
+            build_reference_samples_into(
                 src_plane,
                 state.uv_stride,
                 pic_w_c,
@@ -4141,14 +4155,18 @@ fn predict_intra_chroma<P: Pixel>(
                 log2_size,
                 state.bit_depth,
                 avail,
-            )
-        };
+                &mut top_buf,
+                &mut left_buf,
+            );
+        }
+        let top = &mut top_buf[..ref_len];
+        let left = &mut left_buf[..ref_len];
 
         // Reference sample filtering for angular chroma modes.
         if (2..=34).contains(&mode) {
             filter_reference_samples(
-                &mut top,
-                &mut left,
+                top,
+                left,
                 log2_size,
                 mode,
                 sps.strong_intra_smoothing_enabled_flag,

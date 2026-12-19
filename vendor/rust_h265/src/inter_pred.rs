@@ -103,6 +103,247 @@ fn ref_interior_ok(
     last_idx <= ref_len
 }
 
+#[inline(always)]
+fn qpel_dot_h<P: Pixel, const FRAC: usize>(s: &[P], i: usize) -> i32 {
+    match FRAC {
+        1 => {
+            -s[i].to_i32()
+                + 4 * s[i + 1].to_i32()
+                - 10 * s[i + 2].to_i32()
+                + 58 * s[i + 3].to_i32()
+                + 17 * s[i + 4].to_i32()
+                - 5 * s[i + 5].to_i32()
+                + s[i + 6].to_i32()
+        }
+        2 => {
+            40 * (s[i + 3].to_i32() + s[i + 4].to_i32())
+                - 11 * (s[i + 2].to_i32() + s[i + 5].to_i32())
+                + 4 * (s[i + 1].to_i32() + s[i + 6].to_i32())
+                - (s[i].to_i32() + s[i + 7].to_i32())
+        }
+        _ => {
+            s[i + 1].to_i32()
+                - 5 * s[i + 2].to_i32()
+                + 17 * s[i + 3].to_i32()
+                + 58 * s[i + 4].to_i32()
+                - 10 * s[i + 5].to_i32()
+                + 4 * s[i + 6].to_i32()
+                - s[i + 7].to_i32()
+        }
+    }
+}
+
+#[inline(always)]
+fn qpel_dot_v<P: Pixel, const FRAC: usize>(
+    r0: &[P],
+    r1: &[P],
+    r2: &[P],
+    r3: &[P],
+    r4: &[P],
+    r5: &[P],
+    r6: &[P],
+    r7: &[P],
+    i: usize,
+) -> i32 {
+    match FRAC {
+        1 => {
+            -r0[i].to_i32()
+                + 4 * r1[i].to_i32()
+                - 10 * r2[i].to_i32()
+                + 58 * r3[i].to_i32()
+                + 17 * r4[i].to_i32()
+                - 5 * r5[i].to_i32()
+                + r6[i].to_i32()
+        }
+        2 => {
+            40 * (r3[i].to_i32() + r4[i].to_i32())
+                - 11 * (r2[i].to_i32() + r5[i].to_i32())
+                + 4 * (r1[i].to_i32() + r6[i].to_i32())
+                - (r0[i].to_i32() + r7[i].to_i32())
+        }
+        _ => {
+            r1[i].to_i32()
+                - 5 * r2[i].to_i32()
+                + 17 * r3[i].to_i32()
+                + 58 * r4[i].to_i32()
+                - 10 * r5[i].to_i32()
+                + 4 * r6[i].to_i32()
+                - r7[i].to_i32()
+        }
+    }
+}
+
+#[inline(always)]
+fn qpel_dot_v_i32<const FRAC: usize>(
+    t0: &[i32],
+    t1: &[i32],
+    t2: &[i32],
+    t3: &[i32],
+    t4: &[i32],
+    t5: &[i32],
+    t6: &[i32],
+    t7: &[i32],
+    i: usize,
+) -> i32 {
+    match FRAC {
+        1 => -t0[i] + 4 * t1[i] - 10 * t2[i] + 58 * t3[i] + 17 * t4[i] - 5 * t5[i] + t6[i],
+        2 => 40 * (t3[i] + t4[i]) - 11 * (t2[i] + t5[i]) + 4 * (t1[i] + t6[i]) - (t0[i] + t7[i]),
+        _ => t1[i] - 5 * t2[i] + 17 * t3[i] + 58 * t4[i] - 10 * t5[i] + 4 * t6[i] - t7[i],
+    }
+}
+
+#[inline(never)]
+fn qpel_h_1d_spec<P: Pixel, const FRAC: usize, const BD: u8>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ux: usize,
+    uy: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let s = &ref_plane[(uy + j) * ref_stride + ux..][..w + 7];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            d[i] = P::from_i32_clamped((qpel_dot_h::<P, FRAC>(s, i) + 32) >> 6, BD);
+        }
+    }
+}
+
+#[inline(never)]
+fn qpel_v_1d_spec<P: Pixel, const FRAC: usize, const BD: u8>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ux: usize,
+    uy: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let b = (uy + j) * ref_stride + ux;
+        let r0 = &ref_plane[b..][..w];
+        let r1 = &ref_plane[b + ref_stride..][..w];
+        let r2 = &ref_plane[b + 2 * ref_stride..][..w];
+        let r3 = &ref_plane[b + 3 * ref_stride..][..w];
+        let r4 = &ref_plane[b + 4 * ref_stride..][..w];
+        let r5 = &ref_plane[b + 5 * ref_stride..][..w];
+        let r6 = &ref_plane[b + 6 * ref_stride..][..w];
+        let r7 = &ref_plane[b + 7 * ref_stride..][..w];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            d[i] = P::from_i32_clamped(
+                (qpel_dot_v::<P, FRAC>(r0, r1, r2, r3, r4, r5, r6, r7, i) + 32) >> 6,
+                BD,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn qpel_h_i32_spec<P: Pixel, const FRAC: usize, const SHIFT1: u32>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ux: usize,
+    uy: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let s = &ref_plane[(uy + j) * ref_stride + ux..][..w + 7];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            d[i] = qpel_dot_h::<P, FRAC>(s, i) >> SHIFT1;
+        }
+    }
+}
+
+#[inline(never)]
+fn qpel_v_i32_spec<P: Pixel, const FRAC: usize, const SHIFT1: u32>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    ref_plane: &[P],
+    ref_stride: usize,
+    ux: usize,
+    uy: usize,
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let b = (uy + j) * ref_stride + ux;
+        let r0 = &ref_plane[b..][..w];
+        let r1 = &ref_plane[b + ref_stride..][..w];
+        let r2 = &ref_plane[b + 2 * ref_stride..][..w];
+        let r3 = &ref_plane[b + 3 * ref_stride..][..w];
+        let r4 = &ref_plane[b + 4 * ref_stride..][..w];
+        let r5 = &ref_plane[b + 5 * ref_stride..][..w];
+        let r6 = &ref_plane[b + 6 * ref_stride..][..w];
+        let r7 = &ref_plane[b + 7 * ref_stride..][..w];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            d[i] = qpel_dot_v::<P, FRAC>(r0, r1, r2, r3, r4, r5, r6, r7, i) >> SHIFT1;
+        }
+    }
+}
+
+#[inline(never)]
+fn qpel_2d_v_dst_spec<P: Pixel, const FRAC: usize, const BD: u8>(
+    dst: &mut [P],
+    dst_stride: usize,
+    tmp: &[i32],
+    w: usize,
+    h: usize,
+) {
+    let shift = 20u32 - BD as u32;
+    let round = 1i32 << (shift - 1);
+    for j in 0..h {
+        let b = j * w;
+        let t0 = &tmp[b..][..w];
+        let t1 = &tmp[b + w..][..w];
+        let t2 = &tmp[b + 2 * w..][..w];
+        let t3 = &tmp[b + 3 * w..][..w];
+        let t4 = &tmp[b + 4 * w..][..w];
+        let t5 = &tmp[b + 5 * w..][..w];
+        let t6 = &tmp[b + 6 * w..][..w];
+        let t7 = &tmp[b + 7 * w..][..w];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            let val = qpel_dot_v_i32::<FRAC>(t0, t1, t2, t3, t4, t5, t6, t7, i);
+            d[i] = P::from_i32_clamped((val + round) >> shift, BD);
+        }
+    }
+}
+
+#[inline(never)]
+fn qpel_2d_v_i32_spec<const FRAC: usize>(
+    dst: &mut [i32],
+    dst_stride: usize,
+    tmp: &[i32],
+    w: usize,
+    h: usize,
+) {
+    for j in 0..h {
+        let b = j * w;
+        let t0 = &tmp[b..][..w];
+        let t1 = &tmp[b + w..][..w];
+        let t2 = &tmp[b + 2 * w..][..w];
+        let t3 = &tmp[b + 3 * w..][..w];
+        let t4 = &tmp[b + 4 * w..][..w];
+        let t5 = &tmp[b + 5 * w..][..w];
+        let t6 = &tmp[b + 6 * w..][..w];
+        let t7 = &tmp[b + 7 * w..][..w];
+        let d = &mut dst[j * dst_stride..][..w];
+        for i in 0..w {
+            d[i] = qpel_dot_v_i32::<FRAC>(t0, t1, t2, t3, t4, t5, t6, t7, i) >> 6;
+        }
+    }
+}
+
 /// Uni-directional luma motion compensation (8-tap filter).
 #[allow(clippy::too_many_arguments)]
 pub fn mc_luma<P: Pixel>(
@@ -225,19 +466,29 @@ fn mc_luma_with_tmp<P: Pixel>(
         ) {
             let ux = (x_int - 3) as usize;
             let uy = y_int as usize;
-            for j in 0..n_pb_h {
-                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
-                let d = &mut dst[j * dst_stride..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = f0 * s[i].to_i32()
-                        + f1 * s[i + 1].to_i32()
-                        + f2 * s[i + 2].to_i32()
-                        + f3 * s[i + 3].to_i32()
-                        + f4 * s[i + 4].to_i32()
-                        + f5 * s[i + 5].to_i32()
-                        + f6 * s[i + 6].to_i32()
-                        + f7 * s[i + 7].to_i32();
-                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+            match (x_frac, bit_depth) {
+                (1, 8) => qpel_h_1d_spec::<P, 1, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 8) => qpel_h_1d_spec::<P, 2, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 8) => qpel_h_1d_spec::<P, 3, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (1, 10) => qpel_h_1d_spec::<P, 1, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 10) => qpel_h_1d_spec::<P, 2, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 10) => qpel_h_1d_spec::<P, 3, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                _ => {
+                    for j in 0..n_pb_h {
+                        let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                        let d = &mut dst[j * dst_stride..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = f0 * s[i].to_i32()
+                                + f1 * s[i + 1].to_i32()
+                                + f2 * s[i + 2].to_i32()
+                                + f3 * s[i + 3].to_i32()
+                                + f4 * s[i + 4].to_i32()
+                                + f5 * s[i + 5].to_i32()
+                                + f6 * s[i + 6].to_i32()
+                                + f7 * s[i + 7].to_i32();
+                            d[i] = P::from_i32_clamped((val + 32) >> 6, bit_depth);
+                        }
+                    }
                 }
             }
             return;
@@ -282,27 +533,37 @@ fn mc_luma_with_tmp<P: Pixel>(
         ) {
             let ux = x_int as usize;
             let uy = (y_int - 3) as usize;
-            for j in 0..n_pb_h {
-                let b = (uy + j) * ref_stride + ux;
-                let r0 = &ref_plane[b..][..n_pb_w];
-                let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
-                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
-                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
-                let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
-                let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
-                let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
-                let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
-                let d = &mut dst[j * dst_stride..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = f0 * r0[i].to_i32()
-                        + f1 * r1[i].to_i32()
-                        + f2 * r2[i].to_i32()
-                        + f3 * r3[i].to_i32()
-                        + f4 * r4[i].to_i32()
-                        + f5 * r5[i].to_i32()
-                        + f6 * r6[i].to_i32()
-                        + f7 * r7[i].to_i32();
-                    d[i] = P::from_i32_clamped(((val >> shift1) + offset) >> shift, bit_depth);
+            match (y_frac, bit_depth) {
+                (1, 8) => qpel_v_1d_spec::<P, 1, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 8) => qpel_v_1d_spec::<P, 2, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 8) => qpel_v_1d_spec::<P, 3, 8>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (1, 10) => qpel_v_1d_spec::<P, 1, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 10) => qpel_v_1d_spec::<P, 2, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 10) => qpel_v_1d_spec::<P, 3, 10>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                _ => {
+                    for j in 0..n_pb_h {
+                        let b = (uy + j) * ref_stride + ux;
+                        let r0 = &ref_plane[b..][..n_pb_w];
+                        let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
+                        let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
+                        let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
+                        let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
+                        let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
+                        let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
+                        let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
+                        let d = &mut dst[j * dst_stride..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = f0 * r0[i].to_i32()
+                                + f1 * r1[i].to_i32()
+                                + f2 * r2[i].to_i32()
+                                + f3 * r3[i].to_i32()
+                                + f4 * r4[i].to_i32()
+                                + f5 * r5[i].to_i32()
+                                + f6 * r6[i].to_i32()
+                                + f7 * r7[i].to_i32();
+                            d[i] = P::from_i32_clamped((val + 32) >> 6, bit_depth);
+                        }
+                    }
                 }
             }
             return;
@@ -362,19 +623,29 @@ fn mc_luma_with_tmp<P: Pixel>(
         ) {
             let ux = (x_int - 3) as usize;
             let uy = y_start as usize;
-            for j in 0..tmp_h {
-                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
-                let t = &mut tmp[j * ts..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = hf0 * s[i].to_i32()
-                        + hf1 * s[i + 1].to_i32()
-                        + hf2 * s[i + 2].to_i32()
-                        + hf3 * s[i + 3].to_i32()
-                        + hf4 * s[i + 4].to_i32()
-                        + hf5 * s[i + 5].to_i32()
-                        + hf6 * s[i + 6].to_i32()
-                        + hf7 * s[i + 7].to_i32();
-                    t[i] = val >> shift1;
+            match (x_frac, shift1) {
+                (1, 0) => qpel_h_i32_spec::<P, 1, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (2, 0) => qpel_h_i32_spec::<P, 2, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (3, 0) => qpel_h_i32_spec::<P, 3, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (1, 2) => qpel_h_i32_spec::<P, 1, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (2, 2) => qpel_h_i32_spec::<P, 2, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (3, 2) => qpel_h_i32_spec::<P, 3, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                _ => {
+                    for j in 0..tmp_h {
+                        let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                        let t = &mut tmp[j * ts..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = hf0 * s[i].to_i32()
+                                + hf1 * s[i + 1].to_i32()
+                                + hf2 * s[i + 2].to_i32()
+                                + hf3 * s[i + 3].to_i32()
+                                + hf4 * s[i + 4].to_i32()
+                                + hf5 * s[i + 5].to_i32()
+                                + hf6 * s[i + 6].to_i32()
+                                + hf7 * s[i + 7].to_i32();
+                            t[i] = val >> shift1;
+                        }
+                    }
                 }
             }
         } else {
@@ -396,27 +667,37 @@ fn mc_luma_with_tmp<P: Pixel>(
             }
         }
 
-        for j in 0..n_pb_h {
-            let b = j * ts;
-            let t0 = &tmp[b..][..n_pb_w];
-            let t1 = &tmp[b + ts..][..n_pb_w];
-            let t2 = &tmp[b + 2 * ts..][..n_pb_w];
-            let t3 = &tmp[b + 3 * ts..][..n_pb_w];
-            let t4 = &tmp[b + 4 * ts..][..n_pb_w];
-            let t5 = &tmp[b + 5 * ts..][..n_pb_w];
-            let t6 = &tmp[b + 6 * ts..][..n_pb_w];
-            let t7 = &tmp[b + 7 * ts..][..n_pb_w];
-            let d = &mut dst[j * dst_stride..][..n_pb_w];
-            for i in 0..n_pb_w {
-                let val = vf0 * t0[i]
-                    + vf1 * t1[i]
-                    + vf2 * t2[i]
-                    + vf3 * t3[i]
-                    + vf4 * t4[i]
-                    + vf5 * t5[i]
-                    + vf6 * t6[i]
-                    + vf7 * t7[i];
-                d[i] = P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
+        match (y_frac, bit_depth) {
+            (1, 8) => qpel_2d_v_dst_spec::<P, 1, 8>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            (2, 8) => qpel_2d_v_dst_spec::<P, 2, 8>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            (3, 8) => qpel_2d_v_dst_spec::<P, 3, 8>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            (1, 10) => qpel_2d_v_dst_spec::<P, 1, 10>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            (2, 10) => qpel_2d_v_dst_spec::<P, 2, 10>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            (3, 10) => qpel_2d_v_dst_spec::<P, 3, 10>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            _ => {
+                for j in 0..n_pb_h {
+                    let b = j * ts;
+                    let t0 = &tmp[b..][..n_pb_w];
+                    let t1 = &tmp[b + ts..][..n_pb_w];
+                    let t2 = &tmp[b + 2 * ts..][..n_pb_w];
+                    let t3 = &tmp[b + 3 * ts..][..n_pb_w];
+                    let t4 = &tmp[b + 4 * ts..][..n_pb_w];
+                    let t5 = &tmp[b + 5 * ts..][..n_pb_w];
+                    let t6 = &tmp[b + 6 * ts..][..n_pb_w];
+                    let t7 = &tmp[b + 7 * ts..][..n_pb_w];
+                    let d = &mut dst[j * dst_stride..][..n_pb_w];
+                    for i in 0..n_pb_w {
+                        let val = vf0 * t0[i]
+                            + vf1 * t1[i]
+                            + vf2 * t2[i]
+                            + vf3 * t3[i]
+                            + vf4 * t4[i]
+                            + vf5 * t5[i]
+                            + vf6 * t6[i]
+                            + vf7 * t7[i];
+                        d[i] = P::from_i32_clamped(((val >> 6) + offset) >> shift, bit_depth);
+                    }
+                }
             }
         }
     }
@@ -542,19 +823,29 @@ fn mc_luma_i32_with_tmp<P: Pixel>(
         ) {
             let ux = (x_int - 3) as usize;
             let uy = y_int as usize;
-            for j in 0..n_pb_h {
-                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
-                let d = &mut dst[j * dst_stride..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = f0 * s[i].to_i32()
-                        + f1 * s[i + 1].to_i32()
-                        + f2 * s[i + 2].to_i32()
-                        + f3 * s[i + 3].to_i32()
-                        + f4 * s[i + 4].to_i32()
-                        + f5 * s[i + 5].to_i32()
-                        + f6 * s[i + 6].to_i32()
-                        + f7 * s[i + 7].to_i32();
-                    d[i] = val >> shift1;
+            match (x_frac, shift1) {
+                (1, 0) => qpel_h_i32_spec::<P, 1, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 0) => qpel_h_i32_spec::<P, 2, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 0) => qpel_h_i32_spec::<P, 3, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (1, 2) => qpel_h_i32_spec::<P, 1, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 2) => qpel_h_i32_spec::<P, 2, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 2) => qpel_h_i32_spec::<P, 3, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                _ => {
+                    for j in 0..n_pb_h {
+                        let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                        let d = &mut dst[j * dst_stride..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = f0 * s[i].to_i32()
+                                + f1 * s[i + 1].to_i32()
+                                + f2 * s[i + 2].to_i32()
+                                + f3 * s[i + 3].to_i32()
+                                + f4 * s[i + 4].to_i32()
+                                + f5 * s[i + 5].to_i32()
+                                + f6 * s[i + 6].to_i32()
+                                + f7 * s[i + 7].to_i32();
+                            d[i] = val >> shift1;
+                        }
+                    }
                 }
             }
             return;
@@ -599,27 +890,37 @@ fn mc_luma_i32_with_tmp<P: Pixel>(
         ) {
             let ux = x_int as usize;
             let uy = (y_int - 3) as usize;
-            for j in 0..n_pb_h {
-                let b = (uy + j) * ref_stride + ux;
-                let r0 = &ref_plane[b..][..n_pb_w];
-                let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
-                let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
-                let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
-                let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
-                let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
-                let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
-                let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
-                let d = &mut dst[j * dst_stride..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = f0 * r0[i].to_i32()
-                        + f1 * r1[i].to_i32()
-                        + f2 * r2[i].to_i32()
-                        + f3 * r3[i].to_i32()
-                        + f4 * r4[i].to_i32()
-                        + f5 * r5[i].to_i32()
-                        + f6 * r6[i].to_i32()
-                        + f7 * r7[i].to_i32();
-                    d[i] = val >> shift1;
+            match (y_frac, shift1) {
+                (1, 0) => qpel_v_i32_spec::<P, 1, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 0) => qpel_v_i32_spec::<P, 2, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 0) => qpel_v_i32_spec::<P, 3, 0>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (1, 2) => qpel_v_i32_spec::<P, 1, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (2, 2) => qpel_v_i32_spec::<P, 2, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                (3, 2) => qpel_v_i32_spec::<P, 3, 2>(dst, dst_stride, ref_plane, ref_stride, ux, uy, n_pb_w, n_pb_h),
+                _ => {
+                    for j in 0..n_pb_h {
+                        let b = (uy + j) * ref_stride + ux;
+                        let r0 = &ref_plane[b..][..n_pb_w];
+                        let r1 = &ref_plane[b + ref_stride..][..n_pb_w];
+                        let r2 = &ref_plane[b + 2 * ref_stride..][..n_pb_w];
+                        let r3 = &ref_plane[b + 3 * ref_stride..][..n_pb_w];
+                        let r4 = &ref_plane[b + 4 * ref_stride..][..n_pb_w];
+                        let r5 = &ref_plane[b + 5 * ref_stride..][..n_pb_w];
+                        let r6 = &ref_plane[b + 6 * ref_stride..][..n_pb_w];
+                        let r7 = &ref_plane[b + 7 * ref_stride..][..n_pb_w];
+                        let d = &mut dst[j * dst_stride..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = f0 * r0[i].to_i32()
+                                + f1 * r1[i].to_i32()
+                                + f2 * r2[i].to_i32()
+                                + f3 * r3[i].to_i32()
+                                + f4 * r4[i].to_i32()
+                                + f5 * r5[i].to_i32()
+                                + f6 * r6[i].to_i32()
+                                + f7 * r7[i].to_i32();
+                            d[i] = val >> shift1;
+                        }
+                    }
                 }
             }
             return;
@@ -679,19 +980,29 @@ fn mc_luma_i32_with_tmp<P: Pixel>(
         ) {
             let ux = (x_int - 3) as usize;
             let uy = y_start as usize;
-            for j in 0..tmp_h {
-                let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
-                let t = &mut tmp[j * ts..][..n_pb_w];
-                for i in 0..n_pb_w {
-                    let val = hf0 * s[i].to_i32()
-                        + hf1 * s[i + 1].to_i32()
-                        + hf2 * s[i + 2].to_i32()
-                        + hf3 * s[i + 3].to_i32()
-                        + hf4 * s[i + 4].to_i32()
-                        + hf5 * s[i + 5].to_i32()
-                        + hf6 * s[i + 6].to_i32()
-                        + hf7 * s[i + 7].to_i32();
-                    t[i] = val >> shift1;
+            match (x_frac, shift1) {
+                (1, 0) => qpel_h_i32_spec::<P, 1, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (2, 0) => qpel_h_i32_spec::<P, 2, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (3, 0) => qpel_h_i32_spec::<P, 3, 0>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (1, 2) => qpel_h_i32_spec::<P, 1, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (2, 2) => qpel_h_i32_spec::<P, 2, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                (3, 2) => qpel_h_i32_spec::<P, 3, 2>(tmp, ts, ref_plane, ref_stride, ux, uy, n_pb_w, tmp_h),
+                _ => {
+                    for j in 0..tmp_h {
+                        let s = &ref_plane[(uy + j) * ref_stride + ux..][..n_pb_w + 7];
+                        let t = &mut tmp[j * ts..][..n_pb_w];
+                        for i in 0..n_pb_w {
+                            let val = hf0 * s[i].to_i32()
+                                + hf1 * s[i + 1].to_i32()
+                                + hf2 * s[i + 2].to_i32()
+                                + hf3 * s[i + 3].to_i32()
+                                + hf4 * s[i + 4].to_i32()
+                                + hf5 * s[i + 5].to_i32()
+                                + hf6 * s[i + 6].to_i32()
+                                + hf7 * s[i + 7].to_i32();
+                            t[i] = val >> shift1;
+                        }
+                    }
                 }
             }
         } else {
@@ -713,28 +1024,10 @@ fn mc_luma_i32_with_tmp<P: Pixel>(
             }
         }
 
-        for j in 0..n_pb_h {
-            let b = j * ts;
-            let t0 = &tmp[b..][..n_pb_w];
-            let t1 = &tmp[b + ts..][..n_pb_w];
-            let t2 = &tmp[b + 2 * ts..][..n_pb_w];
-            let t3 = &tmp[b + 3 * ts..][..n_pb_w];
-            let t4 = &tmp[b + 4 * ts..][..n_pb_w];
-            let t5 = &tmp[b + 5 * ts..][..n_pb_w];
-            let t6 = &tmp[b + 6 * ts..][..n_pb_w];
-            let t7 = &tmp[b + 7 * ts..][..n_pb_w];
-            let d = &mut dst[j * dst_stride..][..n_pb_w];
-            for i in 0..n_pb_w {
-                let val = vf0 * t0[i]
-                    + vf1 * t1[i]
-                    + vf2 * t2[i]
-                    + vf3 * t3[i]
-                    + vf4 * t4[i]
-                    + vf5 * t5[i]
-                    + vf6 * t6[i]
-                    + vf7 * t7[i];
-                d[i] = val >> 6;
-            }
+        match y_frac {
+            1 => qpel_2d_v_i32_spec::<1>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            2 => qpel_2d_v_i32_spec::<2>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
+            _ => qpel_2d_v_i32_spec::<3>(dst, dst_stride, tmp, n_pb_w, n_pb_h),
         }
     }
 }
@@ -1811,27 +2104,75 @@ pub fn motion_compensation_pu<P: Pixel>(
         // Combine at i32 precision: (L0 + L1 + bipred_offset) >> bipred_shift, then clip.
         let y_off = (y0 as usize) * y_stride + (x0 as usize);
         if y_off + (h.saturating_sub(1)) * y_stride + w <= state.y_plane.len() {
-            for j in 0..h {
-                let p0 = &state.mc_scratch.pred_l0_y[j * w..][..w];
-                let p1 = &state.mc_scratch.pred_l1_y[j * w..][..w];
-                let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
-                for i in 0..w {
-                    dy[i] = P::from_i32_clamped((p0[i] + p1[i] + bi_offset) >> bi_shift, bit_depth);
+            if bit_depth == 10 {
+                for j in 0..h {
+                    let p0 = &state.mc_scratch.pred_l0_y[j * w..][..w];
+                    let p1 = &state.mc_scratch.pred_l1_y[j * w..][..w];
+                    let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
+                    for i in 0..w {
+                        dy[i] = P::from_i32_clamped((p0[i] + p1[i] + 16) >> 5, 10);
+                    }
+                }
+            } else if bit_depth == 8 {
+                for j in 0..h {
+                    let p0 = &state.mc_scratch.pred_l0_y[j * w..][..w];
+                    let p1 = &state.mc_scratch.pred_l1_y[j * w..][..w];
+                    let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
+                    for i in 0..w {
+                        dy[i] = P::from_i32_clamped((p0[i] + p1[i] + 64) >> 7, 8);
+                    }
+                }
+            } else {
+                for j in 0..h {
+                    let p0 = &state.mc_scratch.pred_l0_y[j * w..][..w];
+                    let p1 = &state.mc_scratch.pred_l1_y[j * w..][..w];
+                    let dy = &mut state.y_plane[y_off + j * y_stride..][..w];
+                    for i in 0..w {
+                        dy[i] = P::from_i32_clamped((p0[i] + p1[i] + bi_offset) >> bi_shift, bit_depth);
+                    }
                 }
             }
         }
         let c_off = (y0 as usize / 2) * uv_stride + (x0 as usize / 2);
         if c_off + (h_c.saturating_sub(1)) * uv_stride + w_c <= state.u_plane.len() {
-            for j in 0..h_c {
-                let u0 = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
-                let u1 = &state.mc_scratch.pred_l1_u[j * w_c..][..w_c];
-                let v0 = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
-                let v1 = &state.mc_scratch.pred_l1_v[j * w_c..][..w_c];
-                let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
-                let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
-                for i in 0..w_c {
-                    du[i] = P::from_i32_clamped((u0[i] + u1[i] + bi_offset) >> bi_shift, bit_depth);
-                    dv[i] = P::from_i32_clamped((v0[i] + v1[i] + bi_offset) >> bi_shift, bit_depth);
+            if bit_depth == 10 {
+                for j in 0..h_c {
+                    let u0 = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
+                    let u1 = &state.mc_scratch.pred_l1_u[j * w_c..][..w_c];
+                    let v0 = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
+                    let v1 = &state.mc_scratch.pred_l1_v[j * w_c..][..w_c];
+                    let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
+                    let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
+                    for i in 0..w_c {
+                        du[i] = P::from_i32_clamped((u0[i] + u1[i] + 16) >> 5, 10);
+                        dv[i] = P::from_i32_clamped((v0[i] + v1[i] + 16) >> 5, 10);
+                    }
+                }
+            } else if bit_depth == 8 {
+                for j in 0..h_c {
+                    let u0 = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
+                    let u1 = &state.mc_scratch.pred_l1_u[j * w_c..][..w_c];
+                    let v0 = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
+                    let v1 = &state.mc_scratch.pred_l1_v[j * w_c..][..w_c];
+                    let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
+                    let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
+                    for i in 0..w_c {
+                        du[i] = P::from_i32_clamped((u0[i] + u1[i] + 64) >> 7, 8);
+                        dv[i] = P::from_i32_clamped((v0[i] + v1[i] + 64) >> 7, 8);
+                    }
+                }
+            } else {
+                for j in 0..h_c {
+                    let u0 = &state.mc_scratch.pred_l0_u[j * w_c..][..w_c];
+                    let u1 = &state.mc_scratch.pred_l1_u[j * w_c..][..w_c];
+                    let v0 = &state.mc_scratch.pred_l0_v[j * w_c..][..w_c];
+                    let v1 = &state.mc_scratch.pred_l1_v[j * w_c..][..w_c];
+                    let du = &mut state.u_plane[c_off + j * uv_stride..][..w_c];
+                    let dv = &mut state.v_plane[c_off + j * uv_stride..][..w_c];
+                    for i in 0..w_c {
+                        du[i] = P::from_i32_clamped((u0[i] + u1[i] + bi_offset) >> bi_shift, bit_depth);
+                        dv[i] = P::from_i32_clamped((v0[i] + v1[i] + bi_offset) >> bi_shift, bit_depth);
+                    }
                 }
             }
         }

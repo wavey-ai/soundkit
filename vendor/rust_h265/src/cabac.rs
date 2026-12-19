@@ -14,7 +14,7 @@
 //! which has 256 entries: indices 0..127 are MPS transitions, 128..255 are
 //! LPS transitions.
 
-use crate::cabac_tables::{HEVC_CONTEXTS, INIT_VALUES, LPS_RANGE, MLPS_STATE, NORM_SHIFT};
+use crate::cabac_tables::{HEVC_CONTEXTS, INIT_VALUES, LPS_RANGE, MLPS_STATE};
 use crate::slice::SliceType;
 
 /// Bits buffered in the low register beyond the active range.
@@ -22,16 +22,16 @@ const CABAC_BITS: u32 = 16;
 /// Mask for the buffered region of `low`.
 const CABAC_MASK: u32 = (1 << CABAC_BITS) - 1;
 
-#[inline]
+#[inline(always)]
 fn norm_shift(range: u32) -> u32 {
-    NORM_SHIFT[range as usize] as u32
+    range.leading_zeros().saturating_sub(23)
 }
 
-#[inline]
+#[inline(always)]
 fn lps_range_lookup(range: u32, state: u8) -> u32 {
     // Bits 6..7 of `range` select one of four LPS sub-ranges (spec table 9-41 /
     // FFmpeg-style 4-way grouping); the state value picks the row.
-    LPS_RANGE[2 * (range & 0xC0) as usize + state as usize] as u32
+    LPS_RANGE[(2 * (range & 0xC0) as usize + state as usize) & 511] as u32
 }
 
 /// HEVC CABAC binary arithmetic decoder.
@@ -75,7 +75,8 @@ impl<'a> CabacReader<'a> {
 
     /// Refill the buffered region of `low` after a renormalization that
     /// emptied it (spec 9.3.4.3.1 — the `read_bits()` step).
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill2(&mut self) {
         let i = self.low.trailing_zeros().wrapping_sub(CABAC_BITS);
 
@@ -96,7 +97,8 @@ impl<'a> CabacReader<'a> {
     }
 
     /// Refill used by bypass / terminate paths (single renormalization step).
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill(&mut self) {
         let b0 = if self.pos < self.data.len() {
             self.data[self.pos]
@@ -116,7 +118,7 @@ impl<'a> CabacReader<'a> {
 
     /// Decode a context-coded bin (HEVC spec 9.3.4.3.2). Returns 0 or 1 and
     /// updates the context state.
-    #[inline]
+    #[inline(always)]
     pub fn decode_bin(&mut self, state: &mut u8) -> u32 {
         let s = *state;
         let range_lps = lps_range_lookup(self.range, s);
@@ -135,7 +137,7 @@ impl<'a> CabacReader<'a> {
             .wrapping_add(range_lps.wrapping_sub(self.range) & lps_mask);
 
         let s_signed = (s as i32) ^ (lps_mask as i32);
-        *state = MLPS_STATE[(128 + s_signed) as usize];
+        *state = MLPS_STATE[((128 + s_signed) & 255) as usize];
         let bit = (s_signed & 1) as u32;
 
         // Renormalization (spec 9.3.4.3.5).
@@ -149,7 +151,7 @@ impl<'a> CabacReader<'a> {
     }
 
     /// Decode a bypass bin (HEVC spec 9.3.4.3.4). Equiprobable, no context.
-    #[inline]
+    #[inline(always)]
     pub fn decode_bypass(&mut self) -> u32 {
         self.low = self.low.wrapping_add(self.low);
         if self.low & CABAC_MASK == 0 {
@@ -165,6 +167,7 @@ impl<'a> CabacReader<'a> {
     }
 
     /// Decode `n` bypass bins as an unsigned integer (MSB first).
+    #[inline(always)]
     pub fn decode_bypass_bits(&mut self, n: u8) -> u32 {
         let mut val = 0u32;
         for _ in 0..n {

@@ -21,7 +21,7 @@ Every crate in SoundKit's video container, mezzanine codec, GIF, and HDR scaling
 | `soundkit-prores` | `#![forbid(unsafe_code)]` | **None** (`[dependencies]` empty) | None |
 | `soundkit-dnx` | `#![forbid(unsafe_code)]` | **None** (`[dependencies]` empty) | None |
 | `soundkit-gif` | `#![forbid(unsafe_code)]` | **None** (`[dependencies]` empty) | None |
-| `soundkit-video` (`VideoDecoder`, `SeekPrerollFilter`, `FrameSurfacePool`) | `#![forbid(unsafe_code)]` | Pure Rust only (no C `asm` features) | None |
+| `soundkit-video` (`VideoDecoder`, `SeekPrerollFilter`, `FrameSurfacePool`) | `#![forbid(unsafe_code)]` (`rust_h265` & `rusty_h264` also forbid `unsafe`) | Pure Rust only (`rusty_av1d` C/asm disabled) | None |
 | `soundkit-image-ops` (`yuv_scale`) | `#![forbid(unsafe_code)]` | Pure Rust only | None |
 
 On macOS ARM64, inspecting the compiled release benchmark binaries with `otool -L` confirms that zero C codec libraries (`libavcodec`, `libavformat`, `libswscale`, `libgif`, etc.) are linked — only the OS libc/system library is present:
@@ -37,7 +37,7 @@ target/release/video-container-bench:
     /usr/lib/libSystem.B.dylib (compatibility version 1.0.0)
 ```
 
-All eight zero-`unsafe` crates plus `soundkit-video-hw` pass **141 / 141** unit and conformance tests in release mode (`soundkit-audio-demux`: 59, `soundkit-webm`: 18, `soundkit-dnx`: 11, `soundkit-prores`: 4, `soundkit-gif`: 3, `soundkit-video`: 13, `soundkit-image-ops`: 26, `soundkit-av2`: 4, `soundkit-video-hw`: 3). Because they compile with zero C/C++ toolchains, the pure-Rust crates target native ARM64, x86-64, and `wasm32-unknown-unknown`.
+All eight zero-`unsafe` crates plus `soundkit-video-hw` and vendored `rusty_h264-common` pass **218 / 218** unit and conformance tests in release mode (`soundkit-audio-demux`: 59, `soundkit-webm`: 18, `soundkit-dnx`: 11, `soundkit-prores`: 4, `soundkit-gif`: 3, `soundkit-video`: 13, `soundkit-image-ops`: 26, `soundkit-av2`: 4, `soundkit-video-hw`: 3, `vendor/rusty_h264-common`: 77). Because they compile with zero C/C++ toolchains, the pure-Rust crates target native ARM64, x86-64, and `wasm32-unknown-unknown`.
 
 ---
 
@@ -100,9 +100,9 @@ Measured on `real_4k_hdr10_1frame.raw` (10-bit `yuv420p10le`):
 
 ### 2.5 Pure-Rust 4K Inter-Frame Video Codecs (H.264, HEVC HDR10, AV1 — Zero C, Zero ASM)
 
-Using the same cache-conscious, slice-vectorized, and lock-free parallel principles across SoundKit's vendored pure-Rust inter-frame decoders (`vendor/rust_h265` with `#![forbid(unsafe_code)]`, `vendor/rusty_h264-decoder` with `#![forbid(unsafe_code)]`, and `vendor/rusty_av1d` with `--no-default-features`), measured on Apple M4 with 100% bit-exact FNV-64 pixel verification:
+Across SoundKit's vendored pure-Rust inter-frame decoders (`vendor/rust_h265` with `#![forbid(unsafe_code)]`, `vendor/rusty_h264-decoder` + `vendor/rusty_h264-common` with `#![forbid(unsafe_code)]`, and `vendor/rusty_av1d` with `--no-default-features` pure Rust / zero C / zero ASM), the table below summarizes Phase 2 Apple M4 optimization gains vs. SoundKit's own initial 1T pure-Rust baseline. For direct head-to-head ratios against Upstream FFmpeg 9.1 / `libdav1d` on AWS EC2 Linux (including the later Phase 4 Frame-MT/GOP-MT and Phase 5 SIMD-friendly kernel spike), see Section 2.9 below:
 
-| 4K Workload | Initial Baseline (1T) | Optimized Safe/Pure Rust (1T / 10T) | Speedup | Key Optimizations |
+| 4K Workload (Apple M4 Phase 2 Progress vs. Own 1T Baseline) | Initial 1T Pure-Rust Baseline | Phase 2 Pure Rust (1T / 10T) | Gain vs. Own 1T | Key Optimizations |
 | --- | ---: | ---: | ---: | --- |
 | 4K AV1 8-bit (`real_4k_av1_8b.mp4`, 32f) | `16.76 fps` | **`27.67`** / **`117.56 fps`** | **7.01×** | Wired `VideoDecoder::with_threads` (`max_frame_delay=0` + non-stalling pipelined `get_picture`), const-generic slice-vectorized CDEF (`cdef_filter_block_rust`), and row-sliced 7-tap Wiener loop restoration (**SHA-256 bit-exact** vs. FFmpeg 9.1). |
 | 4K HEVC HDR10 10-bit (`jf_4k_hevc_hdr10_40m.mp4`, 16f) | `13.49 fps` | **`49.31`** / **`51.63 fps`** | **3.66× / 3.83×** | Added `#![forbid(unsafe_code)]`, interior slice fast paths for 8-tap luma & 4-tap chroma MC, reusable `McScratch` (eliminating 100+ KiB/PU stack memset), `PictureState` buffer recycling, and `std::thread::scope` deblocking & SAO (**SHA-256 bit-exact** vs. FFmpeg 9.1). |
@@ -152,14 +152,24 @@ All **6 / 6** multi-frame 4K video outputs matched Upstream FFmpeg 9.1 bit-for-b
 | 4K ProRes 422 HQ 10b (1T / 16T, SHA-256 exact) | `42.4` / `447.1 fps` → **`77.4`** / **`955.7 fps`** (**1.82× / 2.14×**) | `61.1` / `213.3 fps` → **`71.8`** / **`764.5 fps`** (**1.17× / 3.58×**) |
 | 4K ProRes 4444 12b (1T / 16T, SHA-256 exact) | `30.1` / `279.7 fps` → **`61.7`** / **`765.3 fps`** (**2.05× / 2.74×**) | `43.3` / `109.9 fps` → **`62.1`** / **`655.2 fps`** (**1.43× / 5.96×**) |
 | 4K DNxHR HQX 10b (1T / 16T, SHA-256 exact) | `33.6` / `422.2 fps` → **`47.0`** / **`618.3 fps`** (**1.40× / 1.46×**) | `52.1` / `343.6 fps` → `44.0` / **`521.9 fps`** (`0.84×` / **1.52×**) |
-| 4K HEVC HDR10 10b (16T, 48f, SHA-256 exact) | `206.9 fps` → **`165.6 fps`** (`0.80×` pure safe Rust) | `103.9 fps` → **`126.7 fps`** (**1.22× faster than FF9.1!**) |
-| 4K H.264 High (16T, 120f, SHA-256 exact) | `636.3 fps` → **`159.3 fps`** (pure safe Rust) | `477.1 fps` → **`122.1 fps`** (pure safe Rust) |
-| 4K AV1 8-bit (16T, 32f, SHA-256 exact) | `511.5 fps` (`libdav1d`) → **`205.2 fps`** (pure Rust) | `422.0 fps` (`libdav1d`) → **`136.8 fps`** (pure Rust) |
+| 4K HEVC HDR10 10b (16T, 48f, SHA-256 exact) | `206.9 fps` → `165.6 fps` (`0.80×` pure safe Rust) | `103.9 fps` → **`126.7 fps`** (**1.22× faster than FF9.1!**) |
+| 4K H.264 High (16T, 120f, SHA-256 exact) | `636.3 fps` → `159.3 fps` (`0.25×` pure safe Rust) | `477.1 fps` → `122.1 fps` (`0.26×` pure safe Rust) |
+| 4K AV1 8-bit (16T, 32f, SHA-256 exact) | `511.5 fps` (`libdav1d`) → `205.2 fps` (`0.40×` pure Rust) | `422.0 fps` (`libdav1d`) → `136.8 fps` (`0.32×` pure Rust) |
 | 4K60 H.264 MP4 open/probe | `26.27 ms` → **`0.0046 ms`** (**5,710×**) | `28.77 ms` → **`0.0106 ms`** (**2,714×**) |
 | Cue-less 4K60 HEVC MKV seek (`@20s`) | `8.38 ms` → **`0.1447 ms`** (**57.9×**) | `11.31 ms` → **`0.1249 ms`** (**90.6×**) |
 | 1080p 256-color GIF (24f, 1T / 16T, bit-exact) | `232.7 ms` (1T) → **`84.6 ms`** / **`11.88 ms`** (**4.19 GP/s, 19.6×**) | `206.7 ms` (1T) → **`101.2 ms`** / **`19.91 ms`** (**2.50 GP/s, 10.4×**) |
 | 4K10 → 1080p BGRA Lanczos3 (1T / 16T) | `28.90 ms` (1T) → **`14.73 ms`** / **`1.135 ms`** (**881 fps, 25.5×**) | `31.27 ms` (1T) → **`4.606 ms`** / **`0.663 ms`** (**1,508 fps, 47.2×**) |
 | Pure-Rust Audio Codecs (13 crates, 1T) | FLAC 5 ms pkt: **`1.52 µs` enc / `1.21 µs` dec** (3,281× / 4,143× RT); Opus HQ CELT: **`219×` enc / `561×` dec**; AAC-LC: **`1,462×` RT**; ALAC: **`973×` RT**; MP3: **`5,792×` RT**; Vorbis: **`3,920×` RT** | FLAC 5 ms pkt: **`1.04 µs` enc / `1.32 µs` dec** (4,808× / 3,788× RT); Opus HQ CELT: **`208×` enc / `504×` dec**; AAC-LC: **`2,438×` RT**; ALAC: **`1,158×` RT**; MP3: **`7,389×` RT**; Vorbis: **`4,416×` RT** |
+
+#### Phase 5 Inter-Frame Kernel Spike Verification (64-vCPU AWS Graviton3 `m7g.16xlarge`, Neoverse-V1)
+
+Following the Phase 4 dedicated runs above, a zero-`unsafe`-added SIMD auto-vectorization spike across `vendor/rusty_av1d` (pair-accumulated `[i16; 8]` CDEF, 2–5.4 KB ring-buffered 8-bit `i16` MC & symmetric Wiener, 4-lane `V4` zero-transpose ITX with anti-diagonal `eob` bounding & const-generic `NZ` pruning, row-slice loopfilter), `vendor/rust_h265` (stack-only intra prediction, compile-time specialized 8-tap luma MC, 4-lane `V4` ITX, branchless CABAC renorm & row-slice deblock), and `vendor/rusty_h264-common` + `vendor/rusty_h264-decoder` (const-width `i16` 6-tap MC, branchless 8-lane `[i16; 8]` NEON luma deblocking, hybrid GOP + intra-GOP Frame-MT) was verified on a 64-vCPU AWS Graviton3 host (`m7g.16xlarge`, Ubuntu 24.04, Clang 18 Upstream FFmpeg `n9.1` `--enable-libdav1d -O3 -mcpu=native`; `ldd` showing only `libc.so.6`/`libgcc_s.so.1`; 215/215 video/container/H.264 release unit tests passing; host load average `25–34 / 64 vCPUs`) on high-complexity 4K Tears of Steel clips:
+
+| 4K Tears of Steel Clip (`m7g.16xlarge` Graviton3) | Upstream FFmpeg 9.1 (C + NEON / `libdav1d`) | SoundKit Pure Rust | Ratio vs. FFmpeg 9.1 | Bit-Exact Verification |
+| --- | ---: | ---: | ---: | --- |
+| 4K AV1 8-bit (`tos_4k_av1.mp4`, 32f, 1T / 16T / 32T) | `54.51` / `192.95` / `237.08 fps` | `28.97` / `107.40` / `136.66 fps` | **`0.53×`** / **`0.56×`** / **`0.58×`** | Exact stream SHA-256 (`91cd5ea26dd6...`) 1T & 16T == FF9.1 |
+| 4K HEVC 10-bit (`tos_4k_hevc10.mp4`, 48f, 1T / 16T) | `22.82` / `173.74 fps` | `13.99` / `110.01 fps` | **`0.61×`** / **`0.63×`** | 48/48 exact frame SHA-256 set vs. FF9.1; 1T == 16T (`36e7e8f1ebb4...`) |
+| 4K H.264 High (`tos_4k_h264.mp4`, 60f / 2 GOPs, 1T / 16T) | `26.91` / `295.72 fps` | `9.10` / `33.09 fps` | **`0.34×`** / **`0.11×`** | Exact stream SHA-256 (`4d300165ef47...`) 16T == FF9.1; 60/60 1T exact |
 
 ### 2.10 Consistency Across SoundKit's Audio Stack
 

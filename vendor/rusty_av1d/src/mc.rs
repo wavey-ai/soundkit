@@ -64,13 +64,25 @@ fn prep_rust<BD: BitDepth>(
     h: usize,
     bd: BD,
 ) {
-    let intermediate_bits = bd.get_intermediate_bits();
-    for y in 0..h {
-        let src = src + y as isize * src.pixel_stride::<BD>();
-        let src = &*src.slice::<BD>(w);
-        let tmp = &mut tmp[y * w..][..w];
-        for x in 0..w {
-            tmp[x] = BD::sub_prep_bias(src[x].as_::<i32>() << intermediate_bits)
+    let sstride = src.pixel_stride::<BD>();
+    if BD::BITDEPTH == 8 {
+        for y in 0..h {
+            let s = &*(src + y as isize * sstride).slice::<BD>(w);
+            let s = &s[..w];
+            let t = &mut tmp[y * w..][..w];
+            for x in 0..w {
+                t[x] = s[x].as_::<i16>() << 4;
+            }
+        }
+    } else {
+        let intermediate_bits = bd.get_intermediate_bits();
+        for y in 0..h {
+            let s = &*(src + y as isize * sstride).slice::<BD>(w);
+            let s = &s[..w];
+            let t = &mut tmp[y * w..][..w];
+            for x in 0..w {
+                t[x] = BD::sub_prep_bias(s[x].as_::<i32>() << intermediate_bits)
+            }
         }
     }
 }
@@ -139,6 +151,654 @@ fn get_filter(m: usize, d: usize, filter_type: Rav1dFilterMode) -> Option<&'stat
     Some(&dav1d_mc_subpel_filters[i as usize][m])
 }
 
+#[inline(always)]
+fn filter_h_to_i16<BD: BitDepth>(
+    src: &[BD::Pixel],
+    dst: &mut [i16],
+    f: &[i8; 8],
+    sh: u8,
+    rnd: i32,
+) {
+    let w = dst.len();
+    debug_assert!(src.len() >= w + 7);
+    let s = &src[..w + 7];
+    if BD::BITDEPTH == 8 {
+        let rnd16 = rnd as i16;
+        if f[0] == 0 && f[7] == 0 {
+            if f[1] == 0 && f[6] == 0 {
+                let (f2, f3, f4, f5) = (f[2] as i16, f[3] as i16, f[4] as i16, f[5] as i16);
+                for x in 0..w {
+                    let sum = f2 * s[x + 2].as_::<i16>()
+                        + f3 * s[x + 3].as_::<i16>()
+                        + f4 * s[x + 4].as_::<i16>()
+                        + f5 * s[x + 5].as_::<i16>();
+                    dst[x] = (sum + rnd16) >> sh;
+                }
+            } else {
+                let (f1, f2, f3, f4, f5, f6) = (
+                    f[1] as i16,
+                    f[2] as i16,
+                    f[3] as i16,
+                    f[4] as i16,
+                    f[5] as i16,
+                    f[6] as i16,
+                );
+                for x in 0..w {
+                    let sum = f1 * s[x + 1].as_::<i16>()
+                        + f2 * s[x + 2].as_::<i16>()
+                        + f3 * s[x + 3].as_::<i16>()
+                        + f4 * s[x + 4].as_::<i16>()
+                        + f5 * s[x + 5].as_::<i16>()
+                        + f6 * s[x + 6].as_::<i16>();
+                    dst[x] = (sum + rnd16) >> sh;
+                }
+            }
+        } else {
+            let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+                f[0] as i16,
+                f[1] as i16,
+                f[2] as i16,
+                f[3] as i16,
+                f[4] as i16,
+                f[5] as i16,
+                f[6] as i16,
+                f[7] as i16,
+            );
+            for x in 0..w {
+                let sum = f0 * s[x].as_::<i16>()
+                    + f1 * s[x + 1].as_::<i16>()
+                    + f2 * s[x + 2].as_::<i16>()
+                    + f3 * s[x + 3].as_::<i16>()
+                    + f4 * s[x + 4].as_::<i16>()
+                    + f5 * s[x + 5].as_::<i16>()
+                    + f6 * s[x + 6].as_::<i16>()
+                    + f7 * s[x + 7].as_::<i16>();
+                dst[x] = (sum + rnd16) >> sh;
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for x in 0..w {
+            let sum = f0 * s[x].to::<i32>()
+                + f1 * s[x + 1].to::<i32>()
+                + f2 * s[x + 2].to::<i32>()
+                + f3 * s[x + 3].to::<i32>()
+                + f4 * s[x + 4].to::<i32>()
+                + f5 * s[x + 5].to::<i32>()
+                + f6 * s[x + 6].to::<i32>()
+                + f7 * s[x + 7].to::<i32>();
+            dst[x] = ((sum + rnd) >> sh) as i16;
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_h_to_dst<BD: BitDepth>(
+    src: &[BD::Pixel],
+    dst: &mut [BD::Pixel],
+    f: &[i8; 8],
+    rnd: i32,
+    bd: BD,
+) {
+    let w = dst.len();
+    let s = &src[..w + 7];
+    if BD::BITDEPTH == 8 {
+        let rnd16 = rnd as i16;
+        if f[0] == 0 && f[7] == 0 {
+            if f[1] == 0 && f[6] == 0 {
+                let (f2, f3, f4, f5) = (f[2] as i16, f[3] as i16, f[4] as i16, f[5] as i16);
+                for x in 0..w {
+                    let sum = f2 * s[x + 2].as_::<i16>()
+                        + f3 * s[x + 3].as_::<i16>()
+                        + f4 * s[x + 4].as_::<i16>()
+                        + f5 * s[x + 5].as_::<i16>();
+                    dst[x] = BD::Pixel::from(((sum + rnd16) >> 6).clamp(0, 255) as u8);
+                }
+            } else {
+                let (f1, f2, f3, f4, f5, f6) = (
+                    f[1] as i16,
+                    f[2] as i16,
+                    f[3] as i16,
+                    f[4] as i16,
+                    f[5] as i16,
+                    f[6] as i16,
+                );
+                for x in 0..w {
+                    let sum = f1 * s[x + 1].as_::<i16>()
+                        + f2 * s[x + 2].as_::<i16>()
+                        + f3 * s[x + 3].as_::<i16>()
+                        + f4 * s[x + 4].as_::<i16>()
+                        + f5 * s[x + 5].as_::<i16>()
+                        + f6 * s[x + 6].as_::<i16>();
+                    dst[x] = BD::Pixel::from(((sum + rnd16) >> 6).clamp(0, 255) as u8);
+                }
+            }
+        } else {
+            let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+                f[0] as i16,
+                f[1] as i16,
+                f[2] as i16,
+                f[3] as i16,
+                f[4] as i16,
+                f[5] as i16,
+                f[6] as i16,
+                f[7] as i16,
+            );
+            for x in 0..w {
+                let sum = f0 * s[x].as_::<i16>()
+                    + f1 * s[x + 1].as_::<i16>()
+                    + f2 * s[x + 2].as_::<i16>()
+                    + f3 * s[x + 3].as_::<i16>()
+                    + f4 * s[x + 4].as_::<i16>()
+                    + f5 * s[x + 5].as_::<i16>()
+                    + f6 * s[x + 6].as_::<i16>()
+                    + f7 * s[x + 7].as_::<i16>();
+                dst[x] = BD::Pixel::from(((sum + rnd16) >> 6).clamp(0, 255) as u8);
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for x in 0..w {
+            let sum = f0 * s[x].to::<i32>()
+                + f1 * s[x + 1].to::<i32>()
+                + f2 * s[x + 2].to::<i32>()
+                + f3 * s[x + 3].to::<i32>()
+                + f4 * s[x + 4].to::<i32>()
+                + f5 * s[x + 5].to::<i32>()
+                + f6 * s[x + 6].to::<i32>()
+                + f7 * s[x + 7].to::<i32>();
+            dst[x] = bd.iclip_pixel((sum + rnd) >> 6);
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_v_mid_to_dst<BD: BitDepth>(
+    m0: &[i16],
+    m1: &[i16],
+    m2: &[i16],
+    m3: &[i16],
+    m4: &[i16],
+    m5: &[i16],
+    m6: &[i16],
+    m7: &[i16],
+    dst: &mut [BD::Pixel],
+    f: &[i8; 8],
+    sh: u8,
+    rnd: i32,
+    bd: BD,
+) {
+    let w = dst.len();
+    let max_px = bd.bitdepth_max().as_::<i32>();
+    if f[0] == 0 && f[7] == 0 {
+        if f[1] == 0 && f[6] == 0 {
+            let (f2, f3, f4, f5) = (f[2] as i32, f[3] as i32, f[4] as i32, f[5] as i32);
+            for x in 0..w {
+                let sum = f2 * m2[x] as i32
+                    + f3 * m3[x] as i32
+                    + f4 * m4[x] as i32
+                    + f5 * m5[x] as i32;
+                dst[x] = ((sum + rnd) >> sh).clamp(0, max_px).as_::<BD::Pixel>();
+            }
+        } else {
+            let (f1, f2, f3, f4, f5, f6) = (
+                f[1] as i32,
+                f[2] as i32,
+                f[3] as i32,
+                f[4] as i32,
+                f[5] as i32,
+                f[6] as i32,
+            );
+            for x in 0..w {
+                let sum = f1 * m1[x] as i32
+                    + f2 * m2[x] as i32
+                    + f3 * m3[x] as i32
+                    + f4 * m4[x] as i32
+                    + f5 * m5[x] as i32
+                    + f6 * m6[x] as i32;
+                dst[x] = ((sum + rnd) >> sh).clamp(0, max_px).as_::<BD::Pixel>();
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for x in 0..w {
+            let sum = f0 * m0[x] as i32
+                + f1 * m1[x] as i32
+                + f2 * m2[x] as i32
+                + f3 * m3[x] as i32
+                + f4 * m4[x] as i32
+                + f5 * m5[x] as i32
+                + f6 * m6[x] as i32
+                + f7 * m7[x] as i32;
+            dst[x] = ((sum + rnd) >> sh).clamp(0, max_px).as_::<BD::Pixel>();
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_v_mid_to_prep<BD: BitDepth>(
+    m0: &[i16],
+    m1: &[i16],
+    m2: &[i16],
+    m3: &[i16],
+    m4: &[i16],
+    m5: &[i16],
+    m6: &[i16],
+    m7: &[i16],
+    dst: &mut [i16],
+    f: &[i8; 8],
+) {
+    let w = dst.len();
+    let bias = i32::from(BD::PREP_BIAS);
+    if f[0] == 0 && f[7] == 0 {
+        if f[1] == 0 && f[6] == 0 {
+            let (f2, f3, f4, f5) = (f[2] as i32, f[3] as i32, f[4] as i32, f[5] as i32);
+            for x in 0..w {
+                let sum = f2 * m2[x] as i32
+                    + f3 * m3[x] as i32
+                    + f4 * m4[x] as i32
+                    + f5 * m5[x] as i32;
+                dst[x] = (((sum + 32) >> 6) - bias) as i16;
+            }
+        } else {
+            let (f1, f2, f3, f4, f5, f6) = (
+                f[1] as i32,
+                f[2] as i32,
+                f[3] as i32,
+                f[4] as i32,
+                f[5] as i32,
+                f[6] as i32,
+            );
+            for x in 0..w {
+                let sum = f1 * m1[x] as i32
+                    + f2 * m2[x] as i32
+                    + f3 * m3[x] as i32
+                    + f4 * m4[x] as i32
+                    + f5 * m5[x] as i32
+                    + f6 * m6[x] as i32;
+                dst[x] = (((sum + 32) >> 6) - bias) as i16;
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for x in 0..w {
+            let sum = f0 * m0[x] as i32
+                + f1 * m1[x] as i32
+                + f2 * m2[x] as i32
+                + f3 * m3[x] as i32
+                + f4 * m4[x] as i32
+                + f5 * m5[x] as i32
+                + f6 * m6[x] as i32
+                + f7 * m7[x] as i32;
+            dst[x] = (((sum + 32) >> 6) - bias) as i16;
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_v_src_to_dst<BD: BitDepth>(
+    src: Rav1dPictureDataComponentOffset,
+    dst: Rav1dPictureDataComponentOffset,
+    w: usize,
+    h: usize,
+    f: &[i8; 8],
+    bd: BD,
+) {
+    let sstride = src.pixel_stride::<BD>();
+    let dstride = dst.pixel_stride::<BD>();
+    let max_px = bd.bitdepth_max().as_::<i32>();
+    if BD::BITDEPTH == 8 {
+        if f[0] == 0 && f[7] == 0 {
+            if f[1] == 0 && f[6] == 0 {
+                let (f2, f3, f4, f5) = (f[2] as i16, f[3] as i16, f[4] as i16, f[5] as i16);
+                for y in 0..h {
+                    let base = src + y as isize * sstride;
+                    let r2 = &*(base - sstride).slice::<BD>(w);
+                    let r3 = &*base.slice::<BD>(w);
+                    let r4 = &*(base + sstride).slice::<BD>(w);
+                    let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                    let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+                    let (r2, r3, r4, r5, d) =
+                        (&r2[..w], &r3[..w], &r4[..w], &r5[..w], &mut d[..w]);
+                    for x in 0..w {
+                        let sum = f2 * r2[x].as_::<i16>()
+                            + f3 * r3[x].as_::<i16>()
+                            + f4 * r4[x].as_::<i16>()
+                            + f5 * r5[x].as_::<i16>();
+                        d[x] = BD::Pixel::from(((sum + 32) >> 6).clamp(0, 255) as u8);
+                    }
+                }
+            } else {
+                let (f1, f2, f3, f4, f5, f6) = (
+                    f[1] as i16,
+                    f[2] as i16,
+                    f[3] as i16,
+                    f[4] as i16,
+                    f[5] as i16,
+                    f[6] as i16,
+                );
+                for y in 0..h {
+                    let base = src + y as isize * sstride;
+                    let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+                    let r2 = &*(base - sstride).slice::<BD>(w);
+                    let r3 = &*base.slice::<BD>(w);
+                    let r4 = &*(base + sstride).slice::<BD>(w);
+                    let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                    let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+                    let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+                    let (r1, r2, r3, r4, r5, r6, d) = (
+                        &r1[..w],
+                        &r2[..w],
+                        &r3[..w],
+                        &r4[..w],
+                        &r5[..w],
+                        &r6[..w],
+                        &mut d[..w],
+                    );
+                    for x in 0..w {
+                        let sum = f1 * r1[x].as_::<i16>()
+                            + f2 * r2[x].as_::<i16>()
+                            + f3 * r3[x].as_::<i16>()
+                            + f4 * r4[x].as_::<i16>()
+                            + f5 * r5[x].as_::<i16>()
+                            + f6 * r6[x].as_::<i16>();
+                        d[x] = BD::Pixel::from(((sum + 32) >> 6).clamp(0, 255) as u8);
+                    }
+                }
+            }
+        } else {
+            let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+                f[0] as i16,
+                f[1] as i16,
+                f[2] as i16,
+                f[3] as i16,
+                f[4] as i16,
+                f[5] as i16,
+                f[6] as i16,
+                f[7] as i16,
+            );
+            for y in 0..h {
+                let base = src + y as isize * sstride;
+                let r0 = &*(base - 3 * sstride).slice::<BD>(w);
+                let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+                let r2 = &*(base - sstride).slice::<BD>(w);
+                let r3 = &*base.slice::<BD>(w);
+                let r4 = &*(base + sstride).slice::<BD>(w);
+                let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+                let r7 = &*(base + 4 * sstride).slice::<BD>(w);
+                let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+                let (r0, r1, r2, r3, r4, r5, r6, r7, d) = (
+                    &r0[..w],
+                    &r1[..w],
+                    &r2[..w],
+                    &r3[..w],
+                    &r4[..w],
+                    &r5[..w],
+                    &r6[..w],
+                    &r7[..w],
+                    &mut d[..w],
+                );
+                for x in 0..w {
+                    let sum = f0 * r0[x].as_::<i16>()
+                        + f1 * r1[x].as_::<i16>()
+                        + f2 * r2[x].as_::<i16>()
+                        + f3 * r3[x].as_::<i16>()
+                        + f4 * r4[x].as_::<i16>()
+                        + f5 * r5[x].as_::<i16>()
+                        + f6 * r6[x].as_::<i16>()
+                        + f7 * r7[x].as_::<i16>();
+                    d[x] = BD::Pixel::from(((sum + 32) >> 6).clamp(0, 255) as u8);
+                }
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for y in 0..h {
+            let base = src + y as isize * sstride;
+            let r0 = &*(base - 3 * sstride).slice::<BD>(w);
+            let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+            let r2 = &*(base - sstride).slice::<BD>(w);
+            let r3 = &*base.slice::<BD>(w);
+            let r4 = &*(base + sstride).slice::<BD>(w);
+            let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+            let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+            let r7 = &*(base + 4 * sstride).slice::<BD>(w);
+            let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+            let (r0, r1, r2, r3, r4, r5, r6, r7, d) = (
+                &r0[..w],
+                &r1[..w],
+                &r2[..w],
+                &r3[..w],
+                &r4[..w],
+                &r5[..w],
+                &r6[..w],
+                &r7[..w],
+                &mut d[..w],
+            );
+            for x in 0..w {
+                let sum = f0 * r0[x].to::<i32>()
+                    + f1 * r1[x].to::<i32>()
+                    + f2 * r2[x].to::<i32>()
+                    + f3 * r3[x].to::<i32>()
+                    + f4 * r4[x].to::<i32>()
+                    + f5 * r5[x].to::<i32>()
+                    + f6 * r6[x].to::<i32>()
+                    + f7 * r7[x].to::<i32>();
+                d[x] = ((sum + 32) >> 6).clamp(0, max_px).as_::<BD::Pixel>();
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn filter_v_src_to_prep<BD: BitDepth>(
+    src: Rav1dPictureDataComponentOffset,
+    tmp: &mut [i16],
+    w: usize,
+    h: usize,
+    f: &[i8; 8],
+    sh: u8,
+    rnd: i32,
+) {
+    let sstride = src.pixel_stride::<BD>();
+    let bias = i32::from(BD::PREP_BIAS);
+    if BD::BITDEPTH == 8 {
+        let rnd16 = rnd as i16;
+        let bias16 = BD::PREP_BIAS as i16;
+        if f[0] == 0 && f[7] == 0 {
+            if f[1] == 0 && f[6] == 0 {
+                let (f2, f3, f4, f5) = (f[2] as i16, f[3] as i16, f[4] as i16, f[5] as i16);
+                for y in 0..h {
+                    let base = src + y as isize * sstride;
+                    let r2 = &*(base - sstride).slice::<BD>(w);
+                    let r3 = &*base.slice::<BD>(w);
+                    let r4 = &*(base + sstride).slice::<BD>(w);
+                    let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                    let out = &mut tmp[y * w..][..w];
+                    let (r2, r3, r4, r5) = (&r2[..w], &r3[..w], &r4[..w], &r5[..w]);
+                    for x in 0..w {
+                        let sum = f2 * r2[x].as_::<i16>()
+                            + f3 * r3[x].as_::<i16>()
+                            + f4 * r4[x].as_::<i16>()
+                            + f5 * r5[x].as_::<i16>();
+                        out[x] = ((sum + rnd16) >> sh).wrapping_sub(bias16);
+                    }
+                }
+            } else {
+                let (f1, f2, f3, f4, f5, f6) = (
+                    f[1] as i16,
+                    f[2] as i16,
+                    f[3] as i16,
+                    f[4] as i16,
+                    f[5] as i16,
+                    f[6] as i16,
+                );
+                for y in 0..h {
+                    let base = src + y as isize * sstride;
+                    let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+                    let r2 = &*(base - sstride).slice::<BD>(w);
+                    let r3 = &*base.slice::<BD>(w);
+                    let r4 = &*(base + sstride).slice::<BD>(w);
+                    let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                    let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+                    let out = &mut tmp[y * w..][..w];
+                    let (r1, r2, r3, r4, r5, r6) = (
+                        &r1[..w],
+                        &r2[..w],
+                        &r3[..w],
+                        &r4[..w],
+                        &r5[..w],
+                        &r6[..w],
+                    );
+                    for x in 0..w {
+                        let sum = f1 * r1[x].as_::<i16>()
+                            + f2 * r2[x].as_::<i16>()
+                            + f3 * r3[x].as_::<i16>()
+                            + f4 * r4[x].as_::<i16>()
+                            + f5 * r5[x].as_::<i16>()
+                            + f6 * r6[x].as_::<i16>();
+                        out[x] = ((sum + rnd16) >> sh).wrapping_sub(bias16);
+                    }
+                }
+            }
+        } else {
+            let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+                f[0] as i16,
+                f[1] as i16,
+                f[2] as i16,
+                f[3] as i16,
+                f[4] as i16,
+                f[5] as i16,
+                f[6] as i16,
+                f[7] as i16,
+            );
+            for y in 0..h {
+                let base = src + y as isize * sstride;
+                let r0 = &*(base - 3 * sstride).slice::<BD>(w);
+                let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+                let r2 = &*(base - sstride).slice::<BD>(w);
+                let r3 = &*base.slice::<BD>(w);
+                let r4 = &*(base + sstride).slice::<BD>(w);
+                let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+                let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+                let r7 = &*(base + 4 * sstride).slice::<BD>(w);
+                let out = &mut tmp[y * w..][..w];
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = (
+                    &r0[..w],
+                    &r1[..w],
+                    &r2[..w],
+                    &r3[..w],
+                    &r4[..w],
+                    &r5[..w],
+                    &r6[..w],
+                    &r7[..w],
+                );
+                for x in 0..w {
+                    let sum = f0 * r0[x].as_::<i16>()
+                        + f1 * r1[x].as_::<i16>()
+                        + f2 * r2[x].as_::<i16>()
+                        + f3 * r3[x].as_::<i16>()
+                        + f4 * r4[x].as_::<i16>()
+                        + f5 * r5[x].as_::<i16>()
+                        + f6 * r6[x].as_::<i16>()
+                        + f7 * r7[x].as_::<i16>();
+                    out[x] = ((sum + rnd16) >> sh).wrapping_sub(bias16);
+                }
+            }
+        }
+    } else {
+        let (f0, f1, f2, f3, f4, f5, f6, f7) = (
+            f[0] as i32,
+            f[1] as i32,
+            f[2] as i32,
+            f[3] as i32,
+            f[4] as i32,
+            f[5] as i32,
+            f[6] as i32,
+            f[7] as i32,
+        );
+        for y in 0..h {
+            let base = src + y as isize * sstride;
+            let r0 = &*(base - 3 * sstride).slice::<BD>(w);
+            let r1 = &*(base - 2 * sstride).slice::<BD>(w);
+            let r2 = &*(base - sstride).slice::<BD>(w);
+            let r3 = &*base.slice::<BD>(w);
+            let r4 = &*(base + sstride).slice::<BD>(w);
+            let r5 = &*(base + 2 * sstride).slice::<BD>(w);
+            let r6 = &*(base + 3 * sstride).slice::<BD>(w);
+            let r7 = &*(base + 4 * sstride).slice::<BD>(w);
+            let out = &mut tmp[y * w..][..w];
+            let (r0, r1, r2, r3, r4, r5, r6, r7) = (
+                &r0[..w],
+                &r1[..w],
+                &r2[..w],
+                &r3[..w],
+                &r4[..w],
+                &r5[..w],
+                &r6[..w],
+                &r7[..w],
+            );
+            for x in 0..w {
+                let sum = f0 * r0[x].to::<i32>()
+                    + f1 * r1[x].to::<i32>()
+                    + f2 * r2[x].to::<i32>()
+                    + f3 * r3[x].to::<i32>()
+                    + f4 * r4[x].to::<i32>()
+                    + f5 * r5[x].to::<i32>()
+                    + f6 * r6[x].to::<i32>()
+                    + f7 * r7[x].to::<i32>();
+                out[x] = (((sum + rnd) >> sh) - bias) as i16;
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn put_8tap_rust<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
@@ -157,51 +817,51 @@ fn put_8tap_rust<BD: BitDepth>(
     let fv = get_filter(my, h, v_filter_type);
 
     if let Some(fh) = fh {
+        let sstride = src.pixel_stride::<BD>();
+        let dstride = dst.pixel_stride::<BD>();
         if let Some(fv) = fv {
-            let tmp_h = h + 7;
-            let mut mid = [[0i16; MID_STRIDE]; 135]; // Default::default()
+            let h_sh = 6 - intermediate_bits;
+            let h_rnd = (1 << h_sh) >> 1;
+            let v_sh = 6 + intermediate_bits;
+            let v_rnd = (1 << v_sh) >> 1;
+            let mut mid = [[0i16; MID_STRIDE]; 8];
 
-            for y in 0..tmp_h {
-                let src = src + (y as isize - 3) * src.pixel_stride::<BD>();
-                for x in 0..w {
-                    mid[y][x] = filter_8tap::<BD>(src, x, fh, 1)
-                        .rnd(6 - intermediate_bits)
-                        .get();
-                }
+            for r in 0..7usize {
+                let srow = &*(src + (r as isize - 3) * sstride - 3usize).slice::<BD>(w + 7);
+                filter_h_to_i16::<BD>(srow, &mut mid[r][..w], fh, h_sh, h_rnd);
             }
 
             for y in 0..h {
-                let dst = dst + y as isize * dst.pixel_stride::<BD>();
-                let dst = &mut *dst.slice_mut::<BD>(w);
-                for x in 0..w {
-                    dst[x] = filter_8tap_mid(&mid[y..], x, fv)
-                        .rnd(6 + intermediate_bits)
-                        .clip(bd);
-                }
+                let slot = (y + 7) & 7;
+                let srow = &*(src + (y as isize + 4) * sstride - 3usize).slice::<BD>(w + 7);
+                filter_h_to_i16::<BD>(srow, &mut mid[slot][..w], fh, h_sh, h_rnd);
+
+                let drow = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+                filter_v_mid_to_dst::<BD>(
+                    &mid[y & 7][..w],
+                    &mid[(y + 1) & 7][..w],
+                    &mid[(y + 2) & 7][..w],
+                    &mid[(y + 3) & 7][..w],
+                    &mid[(y + 4) & 7][..w],
+                    &mid[(y + 5) & 7][..w],
+                    &mid[(y + 6) & 7][..w],
+                    &mid[(y + 7) & 7][..w],
+                    &mut drow[..w],
+                    fv,
+                    v_sh,
+                    v_rnd,
+                    bd,
+                );
             }
         } else {
             for y in 0..h {
-                let src = src + y as isize * src.pixel_stride::<BD>();
-                let dst = dst + y as isize * dst.pixel_stride::<BD>();
-                let dst = &mut *dst.slice_mut::<BD>(w);
-                for x in 0..w {
-                    dst[x] = filter_8tap::<BD>(src, x, fh, 1)
-                        .rnd2(6, intermediate_rnd)
-                        .clip(bd);
-                }
+                let srow = &*(src + y as isize * sstride - 3usize).slice::<BD>(w + 7);
+                let drow = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+                filter_h_to_dst::<BD>(srow, &mut drow[..w], fh, intermediate_rnd as i32, bd);
             }
         }
     } else if let Some(fv) = fv {
-        for y in 0..h {
-            let src = src + y as isize * src.pixel_stride::<BD>();
-            let dst = dst + y as isize * dst.pixel_stride::<BD>();
-            let dst = &mut *dst.slice_mut::<BD>(w);
-            for x in 0..w {
-                dst[x] = filter_8tap::<BD>(src, x, fv, src.pixel_stride::<BD>())
-                    .rnd(6)
-                    .clip(bd);
-            }
-        }
+        filter_v_src_to_dst::<BD>(src, dst, w, h, fv, bd);
     } else {
         put_rust::<BD>(dst, src, w, h);
     }
@@ -280,50 +940,51 @@ fn prep_8tap_rust<BD: BitDepth>(
     let intermediate_bits = bd.get_intermediate_bits();
     let fh = get_filter(mx, w, h_filter_type);
     let fv = get_filter(my, h, v_filter_type);
+    let h_sh = 6 - intermediate_bits;
+    let h_rnd = (1 << h_sh) >> 1;
 
     if let Some(fh) = fh {
+        let sstride = src.pixel_stride::<BD>();
         if let Some(fv) = fv {
-            let tmp_h = h + 7;
-            let mut mid = [[0i16; MID_STRIDE]; 135]; // Default::default()
+            let mut mid = [[0i16; MID_STRIDE]; 8];
 
-            for y in 0..tmp_h {
-                let src = src + (y as isize - 3) * src.pixel_stride::<BD>();
-                for x in 0..w {
-                    mid[y][x] = filter_8tap::<BD>(src, x, fh, 1)
-                        .rnd(6 - intermediate_bits)
-                        .get();
-                }
+            for r in 0..7usize {
+                let srow = &*(src + (r as isize - 3) * sstride - 3usize).slice::<BD>(w + 7);
+                filter_h_to_i16::<BD>(srow, &mut mid[r][..w], fh, h_sh, h_rnd);
             }
 
             for y in 0..h {
-                let tmp = &mut tmp[y * w..][..w];
-                for x in 0..w {
-                    tmp[x] = filter_8tap_mid(&mid[y..], x, fv)
-                        .rnd(6)
-                        .sub_prep_bias::<BD>();
-                }
+                let slot = (y + 7) & 7;
+                let srow = &*(src + (y as isize + 4) * sstride - 3usize).slice::<BD>(w + 7);
+                filter_h_to_i16::<BD>(srow, &mut mid[slot][..w], fh, h_sh, h_rnd);
+
+                let out = &mut tmp[y * w..][..w];
+                filter_v_mid_to_prep::<BD>(
+                    &mid[y & 7][..w],
+                    &mid[(y + 1) & 7][..w],
+                    &mid[(y + 2) & 7][..w],
+                    &mid[(y + 3) & 7][..w],
+                    &mid[(y + 4) & 7][..w],
+                    &mid[(y + 5) & 7][..w],
+                    &mid[(y + 6) & 7][..w],
+                    &mid[(y + 7) & 7][..w],
+                    out,
+                    fv,
+                );
             }
         } else {
+            let bias16 = BD::PREP_BIAS as i16;
             for y in 0..h {
-                let src = src + y as isize * src.pixel_stride::<BD>();
-                let tmp = &mut tmp[y * w..][..w];
+                let srow = &*(src + y as isize * sstride - 3usize).slice::<BD>(w + 7);
+                let out = &mut tmp[y * w..][..w];
+                filter_h_to_i16::<BD>(srow, out, fh, h_sh, h_rnd);
                 for x in 0..w {
-                    tmp[x] = filter_8tap::<BD>(src, x, fh, 1)
-                        .rnd(6 - intermediate_bits)
-                        .sub_prep_bias::<BD>();
+                    out[x] = out[x].wrapping_sub(bias16);
                 }
             }
         }
     } else if let Some(fv) = fv {
-        for y in 0..h {
-            let src = src + y as isize * src.pixel_stride::<BD>();
-            let tmp = &mut tmp[y * w..][..w];
-            for x in 0..w {
-                tmp[x] = filter_8tap::<BD>(src, x, fv, src.pixel_stride::<BD>())
-                    .rnd(6 - intermediate_bits)
-                    .sub_prep_bias::<BD>()
-            }
-        }
+        filter_v_src_to_prep::<BD>(src, tmp, w, h, fv, h_sh, h_rnd);
     } else {
         prep_rust(tmp, src, w, h, bd);
     };
@@ -620,18 +1281,37 @@ fn avg_rust<BD: BitDepth>(
     h: usize,
     bd: BD,
 ) {
-    let intermediate_bits = bd.get_intermediate_bits();
-    let sh = intermediate_bits + 1;
-    let rnd = (1 << intermediate_bits) + i32::from(BD::PREP_BIAS) * 2;
+    let dstride = dst.pixel_stride::<BD>();
     let tmp1 = &tmp1[..w * h];
     let tmp2 = &tmp2[..w * h];
-    for y in 0..h {
-        let dst = dst + (y as isize * dst.pixel_stride::<BD>());
-        let dst = &mut *dst.slice_mut::<BD>(w);
-        for x in 0..w {
-            dst[x] = bd.iclip_pixel(
-                ((tmp1[y * w + x] as i32 + tmp2[y * w + x] as i32 + rnd) >> sh).to::<i32>(),
-            );
+    if BD::BITDEPTH == 8 {
+        // BitDepth8::PREP_BIAS == 0, intermediate_bits == 4, max |t1+t2+16| <= 18440 < i16::MAX.
+        for y in 0..h {
+            let t1 = &tmp1[y * w..][..w];
+            let t2 = &tmp2[y * w..][..w];
+            let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+            let d = &mut d[..w];
+            for x in 0..w {
+                d[x] = BD::Pixel::from(
+                    ((t1[x].wrapping_add(t2[x]).wrapping_add(16)) >> 5).clamp(0, 255) as u8,
+                );
+            }
+        }
+    } else {
+        let intermediate_bits = bd.get_intermediate_bits();
+        let sh = intermediate_bits + 1;
+        let rnd = (1 << intermediate_bits) + i32::from(BD::PREP_BIAS) * 2;
+        let max_px = bd.bitdepth_max().as_::<i32>();
+        for y in 0..h {
+            let t1 = &tmp1[y * w..][..w];
+            let t2 = &tmp2[y * w..][..w];
+            let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+            let d = &mut d[..w];
+            for x in 0..w {
+                d[x] = ((t1[x] as i32 + t2[x] as i32 + rnd) >> sh)
+                    .clamp(0, max_px)
+                    .as_::<BD::Pixel>();
+            }
         }
     }
 }
@@ -648,16 +1328,20 @@ fn w_avg_rust<BD: BitDepth>(
     let intermediate_bits = bd.get_intermediate_bits();
     let sh = intermediate_bits + 4;
     let rnd = (8 << intermediate_bits) + i32::from(BD::PREP_BIAS) * 16;
+    let w2 = 16 - weight;
+    let max_px = bd.bitdepth_max().as_::<i32>();
+    let dstride = dst.pixel_stride::<BD>();
     let tmp1 = &tmp1[..w * h];
     let tmp2 = &tmp2[..w * h];
     for y in 0..h {
-        let dst = dst + (y as isize * dst.pixel_stride::<BD>());
-        let dst = &mut *dst.slice_mut::<BD>(w);
+        let t1 = &tmp1[y * w..][..w];
+        let t2 = &tmp2[y * w..][..w];
+        let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+        let d = &mut d[..w];
         for x in 0..w {
-            dst[x] = bd.iclip_pixel(
-                (tmp1[y * w + x] as i32 * weight + tmp2[y * w + x] as i32 * (16 - weight) + rnd)
-                    >> sh,
-            );
+            d[x] = ((t1[x] as i32 * weight + t2[x] as i32 * w2 + rnd) >> sh)
+                .clamp(0, max_px)
+                .as_::<BD::Pixel>();
         }
     }
 }
@@ -674,18 +1358,22 @@ fn mask_rust<BD: BitDepth>(
     let intermediate_bits = bd.get_intermediate_bits();
     let sh = intermediate_bits + 6;
     let rnd = (32 << intermediate_bits) + i32::from(BD::PREP_BIAS) * 64;
+    let max_px = bd.bitdepth_max().as_::<i32>();
+    let dstride = dst.pixel_stride::<BD>();
     let tmp1 = &tmp1[..w * h];
     let tmp2 = &tmp2[..w * h];
+    let mask = &mask[..w * h];
     for y in 0..h {
-        let dst = dst + (y as isize * dst.pixel_stride::<BD>());
-        let dst = &mut *dst.slice_mut::<BD>(w);
+        let t1 = &tmp1[y * w..][..w];
+        let t2 = &tmp2[y * w..][..w];
+        let m = &mask[y * w..][..w];
+        let d = &mut *(dst + y as isize * dstride).slice_mut::<BD>(w);
+        let d = &mut d[..w];
         for x in 0..w {
-            dst[x] = bd.iclip_pixel(
-                (tmp1[y * w + x] as i32 * mask[y * w + x] as i32
-                    + tmp2[y * w + x] as i32 * (64 - mask[y * w + x] as i32)
-                    + rnd)
-                    >> sh,
-            );
+            let mv = m[x] as i32;
+            d[x] = ((t1[x] as i32 * mv + t2[x] as i32 * (64 - mv) + rnd) >> sh)
+                .clamp(0, max_px)
+                .as_::<BD::Pixel>();
         }
     }
 }

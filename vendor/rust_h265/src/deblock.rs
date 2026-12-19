@@ -84,7 +84,7 @@ fn chroma_tc(qp_y: i32, qp_offset: i32, tc_offset: i32, bit_depth: u8) -> i32 {
 /// `pix` points to the first sample. `xstride` is the across-edge stride
 /// (1 for horizontal edge, plane stride for vertical edge). `ystride` is
 /// the along-edge stride. `tc`, `tc2`, `tc3` are bounded by `tc << 0/1/?`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn loop_filter_luma_strong<P: Pixel>(
     plane: &mut [P],
     base: usize,
@@ -203,6 +203,263 @@ fn loop_filter_chroma_weak<P: Pixel>(
 /// of the second-side first row (Q0[0]). `xstride` and `ystride` describe
 /// the sample layout (vertical edge: xstride=1, ystride=plane_stride;
 /// horizontal edge: xstride=plane_stride, ystride=1).
+/// Fast vertical-edge luma filter (`xstride = 1`, `ystride = plane_stride`).
+/// Each of the 4 rows in a filter unit is a contiguous 8-sample slice `p3..q3`.
+#[inline]
+fn filter_luma_edge_v<P: Pixel>(
+    plane: &mut [P],
+    pix_base: usize,
+    stride: usize,
+    qp_avg: i32,
+    bs0: i32,
+    bs1: i32,
+    beta_offset: i32,
+    tc_offset: i32,
+    bit_depth: u8,
+) {
+    let beta = beta_lookup(qp_avg, beta_offset, bit_depth);
+    let tcs = [
+        if bs0 != 0 { tc_lookup(qp_avg, bs0, tc_offset, bit_depth) } else { 0 },
+        if bs1 != 0 { tc_lookup(qp_avg, bs1, tc_offset, bit_depth) } else { 0 },
+    ];
+    for j in 0..2usize {
+        let tc = tcs[j];
+        if tc == 0 {
+            continue;
+        }
+        let r0_start = pix_base + j * 4 * stride - 4;
+        let r3_start = r0_start + 3 * stride;
+        let r0 = &plane[r0_start..r0_start + 8];
+        let r3 = &plane[r3_start..r3_start + 8];
+
+        let d0_p = (r0[1].to_i32() - 2 * r0[2].to_i32() + r0[3].to_i32()).abs();
+        let d0_q = (r0[4].to_i32() - 2 * r0[5].to_i32() + r0[6].to_i32()).abs();
+        let d3_p = (r3[1].to_i32() - 2 * r3[2].to_i32() + r3[3].to_i32()).abs();
+        let d3_q = (r3[4].to_i32() - 2 * r3[5].to_i32() + r3[6].to_i32()).abs();
+        let d0 = d0_p + d0_q;
+        let d3 = d3_p + d3_q;
+        let d = d0 + d3;
+
+        if d >= beta {
+            continue;
+        }
+
+        let beta_3 = beta >> 3;
+        let beta_2 = beta >> 2;
+        let tc25 = (tc * 5 + 1) >> 1;
+        let strong = (r0[0].to_i32() - r0[3].to_i32()).abs()
+            + (r0[7].to_i32() - r0[4].to_i32()).abs()
+            < beta_3
+            && (r0[3].to_i32() - r0[4].to_i32()).abs() < tc25
+            && (r3[0].to_i32() - r3[3].to_i32()).abs()
+                + (r3[7].to_i32() - r3[4].to_i32()).abs()
+                < beta_3
+            && (r3[3].to_i32() - r3[4].to_i32()).abs() < tc25
+            && (d0 << 1) < beta_2
+            && (d3 << 1) < beta_2;
+
+        if strong {
+            let tc2 = tc << 1;
+            for line in 0..4usize {
+                let s = &mut plane[r0_start + line * stride..][..8];
+                let p3 = s[0].to_i32();
+                let p2 = s[1].to_i32();
+                let p1 = s[2].to_i32();
+                let p0 = s[3].to_i32();
+                let q0 = s[4].to_i32();
+                let q1 = s[5].to_i32();
+                let q2 = s[6].to_i32();
+                let q3 = s[7].to_i32();
+                let new_p0 = p0 + ((((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) - p0).clamp(-tc2, tc2));
+                let new_p1 = p1 + ((((p2 + p1 + p0 + q0 + 2) >> 2) - p1).clamp(-tc2, tc2));
+                let new_p2 = p2 + ((((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) - p2).clamp(-tc2, tc2));
+                let new_q0 = q0 + ((((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) - q0).clamp(-tc2, tc2));
+                let new_q1 = q1 + ((((p0 + q0 + q1 + q2 + 2) >> 2) - q1).clamp(-tc2, tc2));
+                let new_q2 = q2 + ((((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) - q2).clamp(-tc2, tc2));
+                s[1] = P::from_i32_clamped(new_p2, bit_depth);
+                s[2] = P::from_i32_clamped(new_p1, bit_depth);
+                s[3] = P::from_i32_clamped(new_p0, bit_depth);
+                s[4] = P::from_i32_clamped(new_q0, bit_depth);
+                s[5] = P::from_i32_clamped(new_q1, bit_depth);
+                s[6] = P::from_i32_clamped(new_q2, bit_depth);
+            }
+        } else {
+            let thresh = (beta + (beta >> 1)) >> 3;
+            let nd_p = (d0_p + d3_p) < thresh;
+            let nd_q = (d0_q + d3_q) < thresh;
+            let tc_2 = tc >> 1;
+            let tc10 = 10 * tc;
+            for line in 0..4usize {
+                let s = &mut plane[r0_start + line * stride..][..8];
+                let p2 = s[1].to_i32();
+                let p1 = s[2].to_i32();
+                let p0 = s[3].to_i32();
+                let q0 = s[4].to_i32();
+                let q1 = s[5].to_i32();
+                let q2 = s[6].to_i32();
+                let delta0 = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+                if delta0.abs() < tc10 {
+                    let delta0 = delta0.clamp(-tc, tc);
+                    s[3] = P::from_i32_clamped(p0 + delta0, bit_depth);
+                    s[4] = P::from_i32_clamped(q0 - delta0, bit_depth);
+                    if nd_p {
+                        let dp = ((((p2 + p0 + 1) >> 1) - p1 + delta0) >> 1).clamp(-tc_2, tc_2);
+                        s[2] = P::from_i32_clamped(p1 + dp, bit_depth);
+                    }
+                    if nd_q {
+                        let dq = ((((q2 + q0 + 1) >> 1) - q1 - delta0) >> 1).clamp(-tc_2, tc_2);
+                        s[5] = P::from_i32_clamped(q1 + dq, bit_depth);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast horizontal-edge luma filter (`xstride = plane_stride`, `ystride = 1`).
+/// Loads all 4 adjacent pixels on each of the 8 rows into `[i32; 4]` SIMD lanes.
+#[inline]
+fn filter_luma_edge_h<P: Pixel>(
+    plane: &mut [P],
+    pix_base: usize,
+    stride: usize,
+    qp_avg: i32,
+    bs0: i32,
+    bs1: i32,
+    beta_offset: i32,
+    tc_offset: i32,
+    bit_depth: u8,
+) {
+    let beta = beta_lookup(qp_avg, beta_offset, bit_depth);
+    let tcs = [
+        if bs0 != 0 { tc_lookup(qp_avg, bs0, tc_offset, bit_depth) } else { 0 },
+        if bs1 != 0 { tc_lookup(qp_avg, bs1, tc_offset, bit_depth) } else { 0 },
+    ];
+    for j in 0..2usize {
+        let tc = tcs[j];
+        if tc == 0 {
+            continue;
+        }
+        let xbase = pix_base + j * 4;
+        let row_p3 = xbase - 4 * stride;
+        let row_p2 = xbase - 3 * stride;
+        let row_p1 = xbase - 2 * stride;
+        let row_p0 = xbase - stride;
+        let row_q0 = xbase;
+        let row_q1 = xbase + stride;
+        let row_q2 = xbase + 2 * stride;
+        let row_q3 = xbase + 3 * stride;
+
+        let load4 = |off: usize| -> [i32; 4] {
+            let s = &plane[off..off + 4];
+            [s[0].to_i32(), s[1].to_i32(), s[2].to_i32(), s[3].to_i32()]
+        };
+        let p2 = load4(row_p2);
+        let p1 = load4(row_p1);
+        let p0 = load4(row_p0);
+        let q0 = load4(row_q0);
+        let q1 = load4(row_q1);
+        let q2 = load4(row_q2);
+
+        let d0_p = (p2[0] - 2 * p1[0] + p0[0]).abs();
+        let d0_q = (q0[0] - 2 * q1[0] + q2[0]).abs();
+        let d3_p = (p2[3] - 2 * p1[3] + p0[3]).abs();
+        let d3_q = (q0[3] - 2 * q1[3] + q2[3]).abs();
+        let d0 = d0_p + d0_q;
+        let d3 = d3_p + d3_q;
+        let d = d0 + d3;
+
+        if d >= beta {
+            continue;
+        }
+
+        let p3 = load4(row_p3);
+        let q3 = load4(row_q3);
+        let beta_3 = beta >> 3;
+        let beta_2 = beta >> 2;
+        let tc25 = (tc * 5 + 1) >> 1;
+        let strong = (p3[0] - p0[0]).abs() + (q3[0] - q0[0]).abs() < beta_3
+            && (p0[0] - q0[0]).abs() < tc25
+            && (p3[3] - p0[3]).abs() + (q3[3] - q0[3]).abs() < beta_3
+            && (p0[3] - q0[3]).abs() < tc25
+            && (d0 << 1) < beta_2
+            && (d3 << 1) < beta_2;
+
+        if strong {
+            let tc2 = tc << 1;
+            let mut np2 = [0i32; 4];
+            let mut np1 = [0i32; 4];
+            let mut np0 = [0i32; 4];
+            let mut nq0 = [0i32; 4];
+            let mut nq1 = [0i32; 4];
+            let mut nq2 = [0i32; 4];
+            for k in 0..4 {
+                np0[k] = p0[k] + ((((p2[k] + 2 * p1[k] + 2 * p0[k] + 2 * q0[k] + q1[k] + 4) >> 3) - p0[k]).clamp(-tc2, tc2));
+                np1[k] = p1[k] + ((((p2[k] + p1[k] + p0[k] + q0[k] + 2) >> 2) - p1[k]).clamp(-tc2, tc2));
+                np2[k] = p2[k] + ((((2 * p3[k] + 3 * p2[k] + p1[k] + p0[k] + q0[k] + 4) >> 3) - p2[k]).clamp(-tc2, tc2));
+                nq0[k] = q0[k] + ((((p1[k] + 2 * p0[k] + 2 * q0[k] + 2 * q1[k] + q2[k] + 4) >> 3) - q0[k]).clamp(-tc2, tc2));
+                nq1[k] = q1[k] + ((((p0[k] + q0[k] + q1[k] + q2[k] + 2) >> 2) - q1[k]).clamp(-tc2, tc2));
+                nq2[k] = q2[k] + ((((2 * q3[k] + 3 * q2[k] + q1[k] + q0[k] + p0[k] + 4) >> 3) - q2[k]).clamp(-tc2, tc2));
+            }
+            for (off, arr) in [
+                (row_p2, np2),
+                (row_p1, np1),
+                (row_p0, np0),
+                (row_q0, nq0),
+                (row_q1, nq1),
+                (row_q2, nq2),
+            ] {
+                let dst = &mut plane[off..off + 4];
+                for k in 0..4 {
+                    dst[k] = P::from_i32_clamped(arr[k], bit_depth);
+                }
+            }
+        } else {
+            let thresh = (beta + (beta >> 1)) >> 3;
+            let nd_p = (d0_p + d3_p) < thresh;
+            let nd_q = (d0_q + d3_q) < thresh;
+            let tc_2 = tc >> 1;
+            let tc10 = 10 * tc;
+            let mut np1 = p1;
+            let mut np0 = p0;
+            let mut nq0 = q0;
+            let mut nq1 = q1;
+            let mut any = false;
+            for k in 0..4 {
+                let delta0 = (9 * (q0[k] - p0[k]) - 3 * (q1[k] - p1[k]) + 8) >> 4;
+                if delta0.abs() < tc10 {
+                    any = true;
+                    let delta0 = delta0.clamp(-tc, tc);
+                    np0[k] = p0[k] + delta0;
+                    nq0[k] = q0[k] - delta0;
+                    if nd_p {
+                        let dp = ((((p2[k] + p0[k] + 1) >> 1) - p1[k] + delta0) >> 1).clamp(-tc_2, tc_2);
+                        np1[k] = p1[k] + dp;
+                    }
+                    if nd_q {
+                        let dq = ((((q2[k] + q0[k] + 1) >> 1) - q1[k] - delta0) >> 1).clamp(-tc_2, tc_2);
+                        nq1[k] = q1[k] + dq;
+                    }
+                }
+            }
+            if any {
+                let dp0 = &mut plane[row_p0..row_p0 + 4];
+                for k in 0..4 { dp0[k] = P::from_i32_clamped(np0[k], bit_depth); }
+                let dq0 = &mut plane[row_q0..row_q0 + 4];
+                for k in 0..4 { dq0[k] = P::from_i32_clamped(nq0[k], bit_depth); }
+                if nd_p {
+                    let dp1 = &mut plane[row_p1..row_p1 + 4];
+                    for k in 0..4 { dp1[k] = P::from_i32_clamped(np1[k], bit_depth); }
+                }
+                if nd_q {
+                    let dq1 = &mut plane[row_q1..row_q1 + 4];
+                    for k in 0..4 { dq1[k] = P::from_i32_clamped(nq1[k], bit_depth); }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_luma_edge<P: Pixel>(
     plane: &mut [P],
@@ -216,90 +473,30 @@ fn filter_luma_edge<P: Pixel>(
     tc_offset: i32,
     bit_depth: u8,
 ) {
-    let beta = beta_lookup(qp_avg, beta_offset, bit_depth);
-    let tcs = [
-        if bs0 != 0 {
-            tc_lookup(qp_avg, bs0, tc_offset, bit_depth)
-        } else {
-            0
-        },
-        if bs1 != 0 {
-            tc_lookup(qp_avg, bs1, tc_offset, bit_depth)
-        } else {
-            0
-        },
-    ];
-
-    for j in 0..2 {
-        let tc = tcs[j];
-        if tc == 0 {
-            continue;
-        }
-        // Each j-half is 4 lines along the edge, starting at row j*4.
-        let j_base = (pix_base as isize + (j as isize * 4) * ystride) as usize;
-
-        // Compute d on lines 0 and 3 of this segment, per spec 8.7.2.5.
-        let d0_p = (plane[(j_base as isize + 0 * ystride + (-3) * xstride) as usize].to_i32()
-            - 2 * plane[(j_base as isize + 0 * ystride + (-2) * xstride) as usize].to_i32()
-            + plane[(j_base as isize + 0 * ystride + (-1) * xstride) as usize].to_i32())
-        .abs();
-        let d0_q = (plane[(j_base as isize + 0 * ystride + 0 * xstride) as usize].to_i32()
-            - 2 * plane[(j_base as isize + 0 * ystride + 1 * xstride) as usize].to_i32()
-            + plane[(j_base as isize + 0 * ystride + 2 * xstride) as usize].to_i32())
-        .abs();
-        let d3_p = (plane[(j_base as isize + 3 * ystride + (-3) * xstride) as usize].to_i32()
-            - 2 * plane[(j_base as isize + 3 * ystride + (-2) * xstride) as usize].to_i32()
-            + plane[(j_base as isize + 3 * ystride + (-1) * xstride) as usize].to_i32())
-        .abs();
-        let d3_q = (plane[(j_base as isize + 3 * ystride + 0 * xstride) as usize].to_i32()
-            - 2 * plane[(j_base as isize + 3 * ystride + 1 * xstride) as usize].to_i32()
-            + plane[(j_base as isize + 3 * ystride + 2 * xstride) as usize].to_i32())
-        .abs();
-        let d0 = d0_p + d0_q;
-        let d3 = d3_p + d3_q;
-        let dp_total = d0_p + d3_p;
-        let dq_total = d0_q + d3_q;
-        let d = d0 + d3;
-
-        if d < beta {
-            let beta_3 = beta >> 3;
-            let beta_2 = beta >> 2;
-            let tc25 = (tc * 5 + 1) >> 1;
-
-            // Strong filter check.
-            let p3_l0 = plane[(j_base as isize + 0 * ystride + (-4) * xstride) as usize].to_i32();
-            let p0_l0 = plane[(j_base as isize + 0 * ystride + (-1) * xstride) as usize].to_i32();
-            let q0_l0 = plane[(j_base as isize + 0 * ystride + 0 * xstride) as usize].to_i32();
-            let q3_l0 = plane[(j_base as isize + 0 * ystride + 3 * xstride) as usize].to_i32();
-            let p3_l3 = plane[(j_base as isize + 3 * ystride + (-4) * xstride) as usize].to_i32();
-            let p0_l3 = plane[(j_base as isize + 3 * ystride + (-1) * xstride) as usize].to_i32();
-            let q0_l3 = plane[(j_base as isize + 3 * ystride + 0 * xstride) as usize].to_i32();
-            let q3_l3 = plane[(j_base as isize + 3 * ystride + 3 * xstride) as usize].to_i32();
-
-            let strong = (p3_l0 - p0_l0).abs() + (q3_l0 - q0_l0).abs() < beta_3
-                && (p0_l0 - q0_l0).abs() < tc25
-                && (p3_l3 - p0_l3).abs() + (q3_l3 - q0_l3).abs() < beta_3
-                && (p0_l3 - q0_l3).abs() < tc25
-                && (d0 << 1) < beta_2
-                && (d3 << 1) < beta_2;
-
-            if strong {
-                let tc2 = tc << 1;
-                loop_filter_luma_strong(plane, j_base, xstride, ystride, tc2, tc2, tc2, bit_depth);
-            } else {
-                let nd_p = if dp_total < ((beta + (beta >> 1)) >> 3) {
-                    2
-                } else {
-                    1
-                };
-                let nd_q = if dq_total < ((beta + (beta >> 1)) >> 3) {
-                    2
-                } else {
-                    1
-                };
-                loop_filter_luma_weak(plane, j_base, xstride, ystride, tc, nd_p, nd_q, bit_depth);
-            }
-        }
+    if xstride == 1 {
+        filter_luma_edge_v(
+            plane,
+            pix_base,
+            ystride as usize,
+            qp_avg,
+            bs0,
+            bs1,
+            beta_offset,
+            tc_offset,
+            bit_depth,
+        );
+    } else {
+        filter_luma_edge_h(
+            plane,
+            pix_base,
+            xstride as usize,
+            qp_avg,
+            bs0,
+            bs1,
+            beta_offset,
+            tc_offset,
+            bit_depth,
+        );
     }
 }
 
@@ -790,18 +987,10 @@ pub fn deblock_ctb_row<P: Pixel>(
         y += 8;
     }
 
-    // 3. Chroma vertical + horizontal edges (4:2:0) in [y0..y1)
+    // 3. Chroma vertical + horizontal edges (4:2:0) in [y0..y1), zero heap alloc.
     if sps.chroma_format_idc == 1 {
-        struct ChromaEdge {
-            pix_base: usize,
-            xstride: isize,
-            ystride: isize,
-            qp0_avg: i32,
-            qp1_avg: i32,
-            bs0: i32,
-            bs1: i32,
-        }
-        let mut edges: Vec<ChromaEdge> = Vec::new();
+        let cb_off = pps.pps_cb_qp_offset;
+        let cr_off = pps.pps_cr_qp_offset;
 
         let mut y_l = y0;
         while y_l < y1 {
@@ -819,15 +1008,33 @@ pub fn deblock_ctb_row<P: Pixel>(
                             + get_qp_y(state, x_l as i32, y_l as i32 + 8)
                             + 1)
                             >> 1;
-                        edges.push(ChromaEdge {
-                            pix_base: (y_l >> 1) * stride_uv + (x_l >> 1),
-                            xstride: 1,
-                            ystride: stride_uv as isize,
+                        let pix_base = (y_l >> 1) * stride_uv + (x_l >> 1);
+                        filter_chroma_edge::<P>(
+                            &mut state.u_plane,
+                            pix_base,
+                            1,
+                            stride_uv as isize,
                             qp0_avg,
                             qp1_avg,
+                            cb_off,
+                            tc_offset,
                             bs0,
                             bs1,
-                        });
+                            bit_depth_chroma,
+                        );
+                        filter_chroma_edge::<P>(
+                            &mut state.v_plane,
+                            pix_base,
+                            1,
+                            stride_uv as isize,
+                            qp0_avg,
+                            qp1_avg,
+                            cr_off,
+                            tc_offset,
+                            bs0,
+                            bs1,
+                            bit_depth_chroma,
+                        );
                     }
                 }
                 x_l += 16;
@@ -851,48 +1058,38 @@ pub fn deblock_ctb_row<P: Pixel>(
                             + get_qp_y(state, x_l as i32 + 8, y_l as i32)
                             + 1)
                             >> 1;
-                        edges.push(ChromaEdge {
-                            pix_base: (y_l >> 1) * stride_uv + (x_l >> 1),
-                            xstride: stride_uv as isize,
-                            ystride: 1,
+                        let pix_base = (y_l >> 1) * stride_uv + (x_l >> 1);
+                        filter_chroma_edge::<P>(
+                            &mut state.u_plane,
+                            pix_base,
+                            stride_uv as isize,
+                            1,
                             qp0_avg,
                             qp1_avg,
+                            cb_off,
+                            tc_offset,
                             bs0,
                             bs1,
-                        });
+                            bit_depth_chroma,
+                        );
+                        filter_chroma_edge::<P>(
+                            &mut state.v_plane,
+                            pix_base,
+                            stride_uv as isize,
+                            1,
+                            qp0_avg,
+                            qp1_avg,
+                            cr_off,
+                            tc_offset,
+                            bs0,
+                            bs1,
+                            bit_depth_chroma,
+                        );
                     }
                 }
                 x_l += 16;
             }
             y_l += 16;
-        }
-
-        for c_idx in 1..=2 {
-            let qp_offset = if c_idx == 1 {
-                pps.pps_cb_qp_offset
-            } else {
-                pps.pps_cr_qp_offset
-            };
-            let plane = if c_idx == 1 {
-                &mut state.u_plane
-            } else {
-                &mut state.v_plane
-            };
-            for e in &edges {
-                filter_chroma_edge::<P>(
-                    plane,
-                    e.pix_base,
-                    e.xstride,
-                    e.ystride,
-                    e.qp0_avg,
-                    e.qp1_avg,
-                    qp_offset,
-                    tc_offset,
-                    e.bs0,
-                    e.bs1,
-                    bit_depth_chroma,
-                );
-            }
         }
     }
 }

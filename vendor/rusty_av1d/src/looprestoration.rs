@@ -390,14 +390,13 @@ fn wiener_rust<BD: BitDepth>(
     bd: BD,
 ) {
     // Wiener filtering is applied to a maximum stripe height of 64 + 3 pixels
-    // of padding above and below
+    // of padding above and below.
     let mut tmp = [0.into(); (64 + 3 + 3) * REST_UNIT_STRIDE];
 
     padding::<BD>(&mut tmp, p, left, lpf, lpf_off, w, h, edges);
 
-    // Values stored between horizontal and vertical filtering don't
-    // fit in a u8.
-    let mut hor = [0; (64 + 3 + 3) * REST_UNIT_STRIDE];
+    // 7-row rolling ring buffer instead of 70-row (54.6 KB -> 5.4 KB, L1-resident).
+    let mut hor = [[0u16; REST_UNIT_STRIDE]; 7];
 
     let filter = &params.filter;
     let bitdepth = bd.bitdepth().as_::<c_int>();
@@ -412,26 +411,7 @@ fn wiener_rust<BD: BitDepth>(
     let fh5 = filter[0][5] as c_int;
     let fh6 = filter[0][6] as c_int;
     let h_bias = (1 << (bitdepth + 6)) + rounding_off_h;
-
-    for (tmp_row, hor_row) in tmp
-        .chunks_exact(REST_UNIT_STRIDE)
-        .zip(hor.chunks_exact_mut(REST_UNIT_STRIDE))
-        .take(h + 6)
-    {
-        let t = &tmp_row[..w + 6];
-        let o = &mut hor_row[..w];
-        for i in 0..w {
-            let sum = h_bias
-                + t[i].to::<i32>() * fh0
-                + t[i + 1].to::<i32>() * fh1
-                + t[i + 2].to::<i32>() * fh2
-                + t[i + 3].to::<i32>() * fh3
-                + t[i + 4].to::<i32>() * fh4
-                + t[i + 5].to::<i32>() * fh5
-                + t[i + 6].to::<i32>() * fh6;
-            o[i] = iclip(sum >> round_bits_h, 0, clip_limit_max) as u16;
-        }
-    }
+    let h_sym = fh0 == fh6 && fh1 == fh5 && fh2 == fh4;
 
     let round_bits_v = 11 - (bitdepth == 12) as c_int * 2;
     let rounding_off_v = 1 << (round_bits_v - 1);
@@ -444,30 +424,127 @@ fn wiener_rust<BD: BitDepth>(
     let fv4 = filter[1][4] as c_int;
     let fv5 = filter[1][5] as c_int;
     let fv6 = filter[1][6] as c_int;
+    let v_sym = fv0 == fv6 && fv1 == fv5 && fv2 == fv4;
     let max_px = bd.into_c();
     let p_stride = p.pixel_stride::<BD>();
 
+    #[inline(always)]
+    fn wiener_h_row<BD: BitDepth>(
+        t: &[BD::Pixel],
+        o: &mut [u16],
+        w: usize,
+        fh: [c_int; 7],
+        h_sym: bool,
+        h_bias: c_int,
+        round_bits_h: c_int,
+        clip_limit_max: c_int,
+    ) {
+        let t = &t[..w + 6];
+        let o = &mut o[..w];
+        let [fh0, fh1, fh2, fh3, fh4, fh5, fh6] = fh;
+        if BD::BPC == BPC::BPC8 && h_sym {
+            // Compile-time shift (3) + symmetric 4-mul factorization for 8-bit.
+            for i in 0..w {
+                let sum = h_bias
+                    + (t[i].to::<i32>() + t[i + 6].to::<i32>()) * fh0
+                    + (t[i + 1].to::<i32>() + t[i + 5].to::<i32>()) * fh1
+                    + (t[i + 2].to::<i32>() + t[i + 4].to::<i32>()) * fh2
+                    + t[i + 3].to::<i32>() * fh3;
+                o[i] = (sum >> 3).clamp(0, clip_limit_max) as u16;
+            }
+        } else if h_sym {
+            for i in 0..w {
+                let sum = h_bias
+                    + (t[i].to::<i32>() + t[i + 6].to::<i32>()) * fh0
+                    + (t[i + 1].to::<i32>() + t[i + 5].to::<i32>()) * fh1
+                    + (t[i + 2].to::<i32>() + t[i + 4].to::<i32>()) * fh2
+                    + t[i + 3].to::<i32>() * fh3;
+                o[i] = (sum >> round_bits_h).clamp(0, clip_limit_max) as u16;
+            }
+        } else {
+            for i in 0..w {
+                let sum = h_bias
+                    + t[i].to::<i32>() * fh0
+                    + t[i + 1].to::<i32>() * fh1
+                    + t[i + 2].to::<i32>() * fh2
+                    + t[i + 3].to::<i32>() * fh3
+                    + t[i + 4].to::<i32>() * fh4
+                    + t[i + 5].to::<i32>() * fh5
+                    + t[i + 6].to::<i32>() * fh6;
+                o[i] = (sum >> round_bits_h).clamp(0, clip_limit_max) as u16;
+            }
+        }
+    }
+
+    let fh = [fh0, fh1, fh2, fh3, fh4, fh5, fh6];
+    // Pre-fill first 6 horizontal rows into slots 0..6.
+    for r in 0..6usize {
+        let tmp_row = &tmp[r * REST_UNIT_STRIDE..][..w + 6];
+        wiener_h_row::<BD>(
+            tmp_row,
+            &mut hor[r][..w],
+            w,
+            fh,
+            h_sym,
+            h_bias,
+            round_bits_h,
+            clip_limit_max,
+        );
+    }
+
     for j in 0..h {
-        let base = j * REST_UNIT_STRIDE;
-        let h0 = &hor[base..base + w];
-        let h1 = &hor[base + REST_UNIT_STRIDE..base + REST_UNIT_STRIDE + w];
-        let h2 = &hor[base + 2 * REST_UNIT_STRIDE..base + 2 * REST_UNIT_STRIDE + w];
-        let h3 = &hor[base + 3 * REST_UNIT_STRIDE..base + 3 * REST_UNIT_STRIDE + w];
-        let h4 = &hor[base + 4 * REST_UNIT_STRIDE..base + 4 * REST_UNIT_STRIDE + w];
-        let h5 = &hor[base + 5 * REST_UNIT_STRIDE..base + 5 * REST_UNIT_STRIDE + w];
-        let h6 = &hor[base + 6 * REST_UNIT_STRIDE..base + 6 * REST_UNIT_STRIDE + w];
+        let slot = (j + 6) % 7;
+        let tmp_row = &tmp[(j + 6) * REST_UNIT_STRIDE..][..w + 6];
+        wiener_h_row::<BD>(
+            tmp_row,
+            &mut hor[slot][..w],
+            w,
+            fh,
+            h_sym,
+            h_bias,
+            round_bits_h,
+            clip_limit_max,
+        );
+
+        let h0 = &hor[j % 7][..w];
+        let h1 = &hor[(j + 1) % 7][..w];
+        let h2 = &hor[(j + 2) % 7][..w];
+        let h3 = &hor[(j + 3) % 7][..w];
+        let h4 = &hor[(j + 4) % 7][..w];
+        let h5 = &hor[(j + 5) % 7][..w];
+        let h6 = &hor[(j + 6) % 7][..w];
         let dst_row = &mut *(p + (j as isize * p_stride)).slice_mut::<BD>(w);
         let dst_row = &mut dst_row[..w];
-        for i in 0..w {
-            let sum = v_bias
-                + h0[i] as c_int * fv0
-                + h1[i] as c_int * fv1
-                + h2[i] as c_int * fv2
-                + h3[i] as c_int * fv3
-                + h4[i] as c_int * fv4
-                + h5[i] as c_int * fv5
-                + h6[i] as c_int * fv6;
-            dst_row[i] = iclip(sum >> round_bits_v, 0, max_px).as_();
+        if BD::BPC == BPC::BPC8 && v_sym {
+            for i in 0..w {
+                let sum = v_bias
+                    + (h0[i] as c_int + h6[i] as c_int) * fv0
+                    + (h1[i] as c_int + h5[i] as c_int) * fv1
+                    + (h2[i] as c_int + h4[i] as c_int) * fv2
+                    + h3[i] as c_int * fv3;
+                dst_row[i] = (sum >> 11).clamp(0, 255).as_();
+            }
+        } else if v_sym {
+            for i in 0..w {
+                let sum = v_bias
+                    + (h0[i] as c_int + h6[i] as c_int) * fv0
+                    + (h1[i] as c_int + h5[i] as c_int) * fv1
+                    + (h2[i] as c_int + h4[i] as c_int) * fv2
+                    + h3[i] as c_int * fv3;
+                dst_row[i] = (sum >> round_bits_v).clamp(0, max_px).as_();
+            }
+        } else {
+            for i in 0..w {
+                let sum = v_bias
+                    + h0[i] as c_int * fv0
+                    + h1[i] as c_int * fv1
+                    + h2[i] as c_int * fv2
+                    + h3[i] as c_int * fv3
+                    + h4[i] as c_int * fv4
+                    + h5[i] as c_int * fv5
+                    + h6[i] as c_int * fv6;
+                dst_row[i] = (sum >> round_bits_v).clamp(0, max_px).as_();
+            }
         }
     }
 }

@@ -87,190 +87,264 @@ pub struct Rav1dLoopFilterDSPContext {
     pub loop_filter_sb: LoopFilterYUVDSPContext,
 }
 
+#[inline(always)]
+fn lf_iclip_diff(v: i32, bitdepth_min_8: u8) -> i32 {
+    iclip(
+        v,
+        -128 * (1 << bitdepth_min_8),
+        128 * (1 << bitdepth_min_8) - 1,
+    )
+}
+
+#[inline(always)]
+fn lf_filter_line(
+    px: &mut [i32; 14],
+    e: i32,
+    i: i32,
+    h: i32,
+    f: i32,
+    wd: c_int,
+    bitdepth_min_8: u8,
+    bitdepth_max: i32,
+) -> u8 {
+    // px[0..14] holds [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]
+    // Return value indicates half-width modified: 0 = none, 1 = p0..q0, 2 = p1..q1,
+    // 3 = p2..q2, 4 = p3..q3, 6 = p5..q5 (actually p6 is unchanged, -6..=5 => p5..q5? No, -6 is p5! Wait: -7=p6,-6=p5,-5=p4,-4=p3,-3=p2,-2=p1,-1=p0,0=q0,1=q1,2=q2,3=q3,4=q4,5=q5,6=q6 -> -6..=5 is px[1..=12]!)
+    let p1 = px[5];
+    let p0 = px[6];
+    let q0 = px[7];
+    let q1 = px[8];
+
+    let mut fm = (p1 - p0).abs() <= i
+        && (q1 - q0).abs() <= i
+        && (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e;
+
+    let p2 = px[4];
+    let q2 = px[9];
+    let p3 = px[3];
+    let q3 = px[10];
+    if wd > 4 {
+        fm &= (p2 - p1).abs() <= i && (q2 - q1).abs() <= i;
+        if wd > 6 {
+            fm &= (p3 - p2).abs() <= i && (q3 - q2).abs() <= i;
+        }
+    }
+    if !fm {
+        return 0;
+    }
+
+    let mut flat8out = false;
+    let mut flat8in = false;
+    let p6 = px[0];
+    let p5 = px[1];
+    let p4 = px[2];
+    let q4 = px[11];
+    let q5 = px[12];
+    let q6 = px[13];
+
+    if wd >= 16 {
+        flat8out = (p6 - p0).abs() <= f
+            && (p5 - p0).abs() <= f
+            && (p4 - p0).abs() <= f
+            && (q4 - q0).abs() <= f
+            && (q5 - q0).abs() <= f
+            && (q6 - q0).abs() <= f;
+    }
+    if wd >= 6 {
+        flat8in = (p2 - p0).abs() <= f
+            && (p1 - p0).abs() <= f
+            && (q1 - q0).abs() <= f
+            && (q2 - q0).abs() <= f;
+    }
+    if wd >= 8 {
+        flat8in &= (p3 - p0).abs() <= f && (q3 - q0).abs() <= f;
+    }
+
+    if wd >= 16 && flat8out && flat8in {
+        px[1] = p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8 >> 4;
+        px[2] = p6 * 5 + p5 * 2 + p4 * 2 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + 8 >> 4;
+        px[3] = p6 * 4 + p5 + p4 * 2 + p3 * 2 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + 8 >> 4;
+        px[4] = p6 * 3 + p5 + p4 + p3 * 2 + p2 * 2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + 8 >> 4;
+        px[5] = p6 * 2 + p5 + p4 + p3 + p2 * 2 + p1 * 2 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + 8 >> 4;
+        px[6] = p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + 8 >> 4;
+        px[7] = p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + 8 >> 4;
+        px[8] = p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 * 2 + q2 * 2 + q3 + q4 + q5 + q6 * 2 + 8 >> 4;
+        px[9] = p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 * 2 + q3 * 2 + q4 + q5 + q6 * 3 + 8 >> 4;
+        px[10] = p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 * 2 + q4 * 2 + q5 + q6 * 4 + 8 >> 4;
+        px[11] = p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 * 2 + q5 * 2 + q6 * 5 + 8 >> 4;
+        px[12] = p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 * 2 + q6 * 7 + 8 >> 4;
+        6
+    } else if wd >= 8 && flat8in {
+        px[4] = p3 * 3 + 2 * p2 + p1 + p0 + q0 + 4 >> 3;
+        px[5] = p3 * 2 + p2 + 2 * p1 + p0 + q0 + q1 + 4 >> 3;
+        px[6] = p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4 >> 3;
+        px[7] = p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4 >> 3;
+        px[8] = p1 + p0 + q0 + 2 * q1 + q2 + q3 * 2 + 4 >> 3;
+        px[9] = p0 + q0 + q1 + 2 * q2 + q3 * 3 + 4 >> 3;
+        3
+    } else if wd == 6 && flat8in {
+        px[5] = p2 * 3 + 2 * p1 + 2 * p0 + q0 + 4 >> 3;
+        px[6] = p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4 >> 3;
+        px[7] = p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4 >> 3;
+        px[8] = p0 + 2 * q0 + 2 * q1 + 3 * q2 + 4 >> 3;
+        2
+    } else {
+        let hev = (p1 - p0).abs() > h || (q1 - q0).abs() > h;
+        let max_lim = (128 << bitdepth_min_8) - 1;
+        if hev {
+            let f = lf_iclip_diff(p1 - q1, bitdepth_min_8);
+            let f = lf_iclip_diff(3 * (q0 - p0) + f, bitdepth_min_8);
+            let f1 = cmp::min(f + 4, max_lim) >> 3;
+            let f2 = cmp::min(f + 3, max_lim) >> 3;
+            px[6] = (p0 + f2).clamp(0, bitdepth_max);
+            px[7] = (q0 - f1).clamp(0, bitdepth_max);
+            1
+        } else {
+            let f = lf_iclip_diff(3 * (q0 - p0), bitdepth_min_8);
+            let f1 = cmp::min(f + 4, max_lim) >> 3;
+            let f2 = cmp::min(f + 3, max_lim) >> 3;
+            px[6] = (p0 + f2).clamp(0, bitdepth_max);
+            px[7] = (q0 - f1).clamp(0, bitdepth_max);
+            let f = (f1 + 1) >> 1;
+            px[5] = (p1 + f).clamp(0, bitdepth_max);
+            px[8] = (q1 - f).clamp(0, bitdepth_max);
+            2
+        }
+    }
+}
+
 #[inline(never)]
-fn loop_filter<BD: BitDepth>(
+fn loop_filter_h<BD: BitDepth>(
     dst: Rav1dPictureDataComponentOffset,
     e: u8,
     i: u8,
     h: u8,
-    stridea: ptrdiff_t,
-    strideb: ptrdiff_t,
+    stride: ptrdiff_t,
     wd: c_int,
     bd: BD,
 ) {
     let bitdepth_min_8 = bd.bitdepth() - 8;
+    let bitdepth_max = bd.bitdepth_max().as_::<i32>();
     let [f, e, i, h] = [1, e, i, h].map(|n| (n as i32) << bitdepth_min_8);
+    let half: usize = if wd >= 16 {
+        7
+    } else if wd >= 8 {
+        4
+    } else if wd >= 6 {
+        3
+    } else {
+        2
+    };
+    let start = 7 - half;
 
-    for idx in 0..4 {
-        let dst = dst + (idx * stridea);
-        let dst = |stride_index: isize| (dst + (strideb * stride_index)).index_mut::<BD>();
+    for idx in 0..4isize {
+        let row_dst = dst + (idx * stride - half as isize);
+        let row = &mut *row_dst.slice_mut::<BD>(2 * half);
+        let row = &mut row[..2 * half];
+        let mut px = [0i32; 14];
+        for k in 0..2 * half {
+            px[start + k] = row[k].as_::<i32>();
+        }
+        let mod_half = lf_filter_line(&mut px, e, i, h, f, wd, bitdepth_min_8, bitdepth_max) as usize;
+        if mod_half != 0 {
+            let w_start = half - mod_half;
+            let w_end = half + mod_half;
+            for k in w_start..w_end {
+                row[k] = px[start + k].as_::<BD::Pixel>();
+            }
+        }
+    }
+}
 
-        let get_dst = |stride_index| (*dst(stride_index)).as_::<i32>();
-        let set_dst = |stride_index, pixel: i32| {
-            *dst(stride_index) = pixel.as_::<BD::Pixel>();
-        };
-        let set_dst_clipped = |stride_index, pixel: i32| {
-            *dst(stride_index) = bd.iclip_pixel(pixel);
-        };
+#[inline(never)]
+fn loop_filter_v<BD: BitDepth>(
+    dst: Rav1dPictureDataComponentOffset,
+    e: u8,
+    i: u8,
+    h: u8,
+    stride: ptrdiff_t,
+    wd: c_int,
+    bd: BD,
+) {
+    let bitdepth_min_8 = bd.bitdepth() - 8;
+    let bitdepth_max = bd.bitdepth_max().as_::<i32>();
+    let [f, e, i, h] = [1, e, i, h].map(|n| (n as i32) << bitdepth_min_8);
+    let half: isize = if wd >= 16 {
+        7
+    } else if wd >= 8 {
+        4
+    } else if wd >= 6 {
+        3
+    } else {
+        2
+    };
 
-        let mut p6 = 0;
-        let mut p5 = 0;
-        let mut p4 = 0;
-        let mut p3 = 0;
-        let mut p2 = 0;
-        let p1 = get_dst(-2);
-        let p0 = get_dst(-1);
-        let q0 = get_dst(0);
-        let q1 = get_dst(1);
-        let mut q2 = 0;
-        let mut q3 = 0;
-        let mut q4 = 0;
-        let mut q5 = 0;
-        let mut q6 = 0;
-        let mut flat8out = false;
-        let mut flat8in = false;
+    // Load only p1, p0, q0, q1 first to fast-skip untouched 4-pixel edges without mutable borrows.
+    let mut cols = [[0i32; 14]; 4];
+    for r in -2..2isize {
+        let s = &*(dst + (r * stride)).slice::<BD>(4);
+        let slot = (r + 7) as usize;
+        for c in 0..4 {
+            cols[c][slot] = s[c].as_::<i32>();
+        }
+    }
 
-        let mut fm = (p1 - p0).abs() <= i
+    let mut any_fm = false;
+    for c in 0..4 {
+        let p1 = cols[c][5];
+        let p0 = cols[c][6];
+        let q0 = cols[c][7];
+        let q1 = cols[c][8];
+        if (p1 - p0).abs() <= i
             && (q1 - q0).abs() <= i
-            && (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e;
+            && (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e
+        {
+            any_fm = true;
+            break;
+        }
+    }
+    if !any_fm {
+        return;
+    }
 
-        if wd > 4 {
-            p2 = get_dst(-3);
-            q2 = get_dst(2);
-
-            fm &= (p2 - p1).abs() <= i && (q2 - q1).abs() <= i;
-
-            if wd > 6 {
-                p3 = get_dst(-4);
-                q3 = get_dst(3);
-
-                fm &= (p3 - p2).abs() <= i && (q3 - q2).abs() <= i;
+    if half > 2 {
+        for r in -half..-2 {
+            let s = &*(dst + (r * stride)).slice::<BD>(4);
+            let slot = (r + 7) as usize;
+            for c in 0..4 {
+                cols[c][slot] = s[c].as_::<i32>();
             }
         }
-        if !fm {
-            continue;
-        }
-
-        if wd >= 16 {
-            p6 = get_dst(-7);
-            p5 = get_dst(-6);
-            p4 = get_dst(-5);
-            q4 = get_dst(4);
-            q5 = get_dst(5);
-            q6 = get_dst(6);
-
-            flat8out = (p6 - p0).abs() <= f
-                && (p5 - p0).abs() <= f
-                && (p4 - p0).abs() <= f
-                && (q4 - q0).abs() <= f
-                && (q5 - q0).abs() <= f
-                && (q6 - q0).abs() <= f;
-        }
-
-        if wd >= 6 {
-            flat8in = (p2 - p0).abs() <= f
-                && (p1 - p0).abs() <= f
-                && (q1 - q0).abs() <= f
-                && (q2 - q0).abs() <= f;
-        }
-
-        if wd >= 8 {
-            flat8in &= (p3 - p0).abs() <= f && (q3 - q0).abs() <= f;
-        }
-
-        if wd >= 16 && flat8out && flat8in {
-            set_dst(
-                -6,
-                p6 + p6 + p6 + p6 + p6 + p6 * 2 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8 >> 4,
-            );
-            set_dst(
-                -5,
-                p6 + p6 + p6 + p6 + p6 + p5 * 2 + p4 * 2 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + 8 >> 4,
-            );
-            set_dst(
-                -4,
-                p6 + p6 + p6 + p6 + p5 + p4 * 2 + p3 * 2 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + 8 >> 4,
-            );
-            set_dst(
-                -3,
-                p6 + p6 + p6 + p5 + p4 + p3 * 2 + p2 * 2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + 8 >> 4,
-            );
-            set_dst(
-                -2,
-                p6 + p6 + p5 + p4 + p3 + p2 * 2 + p1 * 2 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + 8 >> 4,
-            );
-            set_dst(
-                -1,
-                p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + 8 >> 4,
-            );
-            set_dst(
-                0,
-                p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + 8 >> 4,
-            );
-            set_dst(
-                1,
-                p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 * 2 + q2 * 2 + q3 + q4 + q5 + q6 + q6 + 8 >> 4,
-            );
-            set_dst(
-                2,
-                p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 * 2 + q3 * 2 + q4 + q5 + q6 + q6 + q6 + 8 >> 4,
-            );
-            set_dst(
-                3,
-                p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 * 2 + q4 * 2 + q5 + q6 + q6 + q6 + q6 + 8 >> 4,
-            );
-            set_dst(
-                4,
-                p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 * 2 + q5 * 2 + q6 + q6 + q6 + q6 + q6 + 8 >> 4,
-            );
-            set_dst(
-                5,
-                p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 * 2 + q6 * 2 + q6 + q6 + q6 + q6 + q6 + 8 >> 4,
-            );
-        } else if wd >= 8 && flat8in {
-            set_dst(-3, p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4 >> 3);
-            set_dst(-2, p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4 >> 3);
-            set_dst(-1, p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4 >> 3);
-            set_dst(0, p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4 >> 3);
-            set_dst(1, p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4 >> 3);
-            set_dst(2, p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4 >> 3);
-        } else if wd == 6 && flat8in {
-            set_dst(-2, p2 + 2 * p2 + 2 * p1 + 2 * p0 + q0 + 4 >> 3);
-            set_dst(-1, p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4 >> 3);
-            set_dst(0, p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4 >> 3);
-            set_dst(1, p0 + 2 * q0 + 2 * q1 + 2 * q2 + q2 + 4 >> 3);
-        } else {
-            let hev = (p1 - p0).abs() > h || (q1 - q0).abs() > h;
-
-            fn iclip_diff(v: c_int, bitdepth_min_8: u8) -> i32 {
-                iclip(
-                    v,
-                    -128 * (1 << bitdepth_min_8),
-                    128 * (1 << bitdepth_min_8) - 1,
-                )
+        for r in 2..half {
+            let s = &*(dst + (r * stride)).slice::<BD>(4);
+            let slot = (r + 7) as usize;
+            for c in 0..4 {
+                cols[c][slot] = s[c].as_::<i32>();
             }
+        }
+    }
 
-            if hev {
-                let f = iclip_diff(p1 - q1, bitdepth_min_8);
-                let f = iclip_diff(3 * (q0 - p0) + f, bitdepth_min_8);
+    let mut max_mod = 0usize;
+    let mut mod_mask = [0usize; 4];
+    for c in 0..4 {
+        let m = lf_filter_line(&mut cols[c], e, i, h, f, wd, bitdepth_min_8, bitdepth_max) as usize;
+        mod_mask[c] = m;
+        if m > max_mod {
+            max_mod = m;
+        }
+    }
+    if max_mod == 0 {
+        return;
+    }
 
-                let f1 = cmp::min(f + 4, (128 << bitdepth_min_8) - 1) >> 3;
-                let f2 = cmp::min(f + 3, (128 << bitdepth_min_8) - 1) >> 3;
-
-                set_dst_clipped(-1, p0 + f2);
-                set_dst_clipped(0, q0 - f1);
-            } else {
-                let f = iclip_diff(3 * (q0 - p0), bitdepth_min_8);
-
-                let f1 = cmp::min(f + 4, (128 << bitdepth_min_8) - 1) >> 3;
-                let f2 = cmp::min(f + 3, (128 << bitdepth_min_8) - 1) >> 3;
-
-                set_dst_clipped(-1, p0 + f2);
-                set_dst_clipped(0, q0 - f1);
-
-                let f = (f1 + 1) >> 1;
-                set_dst_clipped(-2, p1 + f);
-                set_dst_clipped(1, q1 - f);
+    let max_m = max_mod as isize;
+    for r in -max_m..max_m {
+        let s = &mut *(dst + (r * stride)).slice_mut::<BD>(4);
+        let slot = (r + 7) as usize;
+        let dist = if r < 0 { (-r) as usize } else { (r + 1) as usize };
+        for c in 0..4 {
+            if mod_mask[c] >= dist {
+                s[c] = cols[c][slot].as_::<BD::Pixel>();
             }
         }
     }
@@ -301,7 +375,7 @@ fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
     let yuv = YUV::from_repr(YUV).unwrap();
 
     let stride = dst.pixel_stride::<BD>();
-    let (stridea, strideb) = match hv {
+    let (stridea, _strideb) = match hv {
         HV::H => (stride, 1),
         HV::V => (1, stride),
     };
@@ -347,7 +421,10 @@ fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
                     4 + 2 * idx
                 }
             };
-            loop_filter(dst, e, i, h, stridea, strideb, idx, bd);
+            match hv {
+                HV::H => loop_filter_h(dst, e, i, h, stride, idx, bd),
+                HV::V => loop_filter_v(dst, e, i, h, stride, idx, bd),
+            }
         }
         xy <<= 1;
         dst += 4 * stridea;

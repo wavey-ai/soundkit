@@ -87,132 +87,222 @@ fn clip_i16(v: i32) -> i16 {
     v.clamp(-32768, 32767) as i16
 }
 
-// ---- 1D inverse transforms (FFmpeg `TR_4` / `TR_8` / `TR_16` / `TR_32`) ----
+#[derive(Clone, Copy)]
+#[repr(align(16))]
+struct V4([i32; 4]);
 
-/// 4-point inverse DCT butterfly.
-fn tr_4(dst: &mut [i32; 4], src: &[i32; 4]) {
+impl V4 {
+    const ZERO: Self = Self([0; 4]);
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        let mut r = [0i32; 4];
+        for i in 0..4 {
+            r[i] = self.0[i].wrapping_add(o.0[i]);
+        }
+        Self(r)
+    }
+
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        let mut r = [0i32; 4];
+        for i in 0..4 {
+            r[i] = self.0[i].wrapping_sub(o.0[i]);
+        }
+        Self(r)
+    }
+
+    #[inline(always)]
+    fn muls(self, k: i32) -> Self {
+        let mut r = [0i32; 4];
+        for i in 0..4 {
+            r[i] = self.0[i].wrapping_mul(k);
+        }
+        Self(r)
+    }
+
+    #[inline(always)]
+    fn mla(self, a: Self, k: i32) -> Self {
+        let mut r = [0i32; 4];
+        for i in 0..4 {
+            r[i] = self.0[i].wrapping_add(a.0[i].wrapping_mul(k));
+        }
+        Self(r)
+    }
+}
+
+#[inline(always)]
+fn tr_4_x4(dst: &mut [V4; 4], src: &[V4; 4]) {
     let s0 = src[0];
     let s1 = src[1];
     let s2 = src[2];
     let s3 = src[3];
-    let e0 = 64 * s0 + 64 * s2;
-    let e1 = 64 * s0 - 64 * s2;
-    let o0 = 83 * s1 + 36 * s3;
-    let o1 = 36 * s1 - 83 * s3;
-    dst[0] = e0 + o0;
-    dst[1] = e1 + o1;
-    dst[2] = e1 - o1;
-    dst[3] = e0 - o0;
+    let e0 = s0.muls(64).add(s2.muls(64));
+    let e1 = s0.muls(64).sub(s2.muls(64));
+    let o0 = s1.muls(83).add(s3.muls(36));
+    let o1 = s1.muls(36).sub(s3.muls(83));
+    dst[0] = e0.add(o0);
+    dst[1] = e1.add(o1);
+    dst[2] = e1.sub(o1);
+    dst[3] = e0.sub(o0);
 }
 
-/// 8-point inverse DCT.
-fn tr_8(dst: &mut [i32; 8], src: &[i32; 8]) {
-    let mut o = [0i32; 4];
-    for (i, slot) in o.iter_mut().enumerate() {
-        // j = 1, 3, 5, 7 → use rows 4*j of TRANSFORM (= rows 4, 12, 20, 28).
-        for k in 0..4 {
-            let j = 2 * k + 1;
-            *slot += TRANSFORM[4 * j][i] as i32 * src[j];
+#[inline(always)]
+fn tr_8_x4(dst: &mut [V4; 8], src: &[V4; 8]) {
+    let mut o = [V4::ZERO; 4];
+    for k in 0..4 {
+        let j = 2 * k + 1;
+        let sj = src[j];
+        if !sj.is_zero() {
+            let row = &TRANSFORM[4 * j];
+            for i in 0..4 {
+                o[i] = o[i].mla(sj, row[i] as i32);
+            }
         }
     }
     let even_in = [src[0], src[2], src[4], src[6]];
-    let mut e = [0i32; 4];
-    tr_4(&mut e, &even_in);
+    let mut e = [V4::ZERO; 4];
+    tr_4_x4(&mut e, &even_in);
     for i in 0..4 {
-        dst[i] = e[i] + o[i];
-        dst[7 - i] = e[i] - o[i];
+        dst[i] = e[i].add(o[i]);
+        dst[7 - i] = e[i].sub(o[i]);
     }
 }
 
-/// 16-point inverse DCT.
-fn tr_16(dst: &mut [i32; 16], src: &[i32; 16]) {
-    let mut o = [0i32; 8];
-    for (i, slot) in o.iter_mut().enumerate() {
-        // j = 1, 3, ..., 15 → rows 2*j (= 2, 6, 10, 14, 18, 22, 26, 30).
-        for k in 0..8 {
-            let j = 2 * k + 1;
-            *slot += TRANSFORM[2 * j][i] as i32 * src[j];
+#[inline(always)]
+fn tr_16_x4(dst: &mut [V4; 16], src: &[V4; 16]) {
+    let mut o = [V4::ZERO; 8];
+    for k in 0..8 {
+        let j = 2 * k + 1;
+        let sj = src[j];
+        if !sj.is_zero() {
+            let row = &TRANSFORM[2 * j];
+            for i in 0..8 {
+                o[i] = o[i].mla(sj, row[i] as i32);
+            }
         }
     }
     let even_in = [
         src[0], src[2], src[4], src[6], src[8], src[10], src[12], src[14],
     ];
-    let mut e = [0i32; 8];
-    tr_8(&mut e, &even_in);
+    let mut e = [V4::ZERO; 8];
+    tr_8_x4(&mut e, &even_in);
     for i in 0..8 {
-        dst[i] = e[i] + o[i];
-        dst[15 - i] = e[i] - o[i];
+        dst[i] = e[i].add(o[i]);
+        dst[15 - i] = e[i].sub(o[i]);
     }
 }
 
-/// 32-point inverse DCT.
-fn tr_32(dst: &mut [i32; 32], src: &[i32; 32]) {
-    let mut o = [0i32; 16];
-    for (i, slot) in o.iter_mut().enumerate() {
-        // j = 1, 3, ..., 31 → rows j directly.
-        for k in 0..16 {
-            let j = 2 * k + 1;
-            *slot += TRANSFORM[j][i] as i32 * src[j];
+#[inline(always)]
+fn tr_32_x4(dst: &mut [V4; 32], src: &[V4; 32]) {
+    let mut o = [V4::ZERO; 16];
+    for k in 0..16 {
+        let j = 2 * k + 1;
+        let sj = src[j];
+        if !sj.is_zero() {
+            let row = &TRANSFORM[j];
+            for i in 0..16 {
+                o[i] = o[i].mla(sj, row[i] as i32);
+            }
         }
     }
-    let mut even_in = [0i32; 16];
+    let mut even_in = [V4::ZERO; 16];
     for i in 0..16 {
         even_in[i] = src[2 * i];
     }
-    let mut e = [0i32; 16];
-    tr_16(&mut e, &even_in);
+    let mut e = [V4::ZERO; 16];
+    tr_16_x4(&mut e, &even_in);
     for i in 0..16 {
-        dst[i] = e[i] + o[i];
-        dst[31 - i] = e[i] - o[i];
+        dst[i] = e[i].add(o[i]);
+        dst[31 - i] = e[i].sub(o[i]);
     }
 }
 
-// ---- Two-pass inverse DCT for square blocks ---------------------------------
+// ---- Two-pass inverse DCT for square blocks (4-lane SIMD + zero-skipping) ---
 
-/// Apply the two-pass inverse DCT (vertical then horizontal) of size `N`
-/// in-place on a `N×N` `i16` block.
-///
-/// `bit_depth` controls the second-pass right shift (`20 - bit_depth`).
-/// Reads/writes are done in row-major order with stride `N`.
 macro_rules! impl_idct {
-    ($fn_name:ident, $size:expr, $tr_fn:ident) => {
+    ($fn_name:ident, $size:expr, $tr_x4:ident) => {
         fn $fn_name(coeffs: &mut [i16], bit_depth: u32) {
-            // Pass 1: vertical (each column of the block).
-            for col in 0..$size {
-                let mut col_in = [0i32; $size];
+            let coeffs = &mut coeffs[..$size * $size];
+            // Pass 1: vertical (4 contiguous columns at a time — zero transpose).
+            let mut max_nz_col = 0usize;
+            for col in (0..$size).step_by(4) {
+                let mut col_in = [V4::ZERO; $size];
+                let mut nz_or = [0i32; 4];
                 for row in 0..$size {
-                    col_in[row] = coeffs[row * $size + col] as i32;
+                    let base = row * $size + col;
+                    let a0 = coeffs[base] as i32;
+                    let a1 = coeffs[base + 1] as i32;
+                    let a2 = coeffs[base + 2] as i32;
+                    let a3 = coeffs[base + 3] as i32;
+                    nz_or[0] |= a0;
+                    nz_or[1] |= a1;
+                    nz_or[2] |= a2;
+                    nz_or[3] |= a3;
+                    col_in[row] = V4([a0, a1, a2, a3]);
                 }
-                let mut col_out = [0i32; $size];
-                $tr_fn(&mut col_out, &col_in);
-                let shift = 7u32;
-                let add = 1i32 << (shift - 1);
+                if (nz_or[0] | nz_or[1] | nz_or[2] | nz_or[3]) == 0 {
+                    continue;
+                }
+                for k in 0..4 {
+                    if nz_or[k] != 0 {
+                        max_nz_col = col + k + 1;
+                    }
+                }
+                let mut col_out = [V4::ZERO; $size];
+                $tr_x4(&mut col_out, &col_in);
                 for row in 0..$size {
-                    coeffs[row * $size + col] = clip_i16((col_out[row] + add) >> shift);
+                    let base = row * $size + col;
+                    let v = col_out[row].0;
+                    coeffs[base] = clip_i16((v[0] + 64) >> 7);
+                    coeffs[base + 1] = clip_i16((v[1] + 64) >> 7);
+                    coeffs[base + 2] = clip_i16((v[2] + 64) >> 7);
+                    coeffs[base + 3] = clip_i16((v[3] + 64) >> 7);
                 }
             }
-            // Pass 2: horizontal (each row of the block).
-            for row in 0..$size {
-                let mut row_in = [0i32; $size];
-                for col in 0..$size {
-                    row_in[col] = coeffs[row * $size + col] as i32;
+            if max_nz_col == 0 {
+                return;
+            }
+            // Pass 2: horizontal (4 rows at a time, only loading 0..max_nz_col).
+            let shift = 20u32.saturating_sub(bit_depth);
+            let add = 1i32 << (shift.max(1) - 1);
+            for row in (0..$size).step_by(4) {
+                let mut row_in = [V4::ZERO; $size];
+                let r0 = row * $size;
+                let r1 = (row + 1) * $size;
+                let r2 = (row + 2) * $size;
+                let r3 = (row + 3) * $size;
+                for col in 0..max_nz_col {
+                    row_in[col] = V4([
+                        coeffs[r0 + col] as i32,
+                        coeffs[r1 + col] as i32,
+                        coeffs[r2 + col] as i32,
+                        coeffs[r3 + col] as i32,
+                    ]);
                 }
-                let mut row_out = [0i32; $size];
-                $tr_fn(&mut row_out, &row_in);
-                let shift = 20u32.saturating_sub(bit_depth);
-                let add = 1i32 << (shift.max(1) - 1);
+                let mut row_out = [V4::ZERO; $size];
+                $tr_x4(&mut row_out, &row_in);
                 for col in 0..$size {
-                    coeffs[row * $size + col] = clip_i16((row_out[col] + add) >> shift);
+                    let v = row_out[col].0;
+                    coeffs[r0 + col] = clip_i16((v[0] + add) >> shift);
+                    coeffs[r1 + col] = clip_i16((v[1] + add) >> shift);
+                    coeffs[r2 + col] = clip_i16((v[2] + add) >> shift);
+                    coeffs[r3 + col] = clip_i16((v[3] + add) >> shift);
                 }
             }
         }
     };
 }
 
-impl_idct!(idct_4x4, 4, tr_4);
-impl_idct!(idct_8x8, 8, tr_8);
-impl_idct!(idct_16x16, 16, tr_16);
-impl_idct!(idct_32x32, 32, tr_32);
+impl_idct!(idct_4x4, 4, tr_4_x4);
+impl_idct!(idct_8x8, 8, tr_8_x4);
+impl_idct!(idct_16x16, 16, tr_16_x4);
+impl_idct!(idct_32x32, 32, tr_32_x4);
 
 // ---- DC-only fast path ------------------------------------------------------
 

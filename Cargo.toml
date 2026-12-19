@@ -47,10 +47,11 @@ members = [
   "soundkit-visuals",
   "workers/soundkit-store",
 ]
-exclude = ["vendor/rusty_av1d", "vendor/rusty_h264-decoder", "vendor/rust_h265", "vendor/rawler"]
+exclude = ["vendor/rusty_av1d", "vendor/rusty_h264-decoder", "vendor/rusty_h264-common", "vendor/rust_h265", "vendor/rawler"]
 
 [patch.crates-io]
 rusty_av1d = { path = "vendor/rusty_av1d" }
+rusty_h264-common = { path = "vendor/rusty_h264-common" }
 soundkit-opus = { path = "soundkit-opus" }
 
 [patch."https://github.com/wavey-ai/rust_h265.git"]

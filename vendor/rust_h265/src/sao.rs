@@ -272,7 +272,6 @@ fn sao_edge_filter_offset<P: Pixel>(
     no_cross_bottom: bool,
     bit_depth: u8,
 ) {
-    static EDGE_IDX: [usize; 5] = [1, 2, 0, 3, 4];
     let (a_dx, a_dy, b_dx, b_dy): (i32, i32, i32, i32) = match eo {
         SAO_EO_HORIZ => (-1, 0, 1, 0),
         SAO_EO_VERT => (0, -1, 0, 1),
@@ -308,21 +307,39 @@ fn sao_edge_filter_offset<P: Pixel>(
     } else {
         height
     };
+    if init_x >= end_x || init_y >= end_y {
+        return;
+    }
+    let w = end_x - init_x;
+    let o0 = offset_val[1] as i32;
+    let o1 = offset_val[2] as i32;
+    let o3 = offset_val[3] as i32;
+    let o4 = offset_val[4] as i32;
+    let x_base = x0 + init_x;
+    let ax_base = (x_base as isize + a_dx as isize) as usize;
+    let bx_base = (x_base as isize + b_dx as isize) as usize;
+
     for y in init_y..end_y {
         let cur_y = y0 + y;
         let a_y = (cur_y as i32 + a_dy) as usize;
         let b_y = (cur_y as i32 + b_dy) as usize;
-        let s_cur = &src[cur_y * stride_src..];
-        let s_a = &src[a_y * stride_src..];
-        let s_b = &src[b_y * stride_src..];
-        let d_row = &mut dst[(dst_y0 + y) * stride_dst..];
-        for x in init_x..end_x {
-            let cur_x = x0 + x;
-            let cur = s_cur[cur_x].to_i32();
-            let a = s_a[(cur_x as i32 + a_dx) as usize].to_i32();
-            let b = s_b[(cur_x as i32 + b_dx) as usize].to_i32();
-            let cat = EDGE_IDX[(2 + cmp(cur, a) + cmp(cur, b)) as usize];
-            d_row[cur_x] = P::from_i32_clamped(cur + offset_val[cat] as i32, bit_depth);
+        let s_cur = &src[cur_y * stride_src + x_base..][..w];
+        let s_a = &src[a_y * stride_src + ax_base..][..w];
+        let s_b = &src[b_y * stride_src + bx_base..][..w];
+        let d_row = &mut dst[(dst_y0 + y) * stride_dst + x_base..][..w];
+        for i in 0..w {
+            let cur = s_cur[i].to_i32();
+            let a = s_a[i].to_i32();
+            let b = s_b[i].to_i32();
+            let c = cmp(cur, a) + cmp(cur, b);
+            let off = if c < 0 {
+                if c == -2 { o0 } else { o1 }
+            } else if c > 0 {
+                if c == 2 { o4 } else { o3 }
+            } else {
+                0
+            };
+            d_row[i] = P::from_i32_clamped(cur + off, bit_depth);
         }
     }
 }

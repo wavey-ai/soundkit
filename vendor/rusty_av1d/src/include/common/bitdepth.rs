@@ -26,12 +26,14 @@ impl<T, U> ToPrimitive<U> for T
 where
     U: FromPrimitive<T>,
 {
+    #[inline(always)]
     fn to_prim(self) -> U {
         FromPrimitive::from_prim(self)
     }
 }
 
 impl<U> AsPrimitive for U {
+    #[inline(always)]
     fn as_<T>(self) -> T
     where
         Self: ToPrimitive<T>,
@@ -43,6 +45,7 @@ impl<U> AsPrimitive for U {
 macro_rules! impl_FromPrimitive {
     ($T:ty => $U:ty) => {
         impl FromPrimitive<$T> for $U {
+            #[inline(always)]
             fn from_prim(t: $T) -> $U {
                 t as $U
             }

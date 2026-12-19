@@ -158,24 +158,83 @@ pub fn constrain(diff: c_int, threshold: c_int, shift: c_int) -> c_int {
 
 const TMP_STRIDE: usize = 12;
 
+/// Padding sentinel chosen so `p.wrapping_sub(px)` never overflows `i16` for any
+/// valid 8/10/12-bit pixel (`0..=4095`): `-24576 - 4095 = -28671 > i16::MIN`,
+/// its unsigned value `0xA000 = 40960` is ignored by `u16::min`, its signed value
+/// `-24576` is ignored by `i16::max`, and `|-24576 - px| >> shift >= 24 * 2^k > strength`
+/// so CDEF `constrain` always evaluates to exactly `0` with zero branches.
+const CDEF_PAD: i16 = -24576;
+
 #[inline]
 pub fn fill(tmp: &mut [i16], w: usize, h: usize) {
-    // Use a value that's a large positive number when interpreted as unsigned,
-    // and a large negative number when interpreted as signed.
     for y in 0..h {
-        tmp[y * TMP_STRIDE..][..w].fill(i16::MIN);
+        tmp[y * TMP_STRIDE..][..w].fill(CDEF_PAD);
     }
 }
 
-#[expect(clippy::eq_op, reason = "easier to reason about")]
-fn padding<BD: BitDepth>(
+#[inline(always)]
+fn padding_all<BD: BitDepth, const W: usize, const H: usize>(
     tmp: &mut [i16; TMP_STRIDE * TMP_STRIDE],
     src: Rav1dPictureDataComponentOffset,
     left: &[LeftPixelRow2px<BD::Pixel>; 8],
     top: CdefTop,
     bottom: CdefBottom,
-    w: usize,
-    h: usize,
+) {
+    let top = top - 2_usize;
+    let bottom = bottom - 2_usize;
+    let stride = src.pixel_stride::<BD>();
+
+    for i in 0..2usize {
+        let t = top + i as isize * stride;
+        let t = &*t.data.slice_as::<_, BD::Pixel>((t.offset.., ..W + 4));
+        let row = &mut tmp[i * TMP_STRIDE..][..W + 4];
+        for x in 0..W + 4 {
+            row[x] = t[x].as_::<i16>();
+        }
+    }
+    for y in 0..H {
+        let row = &mut tmp[(y + 2) * TMP_STRIDE..][..W + 4];
+        row[0] = left[y][0].as_::<i16>();
+        row[1] = left[y][1].as_::<i16>();
+        let s = src + (y as isize * stride);
+        let s = &*s.slice::<BD>(W + 2);
+        for x in 0..W + 2 {
+            row[x + 2] = s[x].as_::<i16>();
+        }
+    }
+    match bottom.data {
+        PicOrBuf::Pic(pic) => {
+            for i in 0..2usize {
+                let b = bottom + i as isize * stride;
+                let b = &*pic.slice::<BD, _>((b.offset.., ..W + 4));
+                let row = &mut tmp[(H + 2 + i) * TMP_STRIDE..][..W + 4];
+                for x in 0..W + 4 {
+                    row[x] = b[x].as_::<i16>();
+                }
+            }
+        }
+        PicOrBuf::Buf(buf) => {
+            for i in 0..2usize {
+                let b = bottom + i as isize * stride;
+                let b = &*buf.slice_as::<_, BD::Pixel>((b.offset.., ..W + 4));
+                let row = &mut tmp[(H + 2 + i) * TMP_STRIDE..][..W + 4];
+                for x in 0..W + 4 {
+                    row[x] = b[x].as_::<i16>();
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::eq_op, reason = "easier to reason about")]
+fn padding_edges<BD: BitDepth, const W: usize, const H: usize>(
+    tmp: &mut [i16; TMP_STRIDE * TMP_STRIDE],
+    src: Rav1dPictureDataComponentOffset,
+    left: &[LeftPixelRow2px<BD::Pixel>; 8],
+    top: CdefTop,
+    bottom: CdefBottom,
     edges: CdefEdgeFlags,
 ) {
     let top = top - 2_usize;
@@ -184,15 +243,15 @@ fn padding<BD: BitDepth>(
 
     // Fill extended input buffer.
     let mut x_start = 2 - 2;
-    let mut x_end = w + 2 + 2;
+    let mut x_end = W + 2 + 2;
     let mut y_start = 2 - 2;
-    let mut y_end = h + 2 + 2;
+    let mut y_end = H + 2 + 2;
     if !edges.contains(CdefEdgeFlags::HAVE_TOP) {
-        fill(tmp, w + 4, 2);
+        fill(tmp, W + 4, 2);
         y_start += 2;
     }
     if !edges.contains(CdefEdgeFlags::HAVE_BOTTOM) {
-        fill(&mut tmp[(h + 2) * TMP_STRIDE..], w + 4, 2);
+        fill(&mut tmp[(H + 2) * TMP_STRIDE..], W + 4, 2);
         y_end -= 2;
     }
     if !edges.contains(CdefEdgeFlags::HAVE_LEFT) {
@@ -200,7 +259,7 @@ fn padding<BD: BitDepth>(
         x_start += 2;
     }
     if !edges.contains(CdefEdgeFlags::HAVE_RIGHT) {
-        fill(&mut tmp[y_start * TMP_STRIDE + w + 2..], 2, y_end - y_start);
+        fill(&mut tmp[y_start * TMP_STRIDE + W + 2..], 2, y_end - y_start);
         x_end -= 2;
     }
 
@@ -211,12 +270,12 @@ fn padding<BD: BitDepth>(
             tmp[x + y * TMP_STRIDE] = top[x].as_::<i16>();
         }
     }
-    for y in 0..h {
+    for y in 0..H {
         for x in x_start..2 {
             tmp[x + (y + 2) * TMP_STRIDE] = left[y][x].as_::<i16>();
         }
     }
-    for y in 0..h {
+    for y in 0..H {
         let tmp = &mut tmp[(y + 2) * TMP_STRIDE..];
         let src = src + (y as isize * stride);
         let src = &*src.slice::<BD>(x_end - 2);
@@ -224,11 +283,9 @@ fn padding<BD: BitDepth>(
             tmp[x] = src[x - 2].as_::<i16>();
         }
     }
-    for (i, y) in (h + 2..y_end).enumerate() {
+    for (i, y) in (H + 2..y_end).enumerate() {
         let tmp = &mut tmp[y * TMP_STRIDE..];
         let bottom = bottom + i as isize * stride;
-        // This is a fallback `fn`, so perf is not as important here, so an extra branch
-        // here should be okay.
         let bottom = match bottom.data {
             PicOrBuf::Pic(pic) => &*pic.slice::<BD, _>((bottom.offset.., ..x_end)),
             PicOrBuf::Buf(buf) => &*buf.slice_as((bottom.offset.., ..x_end)),
@@ -240,14 +297,68 @@ fn padding<BD: BitDepth>(
 }
 
 #[inline(always)]
-fn constrain_fast(diff: c_int, threshold: c_int, shift: c_int) -> c_int {
-    let adiff = diff.abs();
-    let mag = adiff.min((threshold - (adiff >> shift)).max(0));
-    if diff < 0 {
-        -mag
-    } else {
-        mag
+fn cdef_pair_acc<const W: usize>(
+    px: &[i16; W],
+    pa: &[i16; W],
+    pb: &[i16; W],
+    threshold: i16,
+    shift: u32,
+    weight: i16,
+    sum: &mut [i16; W],
+    vmin: &mut [u16; W],
+    vmax: &mut [i16; W],
+) {
+    let sh = shift & 15;
+    for i in 0..W {
+        let da = pa[i].wrapping_sub(px[i]);
+        let ada = da.wrapping_abs();
+        let ma = ada.min(threshold.wrapping_sub(ada >> sh).max(0));
+        let sa = da >> 15;
+        let ca = (ma ^ sa).wrapping_sub(sa);
+
+        let db = pb[i].wrapping_sub(px[i]);
+        let adb = db.wrapping_abs();
+        let mb = adb.min(threshold.wrapping_sub(adb >> sh).max(0));
+        let sb = db >> 15;
+        let cb = (mb ^ sb).wrapping_sub(sb);
+
+        sum[i] = sum[i].wrapping_add(ca.wrapping_add(cb).wrapping_mul(weight));
+        vmin[i] = vmin[i].min(pa[i] as u16).min(pb[i] as u16);
+        vmax[i] = vmax[i].max(pa[i]).max(pb[i]);
     }
+}
+
+#[inline(always)]
+fn cdef_pair_sum_only<const W: usize>(
+    px: &[i16; W],
+    pa: &[i16; W],
+    pb: &[i16; W],
+    threshold: i16,
+    shift: u32,
+    weight: i16,
+    sum: &mut [i16; W],
+) {
+    let sh = shift & 15;
+    for i in 0..W {
+        let da = pa[i].wrapping_sub(px[i]);
+        let ada = da.wrapping_abs();
+        let ma = ada.min(threshold.wrapping_sub(ada >> sh).max(0));
+        let sa = da >> 15;
+        let ca = (ma ^ sa).wrapping_sub(sa);
+
+        let db = pb[i].wrapping_sub(px[i]);
+        let adb = db.wrapping_abs();
+        let mb = adb.min(threshold.wrapping_sub(adb >> sh).max(0));
+        let sb = db >> 15;
+        let cb = (mb ^ sb).wrapping_sub(sb);
+
+        sum[i] = sum[i].wrapping_add(ca.wrapping_add(cb).wrapping_mul(weight));
+    }
+}
+
+#[inline(always)]
+fn cdef_slice<const W: usize>(tmp: &[i16; TMP_STRIDE * TMP_STRIDE], off: usize) -> &[i16; W] {
+    tmp[off..off + W].try_into().unwrap()
 }
 
 #[inline(never)]
@@ -266,165 +377,216 @@ fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
     let dir = dir as usize;
     let mut tmp = [0i16; TMP_STRIDE * TMP_STRIDE];
 
-    padding::<BD>(&mut tmp, dst, left, top, bottom, W, H, edges);
+    if edges.is_all() {
+        padding_all::<BD, W, H>(&mut tmp, dst, left, top, bottom);
+    } else {
+        padding_edges::<BD, W, H>(&mut tmp, dst, left, top, bottom, edges);
+    }
 
     let tmp_offset = 2 * TMP_STRIDE + 2;
     let dst_stride = dst.pixel_stride::<BD>();
 
     if pri_strength != 0 {
         let bitdepth_min_8 = bd.bitdepth() - 8;
-        let pri_tap0 = 4 - ((pri_strength >> bitdepth_min_8) & 1);
+        let pri_tap0 = (4 - ((pri_strength >> bitdepth_min_8) & 1)) as i16;
         let pri_tap1 = (pri_tap0 & 3) | 2;
-        let pri_shift = cmp::max(0, damping - pri_strength.ilog2() as c_int);
+        let pri_shift = cmp::max(0, damping - pri_strength.ilog2() as c_int).min(15) as u32;
+        let pri_str = pri_strength as i16;
 
         let o1_0 = DAV1D_CDEF_DIRECTIONS[dir + 2][0] as isize;
         let o1_1 = DAV1D_CDEF_DIRECTIONS[dir + 2][1] as isize;
 
         if sec_strength != 0 {
-            let sec_shift = damping - sec_strength.ilog2() as c_int;
+            let sec_shift = cmp::max(0, damping - sec_strength.ilog2() as c_int).min(15) as u32;
+            let sec_str = sec_strength as i16;
             let o2_0 = DAV1D_CDEF_DIRECTIONS[dir + 4][0] as isize;
             let o2_1 = DAV1D_CDEF_DIRECTIONS[dir + 4][1] as isize;
             let o3_0 = DAV1D_CDEF_DIRECTIONS[dir + 0][0] as isize;
             let o3_1 = DAV1D_CDEF_DIRECTIONS[dir + 0][1] as isize;
 
+            // Hoist range proof outside the y loop so LLVM eliminates all 12 per-row bounds checks.
+            assert!(
+                o1_0.abs() <= 26
+                    && o1_1.abs() <= 26
+                    && o2_0.abs() <= 26
+                    && o2_1.abs() <= 26
+                    && o3_0.abs() <= 26
+                    && o3_1.abs() <= 26
+            );
+
             for y in 0..H {
                 let row_base = y * TMP_STRIDE + tmp_offset;
-                let s_p0a = &tmp[row_base.wrapping_add_signed(o1_0)..][..W];
-                let s_p0b = &tmp[row_base.wrapping_add_signed(-o1_0)..][..W];
-                let s_p1a = &tmp[row_base.wrapping_add_signed(o1_1)..][..W];
-                let s_p1b = &tmp[row_base.wrapping_add_signed(-o1_1)..][..W];
+                let px = *cdef_slice::<W>(&tmp, row_base);
+                let mut sum = [0i16; W];
+                let mut vmin = [0u16; W];
+                for i in 0..W {
+                    vmin[i] = px[i] as u16;
+                }
+                let mut vmax = px;
 
-                let s_s0a = &tmp[row_base.wrapping_add_signed(o2_0)..][..W];
-                let s_s0b = &tmp[row_base.wrapping_add_signed(-o2_0)..][..W];
-                let s_s0c = &tmp[row_base.wrapping_add_signed(o3_0)..][..W];
-                let s_s0d = &tmp[row_base.wrapping_add_signed(-o3_0)..][..W];
-
-                let s_s1a = &tmp[row_base.wrapping_add_signed(o2_1)..][..W];
-                let s_s1b = &tmp[row_base.wrapping_add_signed(-o2_1)..][..W];
-                let s_s1c = &tmp[row_base.wrapping_add_signed(o3_1)..][..W];
-                let s_s1d = &tmp[row_base.wrapping_add_signed(-o3_1)..][..W];
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
+                    pri_str,
+                    pri_shift,
+                    pri_tap0,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
+                    pri_str,
+                    pri_shift,
+                    pri_tap1,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
+                    sec_str,
+                    sec_shift,
+                    2,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
+                    sec_str,
+                    sec_shift,
+                    2,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
+                    sec_str,
+                    sec_shift,
+                    1,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
+                cdef_pair_acc(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
+                    sec_str,
+                    sec_shift,
+                    1,
+                    &mut sum,
+                    &mut vmin,
+                    &mut vmax,
+                );
 
                 let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-                let drow = &mut drow[..W];
+                let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
                 for x in 0..W {
-                    let px = drow[x].as_::<c_int>();
-
-                    let p0a = s_p0a[x] as c_int;
-                    let p0b = s_p0b[x] as c_int;
-                    let p1a = s_p1a[x] as c_int;
-                    let p1b = s_p1b[x] as c_int;
-
-                    let s0a = s_s0a[x] as c_int;
-                    let s0b = s_s0b[x] as c_int;
-                    let s0c = s_s0c[x] as c_int;
-                    let s0d = s_s0d[x] as c_int;
-
-                    let s1a = s_s1a[x] as c_int;
-                    let s1b = s_s1b[x] as c_int;
-                    let s1c = s_s1c[x] as c_int;
-                    let s1d = s_s1d[x] as c_int;
-
-                    let mut sum = pri_tap0
-                        * (constrain_fast(p0a - px, pri_strength, pri_shift)
-                            + constrain_fast(p0b - px, pri_strength, pri_shift));
-                    sum += pri_tap1
-                        * (constrain_fast(p1a - px, pri_strength, pri_shift)
-                            + constrain_fast(p1b - px, pri_strength, pri_shift));
-                    sum += 2
-                        * (constrain_fast(s0a - px, sec_strength, sec_shift)
-                            + constrain_fast(s0b - px, sec_strength, sec_shift)
-                            + constrain_fast(s0c - px, sec_strength, sec_shift)
-                            + constrain_fast(s0d - px, sec_strength, sec_shift));
-                    sum += constrain_fast(s1a - px, sec_strength, sec_shift)
-                        + constrain_fast(s1b - px, sec_strength, sec_shift)
-                        + constrain_fast(s1c - px, sec_strength, sec_shift)
-                        + constrain_fast(s1d - px, sec_strength, sec_shift);
-
-                    let min = (px as c_uint)
-                        .min(p0a as c_uint)
-                        .min(p0b as c_uint)
-                        .min(p1a as c_uint)
-                        .min(p1b as c_uint)
-                        .min(s0a as c_uint)
-                        .min(s0b as c_uint)
-                        .min(s0c as c_uint)
-                        .min(s0d as c_uint)
-                        .min(s1a as c_uint)
-                        .min(s1b as c_uint)
-                        .min(s1c as c_uint)
-                        .min(s1d as c_uint) as c_int;
-                    let max = px
-                        .max(p0a)
-                        .max(p0b)
-                        .max(p1a)
-                        .max(p1b)
-                        .max(s0a)
-                        .max(s0b)
-                        .max(s0c)
-                        .max(s0d)
-                        .max(s1a)
-                        .max(s1b)
-                        .max(s1c)
-                        .max(s1d);
-
-                    drow[x] = iclip(px + ((sum - (sum < 0) as c_int + 8) >> 4), min, max)
-                        .as_::<BD::Pixel>();
+                    let s = sum[x];
+                    let adj = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                    drow[x] = (adj.clamp(vmin[x] as i16, vmax[x]) as u16).as_::<BD::Pixel>();
                 }
             }
         } else {
+            assert!(o1_0.abs() <= 26 && o1_1.abs() <= 26);
             for y in 0..H {
                 let row_base = y * TMP_STRIDE + tmp_offset;
-                let s_p0a = &tmp[row_base.wrapping_add_signed(o1_0)..][..W];
-                let s_p0b = &tmp[row_base.wrapping_add_signed(-o1_0)..][..W];
-                let s_p1a = &tmp[row_base.wrapping_add_signed(o1_1)..][..W];
-                let s_p1b = &tmp[row_base.wrapping_add_signed(-o1_1)..][..W];
-
+                let px = *cdef_slice::<W>(&tmp, row_base);
+                let mut sum = [0i16; W];
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
+                    pri_str,
+                    pri_shift,
+                    pri_tap0,
+                    &mut sum,
+                );
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
+                    pri_str,
+                    pri_shift,
+                    pri_tap1,
+                    &mut sum,
+                );
                 let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-                let drow = &mut drow[..W];
+                let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
                 for x in 0..W {
-                    let px = drow[x].as_::<c_int>();
-                    let sum = pri_tap0
-                        * (constrain_fast(s_p0a[x] as c_int - px, pri_strength, pri_shift)
-                            + constrain_fast(s_p0b[x] as c_int - px, pri_strength, pri_shift))
-                        + pri_tap1
-                            * (constrain_fast(s_p1a[x] as c_int - px, pri_strength, pri_shift)
-                                + constrain_fast(s_p1b[x] as c_int - px, pri_strength, pri_shift));
-                    drow[x] = (px + ((sum - (sum < 0) as c_int + 8) >> 4)).as_::<BD::Pixel>();
+                    let s = sum[x];
+                    let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                    drow[x] = (out as u16).as_::<BD::Pixel>();
                 }
             }
         }
     } else {
-        let sec_shift = damping - sec_strength.ilog2() as c_int;
+        let sec_shift = cmp::max(0, damping - sec_strength.ilog2() as c_int).min(15) as u32;
+        let sec_str = sec_strength as i16;
         let o2_0 = DAV1D_CDEF_DIRECTIONS[dir + 4][0] as isize;
         let o2_1 = DAV1D_CDEF_DIRECTIONS[dir + 4][1] as isize;
         let o3_0 = DAV1D_CDEF_DIRECTIONS[dir + 0][0] as isize;
         let o3_1 = DAV1D_CDEF_DIRECTIONS[dir + 0][1] as isize;
+        assert!(o2_0.abs() <= 26 && o2_1.abs() <= 26 && o3_0.abs() <= 26 && o3_1.abs() <= 26);
 
         for y in 0..H {
             let row_base = y * TMP_STRIDE + tmp_offset;
-            let s_s0a = &tmp[row_base.wrapping_add_signed(o2_0)..][..W];
-            let s_s0b = &tmp[row_base.wrapping_add_signed(-o2_0)..][..W];
-            let s_s0c = &tmp[row_base.wrapping_add_signed(o3_0)..][..W];
-            let s_s0d = &tmp[row_base.wrapping_add_signed(-o3_0)..][..W];
-            let s_s1a = &tmp[row_base.wrapping_add_signed(o2_1)..][..W];
-            let s_s1b = &tmp[row_base.wrapping_add_signed(-o2_1)..][..W];
-            let s_s1c = &tmp[row_base.wrapping_add_signed(o3_1)..][..W];
-            let s_s1d = &tmp[row_base.wrapping_add_signed(-o3_1)..][..W];
-
+            let px = *cdef_slice::<W>(&tmp, row_base);
+            let mut sum = [0i16; W];
+            cdef_pair_sum_only(
+                &px,
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
+                sec_str,
+                sec_shift,
+                2,
+                &mut sum,
+            );
+            cdef_pair_sum_only(
+                &px,
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
+                sec_str,
+                sec_shift,
+                2,
+                &mut sum,
+            );
+            cdef_pair_sum_only(
+                &px,
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
+                sec_str,
+                sec_shift,
+                1,
+                &mut sum,
+            );
+            cdef_pair_sum_only(
+                &px,
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
+                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
+                sec_str,
+                sec_shift,
+                1,
+                &mut sum,
+            );
             let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-            let drow = &mut drow[..W];
+            let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
             for x in 0..W {
-                let px = drow[x].as_::<c_int>();
-                let sum = 2
-                    * (constrain_fast(s_s0a[x] as c_int - px, sec_strength, sec_shift)
-                        + constrain_fast(s_s0b[x] as c_int - px, sec_strength, sec_shift)
-                        + constrain_fast(s_s0c[x] as c_int - px, sec_strength, sec_shift)
-                        + constrain_fast(s_s0d[x] as c_int - px, sec_strength, sec_shift))
-                    + constrain_fast(s_s1a[x] as c_int - px, sec_strength, sec_shift)
-                    + constrain_fast(s_s1b[x] as c_int - px, sec_strength, sec_shift)
-                    + constrain_fast(s_s1c[x] as c_int - px, sec_strength, sec_shift)
-                    + constrain_fast(s_s1d[x] as c_int - px, sec_strength, sec_shift);
-                drow[x] = (px + ((sum - (sum < 0) as c_int + 8) >> 4)).as_::<BD::Pixel>();
+                let s = sum[x];
+                let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                drow[x] = (out as u16).as_::<BD::Pixel>();
             }
         }
     }
@@ -500,32 +662,61 @@ fn cdef_find_dir_rust<BD: BitDepth>(
     bd: BD,
 ) -> c_int {
     let bitdepth_min_8 = bd.bitdepth() - 8;
-    let mut partial_sum_hv = [[0; 8]; 2];
-    let mut partial_sum_diag = [[0; 15]; 2];
-    let mut partial_sum_alt = [[0; 11]; 4];
+    let stride = img.pixel_stride::<BD>();
+    let mut partial_sum_hv = [[0i16; 8]; 2];
+    let mut partial_sum_diag = [[0i16; 16]; 2];
+    let mut partial_sum_alt = [[0i16; 12]; 4];
 
-    let (w, h) = (8, 8);
-    for y in 0..h {
-        let img = img + (y as isize * img.pixel_stride::<BD>());
-        let img = &*img.slice::<BD>(w);
-        for x in 0..w {
-            let px = (img[x].as_::<c_int>() >> bitdepth_min_8) - 128;
+    for y in 0..8usize {
+        let row_slice = &*(img + (y as isize * stride)).slice::<BD>(8);
+        let row_src: &[BD::Pixel; 8] = (&row_slice[..8]).try_into().unwrap();
+        let mut row = [0i16; 8];
+        for x in 0..8 {
+            row[x] = ((row_src[x].as_::<c_int>() >> bitdepth_min_8) - 128) as i16;
+        }
 
-            partial_sum_diag[0][y + x] += px;
-            partial_sum_alt[0][y + (x >> 1)] += px;
-            partial_sum_hv[0][y] += px;
-            partial_sum_alt[1][3 + y - (x >> 1)] += px;
-            partial_sum_diag[1][7 + y - x] += px;
-            partial_sum_alt[2][3 - (y >> 1) + x] += px;
-            partial_sum_hv[1][x] += px;
-            partial_sum_alt[3][(y >> 1) + x] += px;
+        let mut hsum = 0i16;
+        for x in 0..8 {
+            hsum += row[x];
+            partial_sum_hv[1][x] += row[x];
+        }
+        partial_sum_hv[0][y] = hsum;
+
+        let [d0_arr, d1_arr] = &mut partial_sum_diag;
+        let d0: &mut [i16; 8] = (&mut d0_arr[y..y + 8]).try_into().unwrap();
+        let d1: &mut [i16; 8] = (&mut d1_arr[y..y + 8]).try_into().unwrap();
+        let [a0_arr, a1_arr, a2_arr, a3_arr] = &mut partial_sum_alt;
+        let a2_base = 3 - (y >> 1);
+        let a2: &mut [i16; 8] = (&mut a2_arr[a2_base..a2_base + 8]).try_into().unwrap();
+        let a3_base = y >> 1;
+        let a3: &mut [i16; 8] = (&mut a3_arr[a3_base..a3_base + 8]).try_into().unwrap();
+        for x in 0..8 {
+            d0[x] += row[x];
+            d1[x] += row[7 - x];
+            a2[x] += row[x];
+            a3[x] += row[x];
+        }
+
+        let p = [
+            row[0] + row[1],
+            row[2] + row[3],
+            row[4] + row[5],
+            row[6] + row[7],
+        ];
+        let a0: &mut [i16; 4] = (&mut a0_arr[y..y + 4]).try_into().unwrap();
+        let a1: &mut [i16; 4] = (&mut a1_arr[y..y + 4]).try_into().unwrap();
+        for k in 0..4 {
+            a0[k] += p[k];
+            a1[k] += p[3 - k];
         }
     }
 
-    let mut cost = [0; 8];
+    let mut cost = [0u32; 8];
     for n in 0..8 {
-        cost[2] += (partial_sum_hv[0][n] * partial_sum_hv[0][n]) as c_uint;
-        cost[6] += (partial_sum_hv[1][n] * partial_sum_hv[1][n]) as c_uint;
+        let v0 = partial_sum_hv[0][n] as c_int;
+        let v1 = partial_sum_hv[1][n] as c_int;
+        cost[2] += (v0 * v0) as c_uint;
+        cost[6] += (v1 * v1) as c_uint;
     }
     cost[2] *= 105;
     cost[6] *= 105;
@@ -533,33 +724,36 @@ fn cdef_find_dir_rust<BD: BitDepth>(
     static DIV_TABLE: [u16; 7] = [840, 420, 280, 210, 168, 140, 120];
     for n in 0..7 {
         let d = DIV_TABLE[n] as c_int;
-        cost[0] += ((partial_sum_diag[0][n] * partial_sum_diag[0][n]
-            + partial_sum_diag[0][14 - n] * partial_sum_diag[0][14 - n])
-            * d) as c_uint;
-        cost[4] += ((partial_sum_diag[1][n] * partial_sum_diag[1][n]
-            + partial_sum_diag[1][14 - n] * partial_sum_diag[1][14 - n])
-            * d) as c_uint;
+        let d0a = partial_sum_diag[0][n] as c_int;
+        let d0b = partial_sum_diag[0][14 - n] as c_int;
+        cost[0] += ((d0a * d0a + d0b * d0b) * d) as c_uint;
+        let d1a = partial_sum_diag[1][n] as c_int;
+        let d1b = partial_sum_diag[1][14 - n] as c_int;
+        cost[4] += ((d1a * d1a + d1b * d1b) * d) as c_uint;
     }
-    cost[0] += (partial_sum_diag[0][7] * partial_sum_diag[0][7] * 105) as c_uint;
-    cost[4] += (partial_sum_diag[1][7] * partial_sum_diag[1][7] * 105) as c_uint;
+    let d0_mid = partial_sum_diag[0][7] as c_int;
+    let d1_mid = partial_sum_diag[1][7] as c_int;
+    cost[0] += (d0_mid * d0_mid * 105) as c_uint;
+    cost[4] += (d1_mid * d1_mid * 105) as c_uint;
 
     for n in 0..4 {
         let cost_ptr = &mut cost[n * 2 + 1];
         for m in 0..5 {
-            *cost_ptr += (partial_sum_alt[n][3 + m] * partial_sum_alt[n][3 + m]) as c_uint;
+            let v = partial_sum_alt[n][3 + m] as c_int;
+            *cost_ptr += (v * v) as c_uint;
         }
         *cost_ptr *= 105;
         for m in 0..3 {
             let d = DIV_TABLE[2 * m + 1] as c_int;
-            *cost_ptr += ((partial_sum_alt[n][m] * partial_sum_alt[n][m]
-                + partial_sum_alt[n][10 - m] * partial_sum_alt[n][10 - m])
-                * d) as c_uint;
+            let va = partial_sum_alt[n][m] as c_int;
+            let vb = partial_sum_alt[n][10 - m] as c_int;
+            *cost_ptr += ((va * va + vb * vb) * d) as c_uint;
         }
     }
 
     let mut best_dir = 0;
     let mut best_cost = cost[0];
-    for n in 0..8 {
+    for n in 1..8 {
         if cost[n] > best_cost {
             best_cost = cost[n];
             best_dir = n;

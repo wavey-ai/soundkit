@@ -20,6 +20,10 @@ use crate::include::dav1d::picture::{
 };
 #[cfg(not(all(feature = "asm", target_feature = "neon")))]
 use crate::itx_1d::rav1d_inv_wht4_1d_c;
+use crate::itx_1d::x4::{
+    inv_dct16_x4, inv_dct32_x4, inv_dct4_x4, inv_dct64_x4, inv_dct8_x4, inv_identity16_x4,
+    inv_identity32_x4, inv_identity4_x4, inv_identity8_x4, V4,
+};
 use crate::itx_1d::{
     rav1d_inv_adst16_1d_c, rav1d_inv_adst4_1d_c, rav1d_inv_adst8_1d_c, rav1d_inv_dct16_1d_c,
     rav1d_inv_dct32_1d_c, rav1d_inv_dct4_1d_c, rav1d_inv_dct64_1d_c, rav1d_inv_dct8_1d_c,
@@ -36,6 +40,335 @@ use crate::strided::Strided as _;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
 pub type Itx1dFn = fn(c: &mut [i32], stride: NonZeroUsize, min: i32, max: i32);
+pub type Itx1dX4Fn = fn(c: &mut [V4], nz: usize, min: i32, max: i32);
+
+#[inline(always)]
+fn inv_txfm_add_x4_buf<BD: BitDepth>(
+    dst: Rav1dPictureDataComponentOffset,
+    coeff: &mut [BD::Coef],
+    eob: i32,
+    tmp: &mut [i32],
+    w: usize,
+    h: usize,
+    shift: u8,
+    first_x4: Itx1dX4Fn,
+    second_x4: Itx1dX4Fn,
+    first_is_dct: bool,
+    second_is_dct: bool,
+    bd: BD,
+) {
+    let bitdepth_max = bd.bitdepth_max().as_::<i32>();
+    let is_rect2 = w * 2 == h || h * 2 == w;
+    let rnd = (1 << shift) >> 1;
+    let sh = cmp::min(h, 32);
+    let sw = cmp::min(w, 32);
+    let coeff = &mut coeff[..sh * sw];
+
+    // For 2D DCT (`DCT_DCT`), AV1 uses anti-diagonal scan (`x + y = d`), so small `eob`
+    // mathematically bounds all non-zero coefficients to an upper-left sub-square:
+    // eob < 10 => x+y <= 3 (4x4), eob < 36 => x+y <= 7 (8x8), eob < 136 => x+y <= 15 (16x16).
+    let (eff_w, eff_h) = if first_is_dct && second_is_dct {
+        let min_dim = cmp::min(sw, sh);
+        if eob < 10 {
+            (4, 4)
+        } else if eob < 36 && min_dim >= 8 {
+            (8, 8)
+        } else if eob < 136 && min_dim >= 16 {
+            (16, 16)
+        } else {
+            (sw, sh)
+        }
+    } else {
+        (sw, sh)
+    };
+
+    let (row_clip_min, col_clip_min) = if BD::BITDEPTH == 8 {
+        (i16::MIN as i32, i16::MIN as i32)
+    } else {
+        ((!bitdepth_max) << 7, (!bitdepth_max) << 5)
+    };
+    let row_clip_max = !row_clip_min;
+    let col_clip_max = !col_clip_min;
+
+    // Pass 1 (horizontal): `coeff` is column-major (stride `sh`), so 4 rows `y..y+4`
+    // are contiguous in memory — zero transpose needed. Skip all-zero 4-row strips and
+    // fast-path DC-only rows.
+    let mut row_buf = [V4::ZERO; 64];
+    let mut max_nz_y = 0usize;
+    for y in (0..eff_h).step_by(4) {
+        let mut last_nz_x = 0usize;
+        let mut row_nz_or = [0i32; 4];
+        if is_rect2 {
+            for x in 0..eff_w {
+                let base = x * sh + y;
+                let a0 = coeff[base].as_::<i32>();
+                let a1 = coeff[base + 1].as_::<i32>();
+                let a2 = coeff[base + 2].as_::<i32>();
+                let a3 = coeff[base + 3].as_::<i32>();
+                if (a0 | a1 | a2 | a3) != 0 {
+                    last_nz_x = x + 1;
+                    row_nz_or[0] |= a0;
+                    row_nz_or[1] |= a1;
+                    row_nz_or[2] |= a2;
+                    row_nz_or[3] |= a3;
+                }
+                let v = V4([a0, a1, a2, a3]);
+                row_buf[x] = v.muls(181).addc(128).shr(8);
+            }
+        } else {
+            for x in 0..eff_w {
+                let base = x * sh + y;
+                let a0 = coeff[base].as_::<i32>();
+                let a1 = coeff[base + 1].as_::<i32>();
+                let a2 = coeff[base + 2].as_::<i32>();
+                let a3 = coeff[base + 3].as_::<i32>();
+                if (a0 | a1 | a2 | a3) != 0 {
+                    last_nz_x = x + 1;
+                    row_nz_or[0] |= a0;
+                    row_nz_or[1] |= a1;
+                    row_nz_or[2] |= a2;
+                    row_nz_or[3] |= a3;
+                }
+                row_buf[x] = V4([a0, a1, a2, a3]);
+            }
+        }
+
+        if last_nz_x == 0 {
+            tmp[y * w..(y + 4) * w].fill(0);
+            continue;
+        }
+        for r in 0..4 {
+            if row_nz_or[r] != 0 {
+                max_nz_y = y + r + 1;
+            }
+        }
+
+        let r0 = y * w;
+        let r1 = (y + 1) * w;
+        let r2 = (y + 2) * w;
+        let r3 = (y + 3) * w;
+        if last_nz_x == 1 && first_is_dct {
+            let v = row_buf[0]
+                .muls(181)
+                .addc(128)
+                .shr(8)
+                .clip(row_clip_min, row_clip_max)
+                .addc(rnd)
+                .shr(shift as u32)
+                .clip(col_clip_min, col_clip_max)
+                .0;
+            tmp[r0..r0 + w].fill(v[0]);
+            tmp[r1..r1 + w].fill(v[1]);
+            tmp[r2..r2 + w].fill(v[2]);
+            tmp[r3..r3 + w].fill(v[3]);
+        } else {
+            let zero_end = if first_is_dct {
+                last_nz_x.next_power_of_two().max(4).min(32).min(w)
+            } else {
+                w
+            };
+            if eff_w < zero_end {
+                for slot in &mut row_buf[eff_w..zero_end] {
+                    *slot = V4::ZERO;
+                }
+            }
+            first_x4(&mut row_buf[..w], last_nz_x, row_clip_min, row_clip_max);
+            for x in 0..w {
+                let v = row_buf[x]
+                    .addc(rnd)
+                    .shr(shift as u32)
+                    .clip(col_clip_min, col_clip_max)
+                    .0;
+                tmp[r0 + x] = v[0];
+                tmp[r1 + x] = v[1];
+                tmp[r2 + x] = v[2];
+                tmp[r3 + x] = v[3];
+            }
+        }
+    }
+
+    if eff_w == sw && eff_h == sh {
+        coeff.fill(0.into());
+    } else {
+        for x in 0..eff_w {
+            coeff[x * sh..x * sh + eff_h].fill(0.into());
+        }
+    }
+
+    if max_nz_y == 0 {
+        return;
+    }
+
+    let dstride = dst.pixel_stride::<BD>();
+    if max_nz_y == 1 && second_is_dct {
+        // Every column has only row 0 non-zero: 1D vertical DCT is a single splat!
+        let mut deltas = [0i32; 64];
+        for x in 0..w {
+            let v = iclip((tmp[x] * 181 + 128) >> 8, col_clip_min, col_clip_max);
+            deltas[x] = (v + 8) >> 4;
+        }
+        for y in 0..h {
+            let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
+            let drow = &mut drow[..w];
+            for x in 0..w {
+                drow[x] = (drow[x].as_::<i32>() + deltas[x])
+                    .clamp(0, bitdepth_max)
+                    .as_::<BD::Pixel>();
+            }
+        }
+        return;
+    }
+
+    // Pass 2 (vertical): `tmp` is row-major (stride `w`), so 4 columns `x..x+4`
+    // are contiguous in memory — zero transpose needed.
+    let col_zero_end = if second_is_dct {
+        max_nz_y.next_power_of_two().max(4).min(32).min(h)
+    } else {
+        h
+    };
+    let mut col_buf = [V4::ZERO; 64];
+    for x in (0..w).step_by(4) {
+        for y in 0..max_nz_y {
+            let base = y * w + x;
+            col_buf[y] = V4([tmp[base], tmp[base + 1], tmp[base + 2], tmp[base + 3]]);
+        }
+        for slot in &mut col_buf[max_nz_y..col_zero_end] {
+            *slot = V4::ZERO;
+        }
+        second_x4(&mut col_buf[..h], max_nz_y, col_clip_min, col_clip_max);
+        for y in 0..h {
+            let base = y * w + x;
+            let v = col_buf[y].0;
+            tmp[base] = v[0];
+            tmp[base + 1] = v[1];
+            tmp[base + 2] = v[2];
+            tmp[base + 3] = v[3];
+        }
+    }
+
+    for y in 0..h {
+        let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
+        let drow = &mut drow[..w];
+        let trow = &tmp[y * w..][..w];
+        for x in 0..w {
+            drow[x] = (drow[x].as_::<i32>() + ((trow[x] + 8) >> 4))
+                .clamp(0, bitdepth_max)
+                .as_::<BD::Pixel>();
+        }
+    }
+}
+
+#[inline(never)]
+fn inv_txfm_add_x4<BD: BitDepth>(
+    dst: Rav1dPictureDataComponentOffset,
+    coeff: &mut [BD::Coef],
+    eob: i32,
+    w: usize,
+    h: usize,
+    shift: u8,
+    first_x4: Itx1dX4Fn,
+    second_x4: Itx1dX4Fn,
+    first_is_dct: bool,
+    second_is_dct: bool,
+    has_dc_only: bool,
+    bd: BD,
+) {
+    assert!(w >= 4 && w <= 64);
+    assert!(h >= 4 && h <= 64);
+    assert!(eob >= 0);
+
+    if eob < has_dc_only as i32 {
+        let bitdepth_max = bd.bitdepth_max().as_::<i32>();
+        let is_rect2 = w * 2 == h || h * 2 == w;
+        let rnd = (1 << shift) >> 1;
+        let mut dc = coeff[0].as_::<i32>();
+        coeff[0] = 0.as_();
+        if is_rect2 {
+            dc = dc * 181 + 128 >> 8;
+        }
+        dc = dc * 181 + 128 >> 8;
+        dc = dc + rnd >> shift;
+        dc = dc * 181 + 128 + 2048 >> 12;
+        let dstride = dst.pixel_stride::<BD>();
+        for y in 0..h {
+            let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
+            let drow = &mut drow[..w];
+            for x in 0..w {
+                drow[x] = (drow[x].as_::<i32>() + dc)
+                    .clamp(0, bitdepth_max)
+                    .as_::<BD::Pixel>();
+            }
+        }
+        return;
+    }
+
+    let area = w * h;
+    if area <= 64 {
+        let mut tmp = [0i32; 64];
+        inv_txfm_add_x4_buf(
+            dst,
+            coeff,
+            eob,
+            &mut tmp[..area],
+            w,
+            h,
+            shift,
+            first_x4,
+            second_x4,
+            first_is_dct,
+            second_is_dct,
+            bd,
+        );
+    } else if area <= 256 {
+        let mut tmp = [0i32; 256];
+        inv_txfm_add_x4_buf(
+            dst,
+            coeff,
+            eob,
+            &mut tmp[..area],
+            w,
+            h,
+            shift,
+            first_x4,
+            second_x4,
+            first_is_dct,
+            second_is_dct,
+            bd,
+        );
+    } else if area <= 1024 {
+        let mut tmp = [0i32; 1024];
+        inv_txfm_add_x4_buf(
+            dst,
+            coeff,
+            eob,
+            &mut tmp[..area],
+            w,
+            h,
+            shift,
+            first_x4,
+            second_x4,
+            first_is_dct,
+            second_is_dct,
+            bd,
+        );
+    } else {
+        let mut tmp = [0i32; 4096];
+        inv_txfm_add_x4_buf(
+            dst,
+            coeff,
+            eob,
+            &mut tmp[..area],
+            w,
+            h,
+            shift,
+            first_x4,
+            second_x4,
+            first_is_dct,
+            second_is_dct,
+            bd,
+        );
+    }
+}
 
 #[inline(never)]
 fn inv_txfm_add<BD: BitDepth>(
@@ -164,6 +497,7 @@ fn inv_txfm_add_rust<const W: usize, const H: usize, const TYPE: TxfmType, BD: B
     };
     let has_dc_only = TYPE == DCT_DCT;
 
+    #[derive(Clone, Copy)]
     enum Type {
         Identity,
         Dct,
@@ -195,6 +529,38 @@ fn inv_txfm_add_rust<const W: usize, const H: usize, const TYPE: TxfmType, BD: B
 
         _ => unreachable!(),
     };
+
+    fn resolve_1d_x4(r#type: Type, n: usize) -> Option<Itx1dX4Fn> {
+        match (r#type, n) {
+            (Identity, 4) => Some(inv_identity4_x4),
+            (Identity, 8) => Some(inv_identity8_x4),
+            (Identity, 16) => Some(inv_identity16_x4),
+            (Identity, 32) => Some(inv_identity32_x4),
+            (Dct, 4) => Some(inv_dct4_x4),
+            (Dct, 8) => Some(inv_dct8_x4),
+            (Dct, 16) => Some(inv_dct16_x4),
+            (Dct, 32) => Some(inv_dct32_x4),
+            (Dct, 64) => Some(inv_dct64_x4),
+            _ => None,
+        }
+    }
+
+    if let (Some(first_x4), Some(second_x4)) = (resolve_1d_x4(first, W), resolve_1d_x4(second, H)) {
+        return inv_txfm_add_x4(
+            dst,
+            coeff,
+            eob,
+            W,
+            H,
+            shift,
+            first_x4,
+            second_x4,
+            matches!(first, Dct),
+            matches!(second, Dct),
+            has_dc_only,
+            bd,
+        );
+    }
 
     fn resolve_1d_fn(r#type: Type, n: usize) -> Itx1dFn {
         match (r#type, n) {

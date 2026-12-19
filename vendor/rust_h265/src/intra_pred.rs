@@ -43,8 +43,13 @@ pub struct ReferenceAvailability {
 /// `avail` reflects which directional neighbors have been **decoded already**
 /// (per spec 8.4.4.2.2). For each unavailable group, the substitution rule
 /// fills it from the nearest available sample.
+/// Maximum HEVC reference sample buffer length (`2 * 32 + 1 = 65`).
+pub const MAX_REF_LEN: usize = 65;
+
+/// Stack-allocated zero-allocation version of [`build_reference_samples`].
+/// Populates `top[..2*size+1]` and `left[..2*size+1]` in place.
 #[allow(clippy::too_many_arguments)]
-pub fn build_reference_samples<P: Pixel>(
+pub fn build_reference_samples_into<P: Pixel>(
     plane: &[P],
     stride: usize,
     pic_w: usize,
@@ -54,16 +59,16 @@ pub fn build_reference_samples<P: Pixel>(
     log2_size: u8,
     bit_depth: u8,
     avail: ReferenceAvailability,
-) -> (Vec<P>, Vec<P>) {
+    top_buf: &mut [P; MAX_REF_LEN],
+    left_buf: &mut [P; MAX_REF_LEN],
+) {
     let size = 1usize << log2_size;
     let len = 2 * size + 1;
-    let mut top = vec![P::zero(); len];
-    let mut left = vec![P::zero(); len];
+    let top = &mut top_buf[..len];
+    let left = &mut left_buf[..len];
 
-    // Track per-sample availability so we can substitute the unavailable
-    // ones afterwards. `top_avail[i]` covers `top[i]` (i = 0 is the corner).
-    let mut top_avail = vec![false; len];
-    let mut left_avail = vec![false; len];
+    let mut top_avail = [false; MAX_REF_LEN];
+    let mut left_avail = [false; MAX_REF_LEN];
 
     // Corner (p[-1][-1]).
     if avail.up_left && x0 > 0 && y0 > 0 {
@@ -76,19 +81,19 @@ pub fn build_reference_samples<P: Pixel>(
 
     // Top row (p[0..size-1][-1]).
     if avail.up && y0 > 0 {
-        for i in 0..size {
-            top[1 + i] = plane[(y0 - 1) * stride + (x0 + i)];
-            top_avail[1 + i] = true;
-        }
+        let row = &plane[(y0 - 1) * stride + x0..][..size];
+        top[1..1 + size].copy_from_slice(row);
+        top_avail[1..1 + size].fill(true);
     }
 
     // Top-right extension (p[size..2*size-1][-1]).
     if avail.up_right && y0 > 0 {
         let avail_x = pic_w.saturating_sub(x0 + size);
         let count = avail_x.min(size);
-        for i in 0..count {
-            top[1 + size + i] = plane[(y0 - 1) * stride + (x0 + size + i)];
-            top_avail[1 + size + i] = true;
+        if count > 0 {
+            let row = &plane[(y0 - 1) * stride + x0 + size..][..count];
+            top[1 + size..1 + size + count].copy_from_slice(row);
+            top_avail[1 + size..1 + size + count].fill(true);
         }
     }
 
@@ -96,8 +101,8 @@ pub fn build_reference_samples<P: Pixel>(
     if avail.left && x0 > 0 {
         for i in 0..size {
             left[1 + i] = plane[(y0 + i) * stride + (x0 - 1)];
-            left_avail[1 + i] = true;
         }
+        left_avail[1..1 + size].fill(true);
     }
 
     // Bottom-left extension (p[-1][size..2*size-1]).
@@ -106,63 +111,45 @@ pub fn build_reference_samples<P: Pixel>(
         let count = avail_y.min(size);
         for i in 0..count {
             left[1 + size + i] = plane[(y0 + size + i) * stride + (x0 - 1)];
-            left_avail[1 + size + i] = true;
         }
+        left_avail[1 + size..1 + size + count].fill(true);
     }
 
-    // ---- Substitution per spec 8.4.4.2.2 ----
+    // Fast path: if every sample is already available, skip substitution completely!
+    let all_top = top_avail[..len].iter().all(|&a| a);
+    let all_left = left_avail[..len].iter().all(|&a| a);
+    if all_top && all_left {
+        return;
+    }
+
     // If everything is unavailable, fill with the default value.
-    let any_top_avail = top_avail.iter().any(|&a| a);
-    let any_left_avail = left_avail.iter().any(|&a| a);
+    let any_top_avail = top_avail[..len].iter().any(|&a| a);
+    let any_left_avail = left_avail[..len].iter().any(|&a| a);
     if !any_top_avail && !any_left_avail {
         let fill = P::from_i32_clamped(crate::pixel::default_ref_sample(bit_depth), bit_depth);
-        for v in top.iter_mut() {
-            *v = fill;
-        }
-        for v in left.iter_mut() {
-            *v = fill;
-        }
-        return (top, left);
+        top.fill(fill);
+        left.fill(fill);
+        return;
     }
 
-    // Concatenate top and left into a single 4*size+1 array, scan from the
-    // bottom-left corner upward to find the first available sample, then
-    // fill leftward (along the left column upward) and rightward (along the
-    // top row) using the nearest available value. This matches the spec's
-    // unified substitution loop.
-    //
-    // Index layout in the unified array:
-    //   [0..2*size]       = left[2*size..0]  (bottom-left to top-left, reversed)
-    //   [2*size]          = corner
-    //   [2*size+1..4*size+1] = top[1..2*size+1]
     let total = 4 * size + 1;
-    let mut ref_array = vec![P::zero(); total];
-    let mut ref_avail = vec![false; total];
-    // left, reversed: index 0 = left[2*size], index 2*size-1 = left[1]
+    let mut ref_array = [P::zero(); 129];
+    let mut ref_avail = [false; 129];
     for i in 0..2 * size {
         ref_array[i] = left[2 * size - i];
         ref_avail[i] = left_avail[2 * size - i];
     }
-    // corner
     ref_array[2 * size] = top[0];
     ref_avail[2 * size] = top_avail[0];
-    // top: index 2*size+1..4*size+1 = top[1..2*size+1]
     for i in 0..2 * size {
         ref_array[2 * size + 1 + i] = top[1 + i];
         ref_avail[2 * size + 1 + i] = top_avail[1 + i];
     }
 
-    // Find the first available sample (lowest index).
-    let first = ref_avail.iter().position(|&a| a).unwrap();
+    let first = ref_avail[..total].iter().position(|&a| a).unwrap();
     let first_val = ref_array[first];
-    // Fill everything before `first` with first_val.
-    for v in ref_array.iter_mut().take(first) {
-        *v = first_val;
-    }
-    for a in ref_avail.iter_mut().take(first) {
-        *a = true;
-    }
-    // Fill forward: any unavailable sample takes the value of the previous one.
+    ref_array[..first].fill(first_val);
+    ref_avail[..first].fill(true);
     for i in (first + 1)..total {
         if !ref_avail[i] {
             ref_array[i] = ref_array[i - 1];
@@ -170,17 +157,33 @@ pub fn build_reference_samples<P: Pixel>(
         }
     }
 
-    // Unpack back into top/left.
     for i in 0..2 * size {
         left[2 * size - i] = ref_array[i];
     }
     top[0] = ref_array[2 * size];
     left[0] = ref_array[2 * size];
-    for i in 0..2 * size {
-        top[1 + i] = ref_array[2 * size + 1 + i];
-    }
+    top[1..len].copy_from_slice(&ref_array[2 * size + 1..total]);
+}
 
-    (top, left)
+#[allow(clippy::too_many_arguments)]
+pub fn build_reference_samples<P: Pixel>(
+    plane: &[P],
+    stride: usize,
+    pic_w: usize,
+    pic_h: usize,
+    x0: usize,
+    y0: usize,
+    log2_size: u8,
+    bit_depth: u8,
+    avail: ReferenceAvailability,
+) -> (Vec<P>, Vec<P>) {
+    let len = (2usize << log2_size) + 1;
+    let mut top = [P::zero(); MAX_REF_LEN];
+    let mut left = [P::zero(); MAX_REF_LEN];
+    build_reference_samples_into(
+        plane, stride, pic_w, pic_h, x0, y0, log2_size, bit_depth, avail, &mut top, &mut left,
+    );
+    (top[..len].to_vec(), left[..len].to_vec())
 }
 
 /// PLANAR intra prediction (spec 8.4.4.2.5 / FFmpeg `pred_planar`).
@@ -204,14 +207,20 @@ pub fn predict_planar<P: Pixel>(
     let left_p = &left[1..];
 
     let shift = log2_size as u32 + 1;
+    let top_n = top_p[size].to_i32();
+    let left_n = left_p[size].to_i32();
+    let size_i32 = size as i32;
     for y in 0..size {
+        let ly = left_p[y].to_i32();
+        let w_top = (size - 1 - y) as i32;
+        let base_y = (y + 1) as i32 * left_n + size_i32;
+        let drow = &mut dst[y * dst_stride..][..size];
         for x in 0..size {
-            let pred = (size - 1 - x) as i32 * left_p[y].to_i32()
-                + (x + 1) as i32 * top_p[size].to_i32()
-                + (size - 1 - y) as i32 * top_p[x].to_i32()
-                + (y + 1) as i32 * left_p[size].to_i32()
-                + size as i32;
-            dst[y * dst_stride + x] = P::from_i32_clamped(pred >> shift, bit_depth);
+            let pred = (size - 1 - x) as i32 * ly
+                + (x + 1) as i32 * top_n
+                + w_top * top_p[x].to_i32()
+                + base_y;
+            drow[x] = P::from_i32_clamped(pred >> shift, bit_depth);
         }
     }
 }
@@ -308,13 +317,11 @@ pub fn predict_angular<P: Pixel>(
 
     if mode >= 18 {
         // ---- Horizontal-like: iterate y (rows), index into top ref ----
-        let mut ref_buf = vec![P::zero(); 3 * size + 4];
+        let mut ref_buf = [P::zero(); 100];
         let ref_origin = size;
 
         ref_buf[ref_origin] = corner;
-        for i in 0..2 * size {
-            ref_buf[ref_origin + 1 + i] = top_p[i];
-        }
+        ref_buf[ref_origin + 1..ref_origin + 1 + 2 * size].copy_from_slice(&top_p[..2 * size]);
 
         if angle < 0 && last < -1 {
             for x in last..=-1 {
@@ -326,20 +333,20 @@ pub fn predict_angular<P: Pixel>(
         for y in 0..size {
             let idx = (((y + 1) as i32) * angle) >> 5;
             let fact = (((y + 1) as i32) * angle) & 31;
+            let drow = &mut dst[y * dst_stride..][..size];
+            let base = (ref_origin as i32 + idx + 1) as usize;
             if fact != 0 {
+                let inv_fact = 32 - fact;
+                let r0 = &ref_buf[base..base + size];
+                let r1 = &ref_buf[base + 1..base + 1 + size];
                 for x in 0..size {
-                    let ri = (ref_origin as i32 + x as i32 + idx + 1) as usize;
-                    dst[y * dst_stride + x] = P::from_i32_clamped(
-                        ((32 - fact) * ref_buf[ri].to_i32() + fact * ref_buf[ri + 1].to_i32() + 16)
-                            >> 5,
+                    drow[x] = P::from_i32_clamped(
+                        (inv_fact * r0[x].to_i32() + fact * r1[x].to_i32() + 16) >> 5,
                         bit_depth,
                     );
                 }
             } else {
-                for x in 0..size {
-                    let ri = (ref_origin as i32 + x as i32 + idx + 1) as usize;
-                    dst[y * dst_stride + x] = ref_buf[ri];
-                }
+                drow.copy_from_slice(&ref_buf[base..base + size]);
             }
         }
 
@@ -352,13 +359,11 @@ pub fn predict_angular<P: Pixel>(
         }
     } else {
         // ---- Vertical-like (modes 2..17): iterate x (cols), index into left ref ----
-        let mut ref_buf = vec![P::zero(); 3 * size + 4];
+        let mut ref_buf = [P::zero(); 100];
         let ref_origin = size;
 
         ref_buf[ref_origin] = corner;
-        for i in 0..2 * size {
-            ref_buf[ref_origin + 1 + i] = left_p[i];
-        }
+        ref_buf[ref_origin + 1..ref_origin + 1 + 2 * size].copy_from_slice(&left_p[..2 * size]);
 
         if angle < 0 && last < -1 {
             for x in last..=-1 {
@@ -412,8 +417,8 @@ pub fn predict_angular<P: Pixel>(
 /// (it's not even exposed in the SPS we parse).
 #[allow(clippy::too_many_arguments)]
 pub fn filter_reference_samples<P: Pixel>(
-    top: &mut Vec<P>,
-    left: &mut Vec<P>,
+    top: &mut [P],
+    left: &mut [P],
     log2_size: u8,
     mode: u8,
     strong_intra_smoothing_enabled: bool,
@@ -446,7 +451,6 @@ pub fn filter_reference_samples<P: Pixel>(
 
     // Strong intra smoothing for 32x32 luma.
     if strong_intra_smoothing_enabled && c_idx == 0 && log2_size == 5 {
-        // threshold = 1 << (BitDepth - 5)
         let threshold = 1i32 << (bit_depth as i32 - 5);
         let top_smooth =
             (top[0].to_i32() + top[2 * size].to_i32() - 2 * top[size].to_i32()).abs() < threshold;
@@ -454,40 +458,31 @@ pub fn filter_reference_samples<P: Pixel>(
             .abs()
             < threshold;
         if top_smooth && left_smooth {
-            // Strong smoothing: linear interpolation between corner and edge.
-            let mut filtered_top = vec![P::zero(); 2 * size + 1];
-            filtered_top[0] = top[0]; // corner
-            filtered_top[2 * size] = top[2 * size]; // far end
+            let top_corner = top[0].to_i32();
+            let top_end = top[2 * size].to_i32();
             for i in 0..(2 * size - 1) {
-                filtered_top[i + 1] = P::from_i32_clamped(
-                    ((64 - (i + 1) as i32) * top[0].to_i32()
-                        + (i + 1) as i32 * top[2 * size].to_i32()
-                        + 32)
-                        >> 6,
+                top[i + 1] = P::from_i32_clamped(
+                    ((64 - (i + 1) as i32) * top_corner + (i + 1) as i32 * top_end + 32) >> 6,
                     bit_depth,
                 );
             }
-            let left_corner = left[0];
-            let left_end = left[2 * size];
+            let left_corner = left[0].to_i32();
+            let left_end = left[2 * size].to_i32();
             for i in 0..(2 * size - 1) {
                 left[i + 1] = P::from_i32_clamped(
-                    ((64 - (i + 1) as i32) * left_corner.to_i32()
-                        + (i + 1) as i32 * left_end.to_i32()
-                        + 32)
-                        >> 6,
+                    ((64 - (i + 1) as i32) * left_corner + (i + 1) as i32 * left_end + 32) >> 6,
                     bit_depth,
                 );
             }
-            *top = filtered_top;
             return;
         }
     }
 
-    // Normal [1,2,1]/4 smoothing.
-    let mut filtered_top = vec![P::zero(); 2 * size + 1];
-    let mut filtered_left = vec![P::zero(); 2 * size + 1];
+    // Normal [1,2,1]/4 smoothing using stack scratch (zero heap allocations).
+    let len = 2 * size + 1;
+    let mut filtered_top = [P::zero(); MAX_REF_LEN];
+    let mut filtered_left = [P::zero(); MAX_REF_LEN];
 
-    // Last element stays unchanged.
     filtered_top[2 * size] = top[2 * size];
     filtered_left[2 * size] = left[2 * size];
 
@@ -502,7 +497,6 @@ pub fn filter_reference_samples<P: Pixel>(
         );
     }
 
-    // Corner: (left[1] + 2*corner + top[1] + 2) >> 2
     let new_corner = P::from_i32_clamped(
         (left[1].to_i32() + 2 * left[0].to_i32() + top[1].to_i32() + 2) >> 2,
         bit_depth,
@@ -510,8 +504,8 @@ pub fn filter_reference_samples<P: Pixel>(
     filtered_top[0] = new_corner;
     filtered_left[0] = new_corner;
 
-    *top = filtered_top;
-    *left = filtered_left;
+    top[..len].copy_from_slice(&filtered_top[..len]);
+    left[..len].copy_from_slice(&filtered_left[..len]);
 }
 
 /// Add a residual block to a prediction in place, clipping to the valid

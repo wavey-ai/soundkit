@@ -2697,13 +2697,6 @@ impl FrameDecoder {
                             nnzs[b8 * 4 + sy * 2 + sx];
                     }
                 }
-                let res8 = if nnz == 0 {
-                    [0i32; 64]
-                } else {
-                    let raster = un_scan_8x8(&l8[b8]);
-                    // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
-                    self.inv_quant8(&raster, qp, 1)
-                };
                 // The 4x4 inter path marks coded_y per block; the 8x8 branch must too,
                 // or a later intra macroblock's neighbour availability is wrong.
                 for sy in 0..2 {
@@ -2711,14 +2704,25 @@ impl FrameDecoder {
                         self.coded_y[(mb_y * 4 + b8y * 2 + sy) * w4r + (mb_x * 4 + b8x * 2 + sx)] = true;
                     }
                 }
+                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
+                let cw = self.cw;
+                if nnz == 0 {
+                    for dy in 0..8 {
+                        let p_off = (b8y * 8 + dy) * 16 + b8x * 8;
+                        let r_off = (py + dy) * cw + px;
+                        self.rec_y[r_off..r_off + 8].copy_from_slice(&pred_y[p_off..p_off + 8]);
+                    }
+                    continue;
+                }
+                let raster = un_scan_8x8(&l8[b8]);
+                // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
+                let res8 = self.inv_quant8(&raster, qp, 1);
                 let predb: [i32; 64] =
                     std::array::from_fn(|i| pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32);
                 let recon = add_residual_8x8(&res8, &predb);
-                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
                 for dy in 0..8 {
-                    for dx in 0..8 {
-                        self.rec_y[(py + dy) * self.cw + (px + dx)] = recon[dy * 8 + dx];
-                    }
+                    let r_off = (py + dy) * cw + px;
+                    self.rec_y[r_off..r_off + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
                 }
             }
         }
@@ -6260,23 +6264,25 @@ impl PixelCtx {
                 // Summed, not slot 0: with per-4x4 counts in the CAVLC case, slot 0
                 // is only the first sub-block and can be 0 while the block is coded.
                 let nnz: u32 = (0..4).map(|k| nnzs[b8 * 4 + k] as u32).sum();
-                let res8 = if nnz == 0 {
-                    [0i32; 64]
-                } else {
-                    let raster = un_scan_8x8(&l8[b8]);
-                    // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
-                    self.inv_quant8(&raster, qp, 1)
-                };
-                // The 4x4 inter path marks coded_y per block; the 8x8 branch must too,
-                // or a later intra macroblock's neighbour availability is wrong.
+                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
+                let cw = self.cw;
+                if nnz == 0 {
+                    for dy in 0..8 {
+                        let p_off = (b8y * 8 + dy) * 16 + b8x * 8;
+                        let r_off = (py + dy) * cw + px;
+                        self.rec_y[r_off..r_off + 8].copy_from_slice(&pred_y[p_off..p_off + 8]);
+                    }
+                    continue;
+                }
+                let raster = un_scan_8x8(&l8[b8]);
+                // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
+                let res8 = self.inv_quant8(&raster, qp, 1);
                 let predb: [i32; 64] =
                     std::array::from_fn(|i| pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32);
                 let recon = add_residual_8x8(&res8, &predb);
-                let (px, py) = (mb_x * 16 + b8x * 8, mb_y * 16 + b8y * 8);
                 for dy in 0..8 {
-                    for dx in 0..8 {
-                        self.rec_y[(py + dy) * self.cw + (px + dx)] = recon[dy * 8 + dx];
-                    }
+                    let r_off = (py + dy) * cw + px;
+                    self.rec_y[r_off..r_off + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
                 }
             }
         }

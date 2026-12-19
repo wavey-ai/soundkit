@@ -331,7 +331,7 @@ pub(crate) fn decode_stream_threaded_sink(
     }
     gop_ranges.push((gop_start, n));
 
-    if gop_ranges.len() >= 2 && threads > 1 {
+    if gop_ranges.len() >= threads && threads > 1 {
         let worker_count = threads.min(gop_ranges.len());
         let next_gop = std::sync::atomic::AtomicUsize::new(0);
         let (res_tx, res_rx) = mpsc::channel::<(usize, Result<Vec<YuvFrame>, DecodeError>)>();
@@ -413,14 +413,132 @@ pub(crate) fn decode_stream_threaded_sink(
         });
     }
 
+    if gop_ranges.len() >= 2 && threads > 1 && gop_ranges.len() < threads {
+        // Hybrid GOP-parallel + intra-GOP Frame-MT: run all independent GOPs
+        // simultaneously and distribute the remaining threads proportionally
+        // to each GOP's frame count so every core stays busy.
+        let gcount = gop_ranges.len();
+        let mut gop_threads = vec![1usize; gcount];
+        let mut rem = threads - gcount;
+        while rem > 0 {
+            let mut best = 0usize;
+            let mut best_ratio = 0.0f64;
+            for (gi, &(start, end)) in gop_ranges.iter().enumerate() {
+                let r = (end - start) as f64 / gop_threads[gi] as f64;
+                if r > best_ratio {
+                    best_ratio = r;
+                    best = gi;
+                }
+            }
+            gop_threads[best] += 1;
+            rem -= 1;
+        }
+
+        let (res_tx, res_rx) = mpsc::channel::<(usize, Result<Vec<YuvFrame>, DecodeError>)>();
+        let pics_ref = &pics;
+        let sps_ref = &sps;
+        let pps_ref = &pps;
+        return thread::scope(|scope| {
+            for (gidx, &(start, end)) in gop_ranges.iter().enumerate() {
+                let res_tx = res_tx.clone();
+                let tg = gop_threads[gidx];
+                scope.spawn(move || {
+                    let res = if tg <= 1 {
+                        let mut d = Decoder::default();
+                        d.sps = sps_ref.clone();
+                        d.pps = pps_ref.clone();
+                        let mut gop_frames: Vec<(i32, YuvFrame)> = Vec::with_capacity(end - start);
+                        let mut err: Option<DecodeError> = None;
+                        for pic in &pics_ref[start..end] {
+                            let mut last_frame = None;
+                            for nal in &pic.nals {
+                                match d.decode_raw_nal(nal) {
+                                    Ok(Some(f)) => last_frame = Some(f),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if err.is_some() {
+                                break;
+                            }
+                            if let Some(f) = last_frame {
+                                gop_frames.push((d.last_poc, f));
+                            }
+                        }
+                        match err {
+                            Some(e) => Err(e),
+                            None => {
+                                gop_frames.sort_by_key(|p| p.0);
+                                Ok(gop_frames.into_iter().map(|(_, f)| f).collect())
+                            }
+                        }
+                    } else {
+                        let mut sub_pics: Vec<PicPacket<'_>> = pics_ref[start..end].to_vec();
+                        for p in &mut sub_pics {
+                            for d in &mut p.dep_refs {
+                                *d -= start;
+                            }
+                        }
+                        let mut out_frames = Vec::with_capacity(end - start);
+                        decode_pics_frame_mt(
+                            sps_ref,
+                            pps_ref,
+                            &sub_pics,
+                            max_refs,
+                            tg,
+                            row_progress,
+                            |f| out_frames.push(f),
+                        )
+                        .map(|_| out_frames)
+                    };
+                    let _ = res_tx.send((gidx, res));
+                });
+            }
+            drop(res_tx);
+
+            let mut ready: HashMap<usize, Vec<YuvFrame>> = HashMap::new();
+            let mut next_emit = 0usize;
+            let mut frames_out = 0usize;
+            while next_emit < gcount {
+                let (gidx, res) = res_rx.recv().map_err(|_| DecodeError::Truncated)?;
+                let frames = res?;
+                ready.insert(gidx, frames);
+                while let Some(frames) = ready.remove(&next_emit) {
+                    for f in frames {
+                        sink(f);
+                        frames_out += 1;
+                    }
+                    next_emit += 1;
+                }
+            }
+            Ok(frames_out)
+        });
+    }
+
+    decode_pics_frame_mt(&sps, &pps, &pics, max_refs, threads, row_progress, sink)
+}
+
+fn decode_pics_frame_mt(
+    sps: &HashMap<u32, Sps>,
+    pps: &HashMap<u32, Pps>,
+    pics: &[PicPacket<'_>],
+    max_refs: usize,
+    threads: usize,
+    row_progress: bool,
+    mut sink: impl FnMut(YuvFrame),
+) -> Result<usize, DecodeError> {
+    let n = pics.len();
     let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<Ref>, u32, PocState, Option<Ref>)>(
         threads * 2,
     );
     let (res_tx, res_rx) = mpsc::channel::<Result<JobOut, DecodeError>>();
 
-    let sps_ref = &sps;
-    let pps_ref = &pps;
-    let pics_ref = &pics;
+    let sps_ref = sps;
+    let pps_ref = pps;
+    let pics_ref = pics;
     thread::scope(|scope| {
         let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
         for _ in 0..threads {
