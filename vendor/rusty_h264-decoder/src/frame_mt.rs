@@ -11,7 +11,7 @@
 //! Measure with `bench/pinmt.ps1` — not the 1T CPU race.
 
 use crate::params::{Pps, Sps};
-use crate::{DecodeError, Decoder, PocState, Ref, RefFrame};
+use crate::{DecodeError, Decoder, DetachedMarking, PocState, Ref, RefFrame};
 use rusty_h264_common::nal::{emulation_unprevent, split_annex_b};
 use rusty_h264_common::{BitReader, NalUnitType, YuvFrame};
 use std::collections::HashMap;
@@ -36,29 +36,15 @@ pub(crate) fn row_progress_on() -> bool {
     *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PROGRESS").is_none_or(|v| v != "0"))
 }
 
-/// Incremental strip publish into live planes. Default OFF — early-start still
-/// overlaps parse/setup while MC parks until finalize/freeze; strip copy was a
-/// measured wall regression vs Phase A. Opt in with `RS_H264_ROW_PUB=1`.
+/// Incremental strip publish into live planes (row-synchronized intra-GOP Frame-MT).
+/// Enabled by default; opt out with `RS_H264_ROW_PUB=0`.
 pub(crate) fn row_publish_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PUB").is_some_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PUB").is_none_or(|v| v != "0"))
 }
 
-/// Min published luma rows on an in-flight dep before early-starting when strip
-/// publish is on. Without strip publish, any in-flight dep is enough (MC parks).
-const EARLY_LEAD_ROWS: usize = 32;
-
 fn dep_allows_early(inflight: &HashMap<usize, Ref>, d: usize) -> bool {
-    let Some(r) = inflight.get(&d) else {
-        return false;
-    };
-    if r.frozen.get().is_some() {
-        return true;
-    }
-    if !row_publish_on() {
-        return true;
-    }
-    r.ready_rows.load(std::sync::atomic::Ordering::Acquire) >= EARLY_LEAD_ROWS
+    inflight.contains_key(&d)
 }
 
 struct PicPacket<'a> {
@@ -79,8 +65,8 @@ struct JobOut {
     frame: YuvFrame,
     /// New reference for this picture, if `is_ref`. Marking applied by commit.
     new_ref: Option<Ref>,
-    /// Worker decoder state after decode — carries mmco application helpers.
-    worker: Decoder,
+    /// Lightweight marking descriptor so the worker keeps and reuses its Decoder.
+    marking: Option<DetachedMarking>,
 }
 
 fn assemble<'a>(
@@ -219,25 +205,19 @@ fn advance_poc(
     Ok((frame_num, pic_poc))
 }
 
-fn decode_pic_detached(
-    sps: &HashMap<u32, Sps>,
-    pps: &HashMap<u32, Pps>,
+fn decode_pic_detached_reuse(
+    d: &mut Decoder,
     refs: Vec<Ref>,
     packet: &PicPacket<'_>,
-    row_progress: bool,
     prev_ref_frame_num: u32,
     poc_state: PocState,
     progress: Option<Ref>,
 ) -> Result<JobOut, DecodeError> {
-    let mut d = Decoder::default();
-    d.sps = sps.clone();
-    d.pps = pps.clone();
     d.refs = refs;
     d.prev_ref_frame_num = prev_ref_frame_num;
-    d.detach_dpb = true;
-    d.frame_mt_row_progress = row_progress;
     d.poc = poc_state;
     d.progress_slot = progress;
+    d.detached_ref = None;
     let mut last_frame = None;
     for nal in &packet.nals {
         if let Some(f) = d.decode_raw_nal(nal)? {
@@ -247,12 +227,18 @@ fn decode_pic_detached(
     let frame = last_frame.ok_or(DecodeError::Truncated)?;
     let poc = d.last_poc;
     let new_ref = d.detached_ref.take();
+    let marking = if new_ref.is_some() {
+        Some(d.take_detached_marking())
+    } else {
+        None
+    };
+    d.refs.clear();
     Ok(JobOut {
         idx: 0,
         poc,
         frame,
         new_ref,
-        worker: d,
+        marking,
     })
 }
 
@@ -545,17 +531,20 @@ fn decode_pics_frame_mt(
             let res_tx = res_tx.clone();
             let job_rx = std::sync::Arc::clone(&job_rx);
             scope.spawn(move || {
+                let mut d = Decoder::default();
+                d.sps = sps_ref.clone();
+                d.pps = pps_ref.clone();
+                d.detach_dpb = true;
+                d.frame_mt_row_progress = row_progress;
                 loop {
                     let msg = { job_rx.lock().unwrap().recv() };
                     let Ok((idx, refs, prev_fn, poc_st, progress)) = msg else {
                         break;
                     };
-                    let mut out = match decode_pic_detached(
-                        sps_ref,
-                        pps_ref,
+                    let mut out = match decode_pic_detached_reuse(
+                        &mut d,
                         refs,
                         &pics_ref[idx],
-                        row_progress,
                         prev_fn,
                         poc_st,
                         progress,
@@ -575,6 +564,7 @@ fn decode_pics_frame_mt(
         }
         drop(res_tx);
 
+        let mut commit_dec = Decoder::default();
         let mut ref_done = vec![false; n];
         let mut dpb: Vec<Ref> = Vec::new();
         let mut inflight: HashMap<usize, Ref> = HashMap::new();
@@ -672,15 +662,16 @@ fn decode_pics_frame_mt(
                 }
                 if let Some(r) = job.new_ref.take() {
                     r.mark_fully_ready();
-                    job.worker.refs = std::mem::take(&mut dpb);
-                    job.worker.commit_detached_ref_arc(r)?;
-                    dpb = std::mem::take(&mut job.worker.refs);
+                    if let Some(marking) = job.marking.take() {
+                        commit_dec.refs = std::mem::take(&mut dpb);
+                        commit_dec.commit_detached_marking(r, marking)?;
+                        dpb = std::mem::take(&mut commit_dec.refs);
+                    }
                     inflight.remove(&next_commit);
                     ref_done[next_commit] = true;
                 } else if pics[next_commit].is_ref {
                     return Err(DecodeError::Truncated);
                 }
-                let _ = job.worker.prev_ref_frame_num;
                 gop.push((job.poc, job.frame));
                 next_commit += 1;
             }

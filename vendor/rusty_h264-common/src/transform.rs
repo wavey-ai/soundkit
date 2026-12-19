@@ -516,29 +516,84 @@ fn fwd_1d_8x8(s: &[i32; 8]) -> [i32; 8] {
     [y0, y1, y2, y3, y4, y5, y6, y7]
 }
 
+/// 8-lane vectorized 1D inverse 8×8 butterfly operating on 8 independent inputs
+/// simultaneously (one lane per column/row) for clean NEON/AVX2 auto-vectorization.
+#[inline(always)]
+fn inv_1d_8x8_x8(d: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+    let mut out = [[0i32; 8]; 8];
+    for k in 0..8 {
+        let a0 = d[0][k] + d[4][k];
+        let a4 = d[0][k] - d[4][k];
+        let a2 = (d[2][k] >> 1) - d[6][k];
+        let a6 = d[2][k] + (d[6][k] >> 1);
+        let b0 = a0 + a6;
+        let b2 = a4 + a2;
+        let b4 = a4 - a2;
+        let b6 = a0 - a6;
+        let a1 = -d[3][k] + d[5][k] - d[7][k] - (d[7][k] >> 1);
+        let a3 = d[1][k] + d[7][k] - d[3][k] - (d[3][k] >> 1);
+        let a5 = -d[1][k] + d[7][k] + d[5][k] + (d[5][k] >> 1);
+        let a7 = d[3][k] + d[5][k] + d[1][k] + (d[1][k] >> 1);
+        let b1 = a1 + (a7 >> 2);
+        let b7 = a7 - (a1 >> 2);
+        let b3 = a3 + (a5 >> 2);
+        let b5 = (a3 >> 2) - a5;
+        out[0][k] = b0 + b7;
+        out[1][k] = b2 + b5;
+        out[2][k] = b4 + b3;
+        out[3][k] = b6 + b1;
+        out[4][k] = b6 - b1;
+        out[5][k] = b4 - b3;
+        out[6][k] = b2 - b5;
+        out[7][k] = b0 - b7;
+    }
+    out
+}
+
 /// Inverse 8×8 core transform + normalization (`(x + 32) >> 6`), rows then
 /// columns (non-separable, like the 4×4 — the order is fixed by the spec).
+/// Rows run directly via `inv_1d_8x8` (zero transpose) and all 8 columns run in
+/// parallel via 8-lane NEON/AVX2 `inv_1d_8x8_x8` directly on the 8 contiguous rows.
 pub fn inverse_core_8x8(coeffs: &[i32; 64]) -> [i32; 64] {
     let _g = crate::prof::scope(crate::prof::Stage::Reconstruct);
-    let mut m = *coeffs;
+    let mut rows = [[0i32; 8]; 8];
     for r in 0..8 {
-        let row: [i32; 8] = std::array::from_fn(|k| m[r * 8 + k]);
-        let o = inv_1d_8x8(&row);
-        for k in 0..8 {
-            m[r * 8 + k] = o[k];
-        }
+        let row = [
+            coeffs[r * 8],
+            coeffs[r * 8 + 1],
+            coeffs[r * 8 + 2],
+            coeffs[r * 8 + 3],
+            coeffs[r * 8 + 4],
+            coeffs[r * 8 + 5],
+            coeffs[r * 8 + 6],
+            coeffs[r * 8 + 7],
+        ];
+        rows[r] = inv_1d_8x8(&row);
     }
-    for c in 0..8 {
-        let col: [i32; 8] = std::array::from_fn(|k| m[k * 8 + c]);
-        let o = inv_1d_8x8(&col);
-        for k in 0..8 {
-            m[k * 8 + c] = o[k];
+    let col_out = inv_1d_8x8_x8(&rows);
+    let mut m = [0i32; 64];
+    for r in 0..8 {
+        let base = r * 8;
+        for c in 0..8 {
+            m[base + c] = (col_out[r][c] + 32) >> 6;
         }
-    }
-    for v in m.iter_mut() {
-        *v = (*v + 32) >> 6;
     }
     m
+}
+
+/// Dequantizes a single DC-only 8×8 coefficient (position 0, `POS_GROUP_8X8_FLAT[0] == 0`).
+#[inline]
+pub fn dequant_dc_8x8(level: i32, qp: u8, weight0: i32) -> i32 {
+    let m = (qp % 6) as usize;
+    let shift = (qp / 6) as i32;
+    let ls = weight0 * NORM_ADJUST_8X8[m][0];
+    if qp >= 36 {
+        (level * ls) << (shift - 6)
+    } else {
+        let add = 1 << (5 - shift);
+        let sh = 6 - shift;
+        (level * ls + add) >> sh
+    }
 }
 
 /// Forward 8×8 core transform (rows then columns) — the encoder counterpart of

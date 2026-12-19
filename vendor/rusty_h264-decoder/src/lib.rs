@@ -118,6 +118,9 @@ pub(crate) struct RefFrame {
     /// enabled) is visible to other threads' MC. Phase A publishes `ch` (fully
     /// ready) when the picture commits. `0` means not yet usable.
     pub ready_rows: std::sync::atomic::AtomicUsize,
+    /// Frame-MT Phase B: 4×4 block rows whose co-located motion metadata is
+    /// visible in `live.meta` for B-slice direct/colZeroFlag reads.
+    pub ready_motion_rows: std::sync::atomic::AtomicUsize,
     /// Phase B concurrent planes. When set, producers publish filtered rows into
     /// these locks and consumers wait on [`Self::ready_rows`] then read here;
     /// [`Self::py`]/[`Self::pu`]/[`Self::pv`] stay unused until commit copies
@@ -169,6 +172,9 @@ impl Clone for RefFrame {
             cw: self.cw,
             ch: self.ch,
             ready_rows: std::sync::atomic::AtomicUsize::new(self.ready_rows.load(Relaxed)),
+            ready_motion_rows: std::sync::atomic::AtomicUsize::new(
+                self.ready_motion_rows.load(Relaxed),
+            ),
             live: self.live.clone(),
             frozen,
             frame_num: self.frame_num,
@@ -275,6 +281,94 @@ impl RefFrame {
         need_rows.min(hint).min(self.ch.max(1))
     }
 
+    /// Luma plane for MC with exact MV-derived row wait (`y`, `h`, `mvy` in qpel).
+    #[inline]
+    pub(crate) fn luma_guard_mv(&self, y: usize, h: usize, mvy: i32) -> PlaneGuard<'_> {
+        if self.live.is_none() {
+            if let Some(f) = self.frozen.get() {
+                return PlaneGuard::Borrowed(&f.py);
+            }
+            return PlaneGuard::Borrowed(&self.py);
+        }
+        if let Some(f) = self.frozen.get() {
+            return PlaneGuard::Borrowed(&f.py);
+        }
+        let need = (y as isize + (mvy >> 2) as isize + h as isize + 4).clamp(1, self.ch as isize)
+            as usize;
+        self.wait_ready_rows(need);
+        if let Some(f) = self.frozen.get() {
+            return PlaneGuard::Borrowed(&f.py);
+        }
+        if !self.py.is_empty() {
+            return PlaneGuard::Borrowed(&self.py);
+        }
+        if let Some(live) = &self.live {
+            PlaneGuard::Locked(live.py.read().unwrap())
+        } else {
+            PlaneGuard::Borrowed(&self.py)
+        }
+    }
+
+    /// Chroma plane for MC with exact MV-derived row wait (`cy`, `ch_blk`, `mvy` in qpel).
+    #[inline]
+    pub(crate) fn chroma_guard_mv(
+        &self,
+        plane: usize,
+        cy: usize,
+        ch_blk: usize,
+        mvy: i32,
+    ) -> PlaneGuard<'_> {
+        if self.live.is_none() {
+            if let Some(f) = self.frozen.get() {
+                return if plane == 0 {
+                    PlaneGuard::Borrowed(&f.pu)
+                } else {
+                    PlaneGuard::Borrowed(&f.pv)
+                };
+            }
+            return if plane == 0 {
+                PlaneGuard::Borrowed(&self.pu)
+            } else {
+                PlaneGuard::Borrowed(&self.pv)
+            };
+        }
+        if let Some(f) = self.frozen.get() {
+            return if plane == 0 {
+                PlaneGuard::Borrowed(&f.pu)
+            } else {
+                PlaneGuard::Borrowed(&f.pv)
+            };
+        }
+        let cy_max = cy as isize + (mvy >> 3) as isize + ch_blk as isize + 2;
+        let need = (cy_max * 2).clamp(1, self.ch as isize) as usize;
+        self.wait_ready_rows(need);
+        if let Some(f) = self.frozen.get() {
+            return if plane == 0 {
+                PlaneGuard::Borrowed(&f.pu)
+            } else {
+                PlaneGuard::Borrowed(&f.pv)
+            };
+        }
+        if !self.py.is_empty() {
+            return if plane == 0 {
+                PlaneGuard::Borrowed(&self.pu)
+            } else {
+                PlaneGuard::Borrowed(&self.pv)
+            };
+        }
+        if let Some(live) = &self.live {
+            if plane == 0 {
+                PlaneGuard::Locked(live.pu.read().unwrap())
+            } else {
+                PlaneGuard::Locked(live.pv.read().unwrap())
+            }
+        } else if plane == 0 {
+            PlaneGuard::Borrowed(&self.pu)
+        } else {
+            PlaneGuard::Borrowed(&self.pv)
+        }
+    }
+
     /// Luma plane for MC, waiting on Phase B row watermark when needed.
     /// Prefers frozen / plain planes (no lock); only in-flight slots take `live`.
     #[inline]
@@ -286,8 +380,10 @@ impl RefFrame {
             }
             return PlaneGuard::Borrowed(&self.py);
         }
-        let need = self.effective_need(need_rows);
-        self.wait_ready_rows(need);
+        if let Some(f) = self.frozen.get() {
+            return PlaneGuard::Borrowed(&f.py);
+        }
+        self.wait_ready_rows(need_rows);
         if let Some(f) = self.frozen.get() {
             return PlaneGuard::Borrowed(&f.py);
         }
@@ -317,8 +413,14 @@ impl RefFrame {
                 PlaneGuard::Borrowed(&self.pv)
             };
         }
-        let need = self.effective_need(need_rows);
-        self.wait_ready_rows(need);
+        if let Some(f) = self.frozen.get() {
+            return if plane == 0 {
+                PlaneGuard::Borrowed(&f.pu)
+            } else {
+                PlaneGuard::Borrowed(&f.pv)
+            };
+        }
+        self.wait_ready_rows(need_rows);
         if let Some(f) = self.frozen.get() {
             return if plane == 0 {
                 PlaneGuard::Borrowed(&f.pu)
@@ -372,6 +474,7 @@ impl RefFrame {
             cw,
             ch,
             ready_rows: std::sync::atomic::AtomicUsize::new(0),
+            ready_motion_rows: std::sync::atomic::AtomicUsize::new(0),
             live: Some(std::sync::Arc::new(LivePlanes {
                 py: std::sync::RwLock::new(py),
                 pu: std::sync::RwLock::new(pu),
@@ -391,11 +494,13 @@ impl RefFrame {
             frozen: std::sync::OnceLock::new(),
             frame_num: 0,
             poc: 0,
-            mv: vec![(0, 0); n4],
-            ref_idx: vec![-1; n4],
-            mv1: vec![(0, 0); n4],
-            ref_idx1: vec![-1; n4],
-            ref_poc: vec![i32::MIN; n4],
+            // Outer motion vectors are never read when `live` is Some; avoid ~12 MB
+            // duplicate zero-fill allocation per 4K reference picture.
+            mv: Vec::new(),
+            ref_idx: Vec::new(),
+            mv1: Vec::new(),
+            ref_idx1: Vec::new(),
+            ref_poc: Vec::new(),
             w4,
             long_term: false,
             long_term_idx: 0,
@@ -486,14 +591,61 @@ impl RefFrame {
     /// Mark this reference fully ready (Phase A commit / serial path).
     #[inline]
     pub fn mark_fully_ready(&self) {
+        let m_rows = self.ch / 4;
         if let Some(live) = &self.live {
             let _g = live.wait.lock().unwrap();
+            self.ready_motion_rows
+                .store(m_rows, std::sync::atomic::Ordering::Release);
             self.ready_rows
                 .store(self.ch, std::sync::atomic::Ordering::Release);
             live.cv.notify_all();
         } else {
+            self.ready_motion_rows
+                .store(m_rows, std::sync::atomic::Ordering::Release);
             self.ready_rows
                 .store(self.ch, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Frame-MT Phase B: publish that 4×4 block rows `[0, blk_rows)` of colocated
+    /// motion metadata are visible in `live.meta`.
+    #[inline]
+    pub(crate) fn publish_ready_motion_rows(&self, blk_rows: usize) {
+        let r = blk_rows.min(self.ch / 4);
+        if let Some(live) = &self.live {
+            let _g = live.wait.lock().unwrap();
+            let prev = self
+                .ready_motion_rows
+                .fetch_max(r, std::sync::atomic::Ordering::Release);
+            if r > prev {
+                live.cv.notify_all();
+            }
+        } else {
+            let _ = self
+                .ready_motion_rows
+                .fetch_max(r, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Wait until at least `need_blk_rows` 4×4 block rows of colocated motion are
+    /// published in `live.meta` (avoids blocking B-frames on full picture finalize).
+    #[inline]
+    pub(crate) fn wait_motion_rows(&self, need_blk_rows: usize) {
+        use std::sync::atomic::Ordering::Acquire;
+        let need = need_blk_rows.min(self.ch / 4);
+        if need == 0 || self.ready_motion_rows.load(Acquire) >= need {
+            return;
+        }
+        if self.frozen.get().is_some() {
+            return;
+        }
+        if let Some(live) = &self.live {
+            let mut g = live.wait.lock().unwrap();
+            while self.ready_motion_rows.load(Acquire) < need
+                && !live.meta.read().unwrap().motion_ready
+            {
+                g = live.cv.wait(g).unwrap();
+            }
         }
     }
 
@@ -548,6 +700,14 @@ impl RefFrame {
     pub fn cstride(&self) -> usize {
         self.cw / 2 + 2 * CPAD
     }
+}
+
+/// Lightweight ref-marking descriptor returned by Frame-MT workers.
+pub(crate) struct DetachedMarking {
+    mmco: Vec<Mmco>,
+    frame_num: u32,
+    log2_max_frame_num: u32,
+    max_refs: usize,
 }
 
 /// A memory-management control operation (`dec_ref_pic_marking`, spec §7.4.3.3).
@@ -1294,6 +1454,35 @@ impl Decoder {
         Ok(Some(frame))
     }
 
+    /// Extract lightweight ref-marking state so Frame-MT workers can keep and reuse
+    /// their warm `Decoder` (`GridPool` + `plane_pool`) across pictures.
+    pub(crate) fn take_detached_marking(&mut self) -> DetachedMarking {
+        DetachedMarking {
+            mmco: std::mem::take(&mut self.detached_mmco),
+            frame_num: self.detached_frame_num,
+            log2_max_frame_num: self.detached_log2_max_frame_num,
+            max_refs: self.detached_max_refs,
+        }
+    }
+
+    /// Commit a worker-decoded reference Arc into the scheduler DPB using its
+    /// lightweight `DetachedMarking` descriptor.
+    pub(crate) fn commit_detached_marking(
+        &mut self,
+        reference: Ref,
+        marking: DetachedMarking,
+    ) -> Result<u32, DecodeError> {
+        reference.mark_fully_ready();
+        self.prev_ref_frame_num = self.apply_ref_marking_arc(
+            reference,
+            &marking.mmco,
+            marking.frame_num,
+            marking.log2_max_frame_num,
+            marking.max_refs,
+        );
+        Ok(self.prev_ref_frame_num)
+    }
+
     /// Frame-MT: commit an already-shared reference Arc (Phase B progress slot).
     /// Applies the detached picture's reference + MMCO onto `self.refs` and
     /// returns the updated `prev_ref_frame_num`.
@@ -1336,6 +1525,8 @@ impl Decoder {
                 m.motion_ready = true;
             }
             let _ = slot.frozen.set(planes);
+            slot.ready_motion_rows
+                .store(slot.ch / 4, std::sync::atomic::Ordering::Release);
             slot.ready_rows
                 .store(slot.ch, std::sync::atomic::Ordering::Release);
             live.cv.notify_all();
@@ -1404,6 +1595,7 @@ impl Decoder {
                     cw,
                     ch,
                     ready_rows: std::sync::atomic::AtomicUsize::new(ch),
+                    ready_motion_rows: std::sync::atomic::AtomicUsize::new(ch / 4),
                     live: None,
                     frozen: std::sync::OnceLock::new(),
                     frame_num: expected,
@@ -2006,6 +2198,7 @@ mod tests {
             cw: 0,
             ch: 0,
             ready_rows: std::sync::atomic::AtomicUsize::new(0),
+            ready_motion_rows: std::sync::atomic::AtomicUsize::new(0),
             live: None,
             frozen: std::sync::OnceLock::new(),
             frame_num: fnum,

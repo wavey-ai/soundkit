@@ -122,14 +122,23 @@ pub struct Cabac<'a> {
 }
 
 impl Cabac<'_> {
-    #[inline]
-    fn tr(&mut self, kind: &str) {
-        if self.trace {
-            eprintln!("{} {} r={} o={}", self.sym, kind, self.range, self.low >> OFF);
-            self.sym += 1;
-        }
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    fn tr_cold(&mut self, kind: &str) {
+        eprintln!("{} {} r={} o={}", self.sym, kind, self.range, self.low >> OFF);
+        self.sym += 1;
     }
 
+    #[inline(always)]
+    fn tr(&mut self, kind: &str) {
+        #[cfg(debug_assertions)]
+        if self.trace {
+            self.tr_cold(kind);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = kind;
+    }
 }
 
 impl<'a> Cabac<'a> {
@@ -196,7 +205,8 @@ impl<'a> Cabac<'a> {
     /// (zero-filled past the end of the data, exactly like the old reader).
     /// Only called when `cnt < REFILL_AT`, so the insert shift `9 - cnt` is
     /// always in `[2..=9]` and the result stays under bit 41.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill(&mut self) {
         let v = match self.data.get(self.byte_pos..self.byte_pos + 4) {
             Some(c) => u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
@@ -283,24 +293,43 @@ impl<'a> Cabac<'a> {
         bin
     }
 
-    /// Decodes a bypass (equiprobable) bin (spec §9.3.3.2.3).
+    /// Decodes a bypass (equiprobable) bin (spec §9.3.3.2.3), branchless to avoid
+    /// ~50% branch mispredictions on sign bits and Exp-Golomb suffixes.
     #[inline(always)]
     pub fn decode_bypass(&mut self) -> u32 {
         #[cfg(feature = "profile")]
         bin_census::BYPASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tr("B");
         self.low <<= 1;
+        let scaled = (self.range as u64) << OFF;
+        let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
+        self.low -= scaled & mask64;
         self.cnt -= 1;
         if self.cnt < REFILL_AT {
             self.refill();
         }
+        (mask64 & 1) as u32
+    }
+
+    /// Decodes `n` equiprobable bypass bits MSB-first into a `u32` (for EGk suffixes).
+    #[inline(always)]
+    pub fn decode_bypass_bits(&mut self, n: u32) -> u32 {
+        let mut out = 0u32;
         let scaled = (self.range as u64) << OFF;
-        if self.low >= scaled {
-            self.low -= scaled;
-            1
-        } else {
-            0
+        for _ in 0..n {
+            #[cfg(feature = "profile")]
+            bin_census::BYPASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.tr("B");
+            self.low <<= 1;
+            let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
+            self.low -= scaled & mask64;
+            out = (out << 1) | (mask64 as u32 & 1);
+            self.cnt -= 1;
+            if self.cnt < REFILL_AT {
+                self.refill();
+            }
         }
+        out
     }
 
     /// Decodes the terminate bin (spec §9.3.3.2.4); `true` ends the slice (or

@@ -51,7 +51,8 @@ fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
 }
 
 /// Branchless 8-lane (`[i16; 8]`) NEON-vectorizable `bs < 4` H.264 luma filter kernel.
-/// `active` indicates `bs in 1..=3`; `tc0_pos` is `tc0` (>= 0) on active lanes, 0 otherwise.
+/// Uses `.max().min()` instead of `.clamp()` so LLVM never emits a `lo > hi` panic check
+/// inside the 8-lane loop and cleanly auto-vectorizes to AArch64 NEON / x86 AVX2.
 #[cfg(not(accel))]
 #[inline(always)]
 fn deblock_luma_lt4_x8(
@@ -66,10 +67,10 @@ fn deblock_luma_lt4_x8(
     alpha: i16,
     beta: i16,
 ) -> ([i16; 8], [i16; 8], [i16; 8], [i16; 8]) {
-    let mut out_p1 = p1;
-    let mut out_p0 = p0;
-    let mut out_q0 = q0;
-    let mut out_q1 = q1;
+    let mut out_p1 = [0i16; 8];
+    let mut out_p0 = [0i16; 8];
+    let mut out_q0 = [0i16; 8];
+    let mut out_q1 = [0i16; 8];
     for k in 0..8 {
         let d0 = (p0[k] - q0[k]).wrapping_abs();
         let dp = (p1[k] - p0[k]).wrapping_abs();
@@ -81,15 +82,17 @@ fn deblock_luma_lt4_x8(
         let tc0 = tc0_pos[k];
         let tc = tc0 + ap_lt as i16 + aq_lt as i16;
 
-        let delta = ((((q0[k] - p0[k]) << 2) + (p1[k] - q1[k]) + 4) >> 3).clamp(-tc, tc);
-        let np0 = (p0[k] + delta).clamp(0, 255);
-        let nq0 = (q0[k] - delta).clamp(0, 255);
+        let delta = ((((q0[k] - p0[k]) << 2) + (p1[k] - q1[k]) + 4) >> 3)
+            .max(-tc)
+            .min(tc);
+        let np0 = (p0[k] + delta).max(0).min(255);
+        let nq0 = (q0[k] - delta).max(0).min(255);
 
         let avg = (p0[k] + q0[k] + 1) >> 1;
-        let dp1 = ((p2[k] + avg - (p1[k] << 1)) >> 1).clamp(-tc0, tc0);
-        let dq1 = ((q2[k] + avg - (q1[k] << 1)) >> 1).clamp(-tc0, tc0);
-        let np1 = (p1[k] + dp1).clamp(0, 255);
-        let nq1 = (q1[k] + dq1).clamp(0, 255);
+        let dp1 = ((p2[k] + avg - (p1[k] << 1)) >> 1).max(-tc0).min(tc0);
+        let dq1 = ((q2[k] + avg - (q1[k] << 1)) >> 1).max(-tc0).min(tc0);
+        let np1 = (p1[k] + dp1).max(0).min(255);
+        let nq1 = (q1[k] + dq1).max(0).min(255);
 
         out_p0[k] = if pass { np0 } else { p0[k] };
         out_q0[k] = if pass { nq0 } else { q0[k] };
@@ -100,8 +103,9 @@ fn deblock_luma_lt4_x8(
 }
 
 /// Branchless 8-lane horizontal-edge luma deblock for two 4-col segments (`bs < 4`).
+/// Kept out-of-line so NEON registers stay unspilled across `filter_frame_rows`.
 #[cfg(not(accel))]
-#[inline]
+#[inline(never)]
 fn filter_luma_h_lt4_x8(
     plane: &mut [u8],
     q0_off: usize,
@@ -113,12 +117,10 @@ fn filter_luma_h_lt4_x8(
     alpha: i16,
     beta: i16,
 ) {
-    let r_p2 = q0_off - 3 * stride;
     let r_p1 = q0_off - 2 * stride;
     let r_p0 = q0_off - stride;
     let r_q0 = q0_off;
     let r_q1 = q0_off + stride;
-    let r_q2 = q0_off + 2 * stride;
 
     let load8 = |off: usize| -> [i16; 8] {
         let s = &plane[off..off + 8];
@@ -128,16 +130,31 @@ fn filter_luma_h_lt4_x8(
         }
         a
     };
-    let p2 = load8(r_p2);
     let p1 = load8(r_p1);
     let p0 = load8(r_p0);
     let q0 = load8(r_q0);
     let q1 = load8(r_q1);
-    let q2 = load8(r_q2);
 
     let act_a = if bs_a != 0 { 1i16 } else { 0i16 };
     let act_b = if bs_b != 0 { 1i16 } else { 0i16 };
     let active = [act_a, act_a, act_a, act_a, act_b, act_b, act_b, act_b];
+
+    let mut any_pass = 0u8;
+    for k in 0..8 {
+        let pass = (active[k] != 0)
+            & ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return;
+    }
+
+    let r_p2 = q0_off - 3 * stride;
+    let r_q2 = q0_off + 2 * stride;
+    let p2 = load8(r_p2);
+    let q2 = load8(r_q2);
     let tc0_pos = [tc0_a, tc0_a, tc0_a, tc0_a, tc0_b, tc0_b, tc0_b, tc0_b];
 
     let (np1, np0, nq0, nq1) =
@@ -156,8 +173,9 @@ fn filter_luma_h_lt4_x8(
 }
 
 /// Branchless 8-lane vertical-edge luma deblock for two 4-row segments (`bs < 4`).
+/// Checks threshold pass across the 8 rows before gathering `p2`/`q2` or writing back.
 #[cfg(not(accel))]
-#[inline]
+#[inline(never)]
 fn filter_luma_v_lt4_x8(
     plane: &mut [u8],
     top_q0: usize,
@@ -169,25 +187,41 @@ fn filter_luma_v_lt4_x8(
     alpha: i16,
     beta: i16,
 ) {
-    let mut p2 = [0i16; 8];
     let mut p1 = [0i16; 8];
     let mut p0 = [0i16; 8];
     let mut q0 = [0i16; 8];
     let mut q1 = [0i16; 8];
-    let mut q2 = [0i16; 8];
     for r in 0..8usize {
-        let s = &plane[top_q0 + r * stride - 3..][..6];
-        p2[r] = s[0] as i16;
-        p1[r] = s[1] as i16;
-        p0[r] = s[2] as i16;
-        q0[r] = s[3] as i16;
-        q1[r] = s[4] as i16;
-        q2[r] = s[5] as i16;
+        let s = &plane[top_q0 + r * stride - 2..][..4];
+        p1[r] = s[0] as i16;
+        p0[r] = s[1] as i16;
+        q0[r] = s[2] as i16;
+        q1[r] = s[3] as i16;
     }
 
     let act_a = if bs_a != 0 { 1i16 } else { 0i16 };
     let act_b = if bs_b != 0 { 1i16 } else { 0i16 };
     let active = [act_a, act_a, act_a, act_a, act_b, act_b, act_b, act_b];
+
+    let mut any_pass = 0u8;
+    for k in 0..8 {
+        let pass = (active[k] != 0)
+            & ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return;
+    }
+
+    let mut p2 = [0i16; 8];
+    let mut q2 = [0i16; 8];
+    for r in 0..8usize {
+        let base = top_q0 + r * stride;
+        p2[r] = plane[base - 3] as i16;
+        q2[r] = plane[base + 2] as i16;
+    }
     let tc0_pos = [tc0_a, tc0_a, tc0_a, tc0_a, tc0_b, tc0_b, tc0_b, tc0_b];
 
     let (np1, np0, nq0, nq1) =
@@ -199,6 +233,120 @@ fn filter_luma_v_lt4_x8(
         d[1] = np0[r] as u8;
         d[2] = nq0[r] as u8;
         d[3] = nq1[r] as u8;
+    }
+}
+
+/// Branchless 8-lane chroma `bs < 4` filter kernel (4 segments × 2 chroma samples).
+#[cfg(not(accel))]
+#[inline(always)]
+fn deblock_chroma_lt4_x8(
+    p1: [i16; 8],
+    p0: [i16; 8],
+    q0: [i16; 8],
+    q1: [i16; 8],
+    active: [i16; 8],
+    tc: [i16; 8],
+    alpha: i16,
+    beta: i16,
+) -> (bool, [i16; 8], [i16; 8]) {
+    let mut any_pass = 0u8;
+    let mut pass_arr = [false; 8];
+    for k in 0..8 {
+        let pass = (active[k] != 0)
+            & ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        pass_arr[k] = pass;
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return (false, p0, q0);
+    }
+    let mut out_p0 = [0i16; 8];
+    let mut out_q0 = [0i16; 8];
+    for k in 0..8 {
+        let delta = ((((q0[k] - p0[k]) << 2) + (p1[k] - q1[k]) + 4) >> 3)
+            .max(-tc[k])
+            .min(tc[k]);
+        let np0 = (p0[k] + delta).max(0).min(255);
+        let nq0 = (q0[k] - delta).max(0).min(255);
+        out_p0[k] = if pass_arr[k] { np0 } else { p0[k] };
+        out_q0[k] = if pass_arr[k] { nq0 } else { q0[k] };
+    }
+    (true, out_p0, out_q0)
+}
+
+#[cfg(not(accel))]
+#[inline]
+fn filter_chroma_h_lt4_x8(
+    plane: &mut [u8],
+    q0_off: usize,
+    stride: usize,
+    active: [i16; 8],
+    tc: [i16; 8],
+    alpha: i16,
+    beta: i16,
+) {
+    let r_p1 = q0_off - 2 * stride;
+    let r_p0 = q0_off - stride;
+    let r_q0 = q0_off;
+    let r_q1 = q0_off + stride;
+    let load8 = |off: usize| -> [i16; 8] {
+        let s = &plane[off..off + 8];
+        let mut a = [0i16; 8];
+        for k in 0..8 {
+            a[k] = s[k] as i16;
+        }
+        a
+    };
+    let p1 = load8(r_p1);
+    let p0 = load8(r_p0);
+    let q0 = load8(r_q0);
+    let q1 = load8(r_q1);
+    let (changed, np0, nq0) = deblock_chroma_lt4_x8(p1, p0, q0, q1, active, tc, alpha, beta);
+    if !changed {
+        return;
+    }
+    let d_p0 = &mut plane[r_p0..r_p0 + 8];
+    for k in 0..8 {
+        d_p0[k] = np0[k] as u8;
+    }
+    let d_q0 = &mut plane[r_q0..r_q0 + 8];
+    for k in 0..8 {
+        d_q0[k] = nq0[k] as u8;
+    }
+}
+
+#[cfg(not(accel))]
+#[inline]
+fn filter_chroma_v_lt4_x8(
+    plane: &mut [u8],
+    top_q0: usize,
+    stride: usize,
+    active: [i16; 8],
+    tc: [i16; 8],
+    alpha: i16,
+    beta: i16,
+) {
+    let mut p1 = [0i16; 8];
+    let mut p0 = [0i16; 8];
+    let mut q0 = [0i16; 8];
+    let mut q1 = [0i16; 8];
+    for r in 0..8usize {
+        let s = &plane[top_q0 + r * stride - 2..][..4];
+        p1[r] = s[0] as i16;
+        p0[r] = s[1] as i16;
+        q0[r] = s[2] as i16;
+        q1[r] = s[3] as i16;
+    }
+    let (changed, np0, nq0) = deblock_chroma_lt4_x8(p1, p0, q0, q1, active, tc, alpha, beta);
+    if !changed {
+        return;
+    }
+    for r in 0..8usize {
+        let d = &mut plane[top_q0 + r * stride - 1..][..2];
+        d[0] = np0[r] as u8;
+        d[1] = nq0[r] as u8;
     }
 }
 
@@ -2376,13 +2524,8 @@ pub fn filter_frame_rows(
                 // the packed derivation produces `flat_inter` AND the strengths in one
                 // traversal, so it cannot be split across the two chains.
             } else if precomputed {
-                let m = &info.bs[mb_y * mb_w + mb_x];
-                for e in 0..4 {
-                    for sg in 0..4 {
-                        bs_v[e][sg] = m.v[e][sg] as i32;
-                        bs_h[e][sg] = m.h[e][sg] as i32;
-                    }
-                }
+                // Precomputed `info.bs` is read directly per-edge below as `[u8; 4]`
+                // (avoids 32 u8->i32 copies per MB and enables single-u32 all-zero skips).
             } else if let Some(k) = fast_kind {
                 // Write i32 strengths straight into the consuming arrays. Going via
                 // `derive_mb_kind`'s packed `MbBs` cost 32 u8->i32 stores per
@@ -2407,6 +2550,11 @@ pub fn filter_frame_rows(
                 );
             }
             drop(_dg);
+            let pre_bs = if precomputed {
+                Some(&info.bs[mb_y * mb_w + mb_x])
+            } else {
+                None
+            };
             // ---- luma vertical edges (block columns 0..4) ----
             for be in 0..4usize {
                 if be == 0 && mb_x == 0 {
@@ -2420,19 +2568,30 @@ pub fn filter_frame_rows(
                     continue;
                 }
                 let mb_edge = be == 0;
-                let mut bs4 = [0i32; 4];
-                if have_bs {
-                    bs4 = bs_v[be];
+                let bs4: [i32; 4] = if let Some(m) = pre_bs {
+                    let b = m.v[be];
+                    if u32::from_ne_bytes(b) == 0 {
+                        continue;
+                    }
+                    [b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]
+                } else if have_bs {
+                    let b = bs_v[be];
+                    if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                        continue;
+                    }
+                    b
                 } else {
                     let abx = mb_x * 4 + be;
-                    for (seg, b) in bs4.iter_mut().enumerate() {
+                    let mut b = [0i32; 4];
+                    for (seg, slot) in b.iter_mut().enumerate() {
                         let aby = mb_y * 4 + seg;
-                        *b = info.bs(info.at(abx - 1, aby), info.at(abx, aby), mb_edge);
+                        *slot = info.bs(info.at(abx - 1, aby), info.at(abx, aby), mb_edge);
                     }
-                }
-                if bs4.iter().all(|&b| b == 0) {
-                    continue;
-                }
+                    if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                        continue;
+                    }
+                    b
+                };
                 // Thresholds AFTER the all-zero early-out: on real content most
                 // edges filter nothing, and computing α/β/tc0 (two clamps plus
                 // three table loads, and a neighbour QP read on MB edges) for an
@@ -2507,19 +2666,30 @@ pub fn filter_frame_rows(
                     continue;
                 }
                 let mb_edge = be == 0;
-                let mut bs4 = [0i32; 4];
-                if have_bs {
-                    bs4 = bs_h[be];
+                let bs4: [i32; 4] = if let Some(m) = pre_bs {
+                    let b = m.h[be];
+                    if u32::from_ne_bytes(b) == 0 {
+                        continue;
+                    }
+                    [b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]
+                } else if have_bs {
+                    let b = bs_h[be];
+                    if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                        continue;
+                    }
+                    b
                 } else {
                     let aby = mb_y * 4 + be;
-                    for (seg, b) in bs4.iter_mut().enumerate() {
+                    let mut b = [0i32; 4];
+                    for (seg, slot) in b.iter_mut().enumerate() {
                         let abx = mb_x * 4 + seg;
-                        *b = info.bs(info.at(abx, aby - 1), info.at(abx, aby), mb_edge);
+                        *slot = info.bs(info.at(abx, aby - 1), info.at(abx, aby), mb_edge);
                     }
-                }
-                if bs4.iter().all(|&b| b == 0) {
-                    continue;
-                }
+                    if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                        continue;
+                    }
+                    b
+                };
                 // Thresholds after the early-out — see the vertical-edge note.
                 let qpav = if mb_edge {
                     (qpy(mb_x, mb_y - 1) + qpy(mb_x, mb_y) + 1) >> 1
@@ -2683,30 +2853,57 @@ pub fn filter_frame_rows(
                         continue;
                     }
                     let mb_edge = cxe == 0;
-                    let mut bs4 = [0i32; 4];
-                    if have_bs {
-                        bs4 = bs_v[cxe / 2];
+                    let bs4: [i32; 4] = if let Some(m) = pre_bs {
+                        let b = m.v[cxe / 2];
+                        if u32::from_ne_bytes(b) == 0 {
+                            continue;
+                        }
+                        [b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]
+                    } else if have_bs {
+                        let b = bs_v[cxe / 2];
+                        if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                            continue;
+                        }
+                        b
                     } else {
                         let abx = mb_x * 4 + cxe / 2;
-                        for (seg, b) in bs4.iter_mut().enumerate() {
+                        let mut b = [0i32; 4];
+                        for (seg, slot) in b.iter_mut().enumerate() {
                             let aby = mb_y * 4 + seg;
-                            *b = info.bs(info.at(abx - 1, aby), info.at(abx, aby), mb_edge);
+                            *slot = info.bs(info.at(abx - 1, aby), info.at(abx, aby), mb_edge);
                         }
-                    }
-                    if bs4.iter().all(|&b| b == 0) {
-                        continue;
-                    }
+                        if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                            continue;
+                        }
+                        b
+                    };
                     let (alpha_c, beta_c, tc0c) =
                         chroma_thresholds(mb_edge, mb_x.wrapping_sub(1), mb_y);
                     let x = mb_x * 8 + cxe;
-                    for (seg, &bs) in bs4.iter().enumerate() {
-                        if bs == 0 {
-                            continue;
+                    if bs4[0] < 4 && bs4[1] < 4 && bs4[2] < 4 && bs4[3] < 4 {
+                        let a0 = (bs4[0] != 0) as i16;
+                        let a1 = (bs4[1] != 0) as i16;
+                        let a2 = (bs4[2] != 0) as i16;
+                        let a3 = (bs4[3] != 0) as i16;
+                        let active = [a0, a0, a1, a1, a2, a2, a3, a3];
+                        let t0 = (tc0_of(tc0c, bs4[0]) + 1) as i16;
+                        let t1 = (tc0_of(tc0c, bs4[1]) + 1) as i16;
+                        let t2 = (tc0_of(tc0c, bs4[2]) + 1) as i16;
+                        let t3 = (tc0_of(tc0c, bs4[3]) + 1) as i16;
+                        let tc = [t0, t0, t1, t1, t2, t2, t3, t3];
+                        let top_q0 = (mb_y * 8) * ccw + x;
+                        filter_chroma_v_lt4_x8(u, top_q0, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                        filter_chroma_v_lt4_x8(v, top_q0, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                    } else {
+                        for (seg, &bs) in bs4.iter().enumerate() {
+                            if bs == 0 {
+                                continue;
+                            }
+                            let tc0 = tc0_of(tc0c, bs);
+                            let top_q0 = (mb_y * 8 + seg * 2) * ccw + x;
+                            filter_chroma_v_seg(u, top_q0, ccw, bs, alpha_c, beta_c, tc0);
+                            filter_chroma_v_seg(v, top_q0, ccw, bs, alpha_c, beta_c, tc0);
                         }
-                        let tc0 = tc0_of(tc0c, bs);
-                        let top_q0 = (mb_y * 8 + seg * 2) * ccw + x;
-                        filter_chroma_v_seg(u, top_q0, ccw, bs, alpha_c, beta_c, tc0);
-                        filter_chroma_v_seg(v, top_q0, ccw, bs, alpha_c, beta_c, tc0);
                     }
                 }
                 // Horizontal chroma edges (derive bs4 once for both U and V, thresholds lazily).
@@ -2718,30 +2915,57 @@ pub fn filter_frame_rows(
                         continue;
                     }
                     let mb_edge = cye == 0;
-                    let mut bs4 = [0i32; 4];
-                    if have_bs {
-                        bs4 = bs_h[cye / 2];
+                    let bs4: [i32; 4] = if let Some(m) = pre_bs {
+                        let b = m.h[cye / 2];
+                        if u32::from_ne_bytes(b) == 0 {
+                            continue;
+                        }
+                        [b[0] as i32, b[1] as i32, b[2] as i32, b[3] as i32]
+                    } else if have_bs {
+                        let b = bs_h[cye / 2];
+                        if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                            continue;
+                        }
+                        b
                     } else {
                         let aby = mb_y * 4 + cye / 2;
-                        for (seg, b) in bs4.iter_mut().enumerate() {
+                        let mut b = [0i32; 4];
+                        for (seg, slot) in b.iter_mut().enumerate() {
                             let abx = mb_x * 4 + seg;
-                            *b = info.bs(info.at(abx, aby - 1), info.at(abx, aby), mb_edge);
+                            *slot = info.bs(info.at(abx, aby - 1), info.at(abx, aby), mb_edge);
                         }
-                    }
-                    if bs4.iter().all(|&b| b == 0) {
-                        continue;
-                    }
+                        if (b[0] | b[1] | b[2] | b[3]) == 0 {
+                            continue;
+                        }
+                        b
+                    };
                     let (alpha_c, beta_c, tc0c) =
                         chroma_thresholds(mb_edge, mb_x, mb_y.wrapping_sub(1));
                     let yy = mb_y * 8 + cye;
-                    for (seg, &bs) in bs4.iter().enumerate() {
-                        if bs == 0 {
-                            continue;
+                    if bs4[0] < 4 && bs4[1] < 4 && bs4[2] < 4 && bs4[3] < 4 {
+                        let a0 = (bs4[0] != 0) as i16;
+                        let a1 = (bs4[1] != 0) as i16;
+                        let a2 = (bs4[2] != 0) as i16;
+                        let a3 = (bs4[3] != 0) as i16;
+                        let active = [a0, a0, a1, a1, a2, a2, a3, a3];
+                        let t0 = (tc0_of(tc0c, bs4[0]) + 1) as i16;
+                        let t1 = (tc0_of(tc0c, bs4[1]) + 1) as i16;
+                        let t2 = (tc0_of(tc0c, bs4[2]) + 1) as i16;
+                        let t3 = (tc0_of(tc0c, bs4[3]) + 1) as i16;
+                        let tc = [t0, t0, t1, t1, t2, t2, t3, t3];
+                        let q0_off = yy * ccw + mb_x * 8;
+                        filter_chroma_h_lt4_x8(u, q0_off, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                        filter_chroma_h_lt4_x8(v, q0_off, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                    } else {
+                        for (seg, &bs) in bs4.iter().enumerate() {
+                            if bs == 0 {
+                                continue;
+                            }
+                            let tc0 = tc0_of(tc0c, bs);
+                            let q0_off = yy * ccw + mb_x * 8 + seg * 2;
+                            filter_chroma_h_seg(u, q0_off, ccw, bs, alpha_c, beta_c, tc0);
+                            filter_chroma_h_seg(v, q0_off, ccw, bs, alpha_c, beta_c, tc0);
                         }
-                        let tc0 = tc0_of(tc0c, bs);
-                        let q0_off = yy * ccw + mb_x * 8 + seg * 2;
-                        filter_chroma_h_seg(u, q0_off, ccw, bs, alpha_c, beta_c, tc0);
-                        filter_chroma_h_seg(v, q0_off, ccw, bs, alpha_c, beta_c, tc0);
                     }
                 }
             }

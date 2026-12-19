@@ -67,8 +67,8 @@ fn publish_filtered_rows_to_slot(
         return;
     }
     let mb_h = (ch + 15) / 16;
-    // Batch: defer watermark until even MB rows (or picture end).
-    if mb_rows < mb_h && (mb_rows & 1) != 0 {
+    // Batch: defer watermark every 4 MB rows (and always on picture end) to minimize lock/notify traffic.
+    if mb_rows < mb_h && (mb_rows & 3) != 0 {
         return;
     }
     let Some(live) = &slot.live else {
@@ -133,6 +133,24 @@ fn publish_filtered_rows_to_slot(
                 let v = plane[crate::CPAD * cs + x];
                 for y in 0..crate::CPAD {
                     plane[y * cs + x] = v;
+                }
+            }
+        }
+    }
+    if mb_rows >= mb_h {
+        let last_y = (ch - 1) + crate::LPAD;
+        for x in 0..ls {
+            let v = py[last_y * ls + x];
+            for pad in 1..=crate::LPAD {
+                py[(last_y + pad) * ls + x] = v;
+            }
+        }
+        let last_cy = (cch - 1) + crate::CPAD;
+        for plane in [&mut *pu, &mut *pv] {
+            for x in 0..cs {
+                let v = plane[last_cy * cs + x];
+                for pad in 1..=crate::CPAD {
+                    plane[(last_cy + pad) * cs + x] = v;
                 }
             }
         }
@@ -292,7 +310,22 @@ pub struct WeightTable {
 }
 
 impl WeightTable {
+    #[inline]
+    fn is_identity_luma(&self, list: usize, refi: usize) -> bool {
+        let (w, o) = self.luma[list][refi];
+        let lwd = self.luma_log2_denom;
+        o == 0 && (if lwd >= 1 { w == (1 << lwd) } else { w == 1 })
+    }
+
+    #[inline]
+    fn is_identity_chroma(&self, list: usize, refi: usize, cc: usize) -> bool {
+        let (w, o) = self.chroma[list][refi][cc];
+        let cwd = self.chroma_log2_denom;
+        o == 0 && (if cwd >= 1 { w == (1 << cwd) } else { w == 1 })
+    }
+
     /// Applies a single-list (uni-prediction) luma weight (spec §8.4.2.3.2).
+    #[inline(always)]
     fn apply_luma(&self, sample: u8, list: usize, refi: usize) -> u8 {
         let (w, o) = self.luma[list][refi];
         let lwd = self.luma_log2_denom;
@@ -305,6 +338,7 @@ impl WeightTable {
     }
 
     /// Applies a single-list (uni-prediction) chroma weight for component `cc`.
+    #[inline(always)]
     fn apply_chroma(&self, sample: u8, list: usize, refi: usize, cc: usize) -> u8 {
         let (w, o) = self.chroma[list][refi][cc];
         let cwd = self.chroma_log2_denom;
@@ -314,6 +348,65 @@ impl WeightTable {
             sample as i32 * w + o
         };
         v.clamp(0, 255) as u8
+    }
+
+    /// Vectorizable partition weight helper (skips identity weights completely).
+    #[inline]
+    fn apply_partition(
+        &self,
+        pred_y: &mut [u8; 256],
+        c_pred: &mut [[u8; 64]; 2],
+        list: usize,
+        refi: usize,
+        rx: usize,
+        ry: usize,
+        rw: usize,
+        rh: usize,
+    ) {
+        if !self.is_identity_luma(list, refi) {
+            let (w, o) = self.luma[list][refi];
+            let lwd = self.luma_log2_denom;
+            if lwd >= 1 {
+                let rnd = 1i32 << (lwd - 1);
+                for dy in 0..rh {
+                    let row = &mut pred_y[(ry + dy) * 16 + rx..(ry + dy) * 16 + rx + rw];
+                    for p in row.iter_mut() {
+                        *p = (((*p as i32 * w + rnd) >> lwd) + o).clamp(0, 255) as u8;
+                    }
+                }
+            } else {
+                for dy in 0..rh {
+                    let row = &mut pred_y[(ry + dy) * 16 + rx..(ry + dy) * 16 + rx + rw];
+                    for p in row.iter_mut() {
+                        *p = (*p as i32 * w + o).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
+        let cwd = self.chroma_log2_denom;
+        for cc in 0..2 {
+            if self.is_identity_chroma(list, refi, cc) {
+                continue;
+            }
+            let (w, o) = self.chroma[list][refi][cc];
+            if cwd >= 1 {
+                let rnd = 1i32 << (cwd - 1);
+                for dy in 0..crh {
+                    let row = &mut c_pred[cc][(cry + dy) * 8 + crx..(cry + dy) * 8 + crx + crw];
+                    for p in row.iter_mut() {
+                        *p = (((*p as i32 * w + rnd) >> cwd) + o).clamp(0, 255) as u8;
+                    }
+                }
+            } else {
+                for dy in 0..crh {
+                    let row = &mut c_pred[cc][(cry + dy) * 8 + crx..(cry + dy) * 8 + crx + crw];
+                    for p in row.iter_mut() {
+                        *p = (*p as i32 * w + o).clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -544,6 +637,11 @@ impl FrameDecoder {
         if !crate::frame_mt::row_progress_on() {
             return;
         }
+        if crate::frame_mt::row_publish_on() {
+            // Exact MV-derived per-call waits in `luma_guard_mv`/`chroma_guard_mv` handle
+            // row synchronization without stalling unrelated refs.
+            return;
+        }
         let need = crate::RefFrame::rows_needed_for_mb(mb_y, self.ch);
         crate::RefFrame::set_mc_row_need(mb_y, self.ch);
         for r in self.refs.iter().chain(self.refs1.iter()) {
@@ -565,6 +663,54 @@ impl FrameDecoder {
         if !rowdb_on() || !self.db_ena || self.flt_rows == 0 {
             return;
         }
+        // Publish colocated motion metadata incrementally (batched every 4 MB rows or
+        // picture end) so dependent B-frames never block on full picture finalize.
+        if self.b_possible
+            && (self.flt_rows >= self.mb_h || (self.flt_rows & 3) == 0)
+        {
+            if let Some(live) = &slot.live {
+                let blk_rows = self.flt_rows * 4;
+                let prev_m = slot
+                    .ready_motion_rows
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if blk_rows > prev_m {
+                    let w4 = self.mb_w * 4;
+                    let start = prev_m * w4;
+                    let end = (blk_rows * w4).min(self.mv_y.len());
+                    if start < end {
+                        let mut m = live.meta.write().unwrap();
+                        if end <= m.mv.len() {
+                            m.mv[start..end].copy_from_slice(&self.mv_y[start..end]);
+                            m.ref_idx[start..end].copy_from_slice(&self.ref_idx_y[start..end]);
+                            m.mv1[start..end].copy_from_slice(&self.mv1[start..end]);
+                            m.ref_idx1[start..end].copy_from_slice(&self.ref_idx1[start..end]);
+                            for i in start..end {
+                                let r = self.ref_idx_y[i];
+                                m.ref_poc[i] = if r >= 0 {
+                                    self.refs
+                                        .get(r as usize)
+                                        .map_or(i32::MIN, |f| f.pic_poc())
+                                } else {
+                                    i32::MIN
+                                };
+                            }
+                        }
+                    }
+                    slot.publish_ready_motion_rows(blk_rows);
+                }
+            }
+        }
+        // Row `r` (`flt_rows - 1`) still has its bottom 4 luma / 2 chroma rows modified
+        // when row `r + 1` filters its top MB edge. Only rows `0..(flt_rows - 1)` (or
+        // all `mb_h` rows at picture end) are finalized for MC reads.
+        let safe_rows = if self.flt_rows >= self.mb_h {
+            self.mb_h
+        } else {
+            self.flt_rows.saturating_sub(1)
+        };
+        if safe_rows == 0 {
+            return;
+        }
         publish_filtered_rows_to_slot(
             slot,
             &self.rec_y,
@@ -573,7 +719,7 @@ impl FrameDecoder {
             self.cw,
             self.ccw,
             self.ch,
-            self.flt_rows,
+            safe_rows,
         );
     }
 
@@ -585,6 +731,7 @@ impl FrameDecoder {
     /// Applies explicit uni-prediction weighting to a motion-compensated partition
     /// (luma `pred_y` region + the two chroma planes), if weighting is active.
     /// `list` is the reference list and `refi` the partition's reference index.
+    #[inline]
     fn weight_partition(
         &self,
         pred_y: &mut [u8; 256],
@@ -596,21 +743,8 @@ impl FrameDecoder {
         rw: usize,
         rh: usize,
     ) {
-        let Some(wt) = &self.weights else { return };
-        for dy in 0..rh {
-            for dx in 0..rw {
-                let i = (ry + dy) * 16 + (rx + dx);
-                pred_y[i] = wt.apply_luma(pred_y[i], list, refi);
-            }
-        }
-        let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
-        for cc in 0..2 {
-            for dy in 0..crh {
-                for dx in 0..crw {
-                    let i = (cry + dy) * 8 + (crx + dx);
-                    c_pred[cc][i] = wt.apply_chroma(c_pred[cc][i], list, refi, cc);
-                }
-            }
+        if let Some(wt) = &self.weights {
+            wt.apply_partition(pred_y, c_pred, list, refi, rx, ry, rw, rh);
         }
     }
 
@@ -1161,6 +1295,7 @@ impl FrameDecoder {
             cw: self.cw,
             ch: self.ch,
             ready_rows: std::sync::atomic::AtomicUsize::new(0),
+            ready_motion_rows: std::sync::atomic::AtomicUsize::new(self.ch / 4),
             live: None,
             frozen: std::sync::OnceLock::new(),
             frame_num: 0, // set by the caller (decode_slice knows frame_num)
@@ -2714,15 +2849,29 @@ impl FrameDecoder {
                     }
                     continue;
                 }
+                if nnz == 1 && l8[b8][0] != 0 {
+                    let w0 = self.scaling8.as_ref().map_or(16, |s| s[1][0]);
+                    let dc = rusty_h264_common::transform::dequant_dc_8x8(l8[b8][0], qp, w0);
+                    let delta = (dc + 32) >> 6;
+                    for dy in 0..8 {
+                        let p = &pred_y[(b8y * 8 + dy) * 16 + b8x * 8..][..8];
+                        let d = &mut self.rec_y[(py + dy) * cw + px..][..8];
+                        for k in 0..8 {
+                            d[k] = (p[k] as i32 + delta).clamp(0, 255) as u8;
+                        }
+                    }
+                    continue;
+                }
                 let raster = un_scan_8x8(&l8[b8]);
                 // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
                 let res8 = self.inv_quant8(&raster, qp, 1);
-                let predb: [i32; 64] =
-                    std::array::from_fn(|i| pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32);
-                let recon = add_residual_8x8(&res8, &predb);
                 for dy in 0..8 {
-                    let r_off = (py + dy) * cw + px;
-                    self.rec_y[r_off..r_off + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
+                    let p = &pred_y[(b8y * 8 + dy) * 16 + b8x * 8..][..8];
+                    let r = &res8[dy * 8..dy * 8 + 8];
+                    let d = &mut self.rec_y[(py + dy) * cw + px..][..8];
+                    for k in 0..8 {
+                        d[k] = (p[k] as i32 + r[k]).clamp(0, 255) as u8;
+                    }
                 }
             }
         }
@@ -2770,13 +2919,19 @@ impl FrameDecoder {
                 reconstruct_4x4_into(&deq, pred_y, p_off, 16, &mut self.rec_y, r_off, cw);
             }
         }
-        let mut c_dc = [[0i32; 4]; 2];
-        if cbp_chroma != 0 {
-            for c in 0..2 {
-                c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
-            }
-        }
         let ccw = self.ccw;
+        if cbp_chroma == 0 {
+            for dy in 0..8 {
+                let d = (mb_y * 8 + dy) * ccw + mb_x * 8;
+                self.rec_u[d..d + 8].copy_from_slice(&c_pred[0][dy * 8..dy * 8 + 8]);
+                self.rec_v[d..d + 8].copy_from_slice(&c_pred[1][dy * 8..dy * 8 + 8]);
+            }
+            return;
+        }
+        let mut c_dc = [[0i32; 4]; 2];
+        for c in 0..2 {
+            c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
+        }
         for c in 0..2 {
             for &(bx, by) in &CHROMA_4X4_SCAN_XY {
                 let mut ac_nz = false;
@@ -3159,14 +3314,14 @@ impl FrameDecoder {
             let (refi, mv) = part_mv[part];
             let reference = &self.refs[refi as usize];
             let mut tmp = [0u8; 256];
-            mc_luma_padded(&*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + rx, mb_y * 16 + ry, rw, rh, mv.0, mv.1, &mut tmp);
+            mc_luma_padded(&*reference.luma_guard_mv(mb_y * 16 + ry, rh, mv.1), reference.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + rx, mb_y * 16 + ry, rw, rh, mv.0, mv.1, &mut tmp);
             {
                 let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
                 restride(&mut pred_y, 16, rx, ry, &tmp, rw, rh);
             }
             let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
             for cc in 0..2 {
-                let rc = if cc == 0 { &*reference.chroma_guard(0, reference.ch) } else { &*reference.chroma_guard(1, reference.ch) };
+                let rc = &*reference.chroma_guard_mv(cc, mb_y * 8 + cry, crh, mv.1);
                 let mut tc = [0u8; 64];
                 mc_chroma_padded(rc, reference.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv.0, mv.1, &mut tc);
                 {
@@ -3435,7 +3590,7 @@ impl FrameDecoder {
     fn col_zero(&self, bx: usize, by: usize) -> bool {
         let Some(col) = self.refs1.first() else { return false };
         if col.live.is_some() {
-            col.wait_motion_ready();
+            col.wait_motion_rows(by + 1);
             let meta = col.live.as_ref().unwrap().meta.read().unwrap();
             if meta.long_term || meta.w4 == 0 {
                 return false;
@@ -3548,20 +3703,20 @@ impl FrameDecoder {
         let chroma_done = rusty_h264_common::inter::with_mc_scratch(|scr| match (refi0 >= 0, refi1 >= 0, full) {
             (true, false, true) => {
                 let rf = &self.refs[refi0 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 false
             }
             (false, true, true) => {
                 let rf = &self.refs1[refi1 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 false
             }
             (true, true, true) => {
                 let rf = &self.refs[refi0 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 let mut b = [0u8; 256];
                 let rf = &self.refs1[refi1 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
                 drop(_gl);
                 let _gbl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
                 // SLICE-then-zip: proving the bounds ONCE lets rustc emit the whole
@@ -3591,11 +3746,11 @@ impl FrameDecoder {
                 let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
                 if refi0 >= 0 {
                     let rf = &self.refs[refi0 as usize];
-                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut a[..rw * rh]);
+                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut a[..rw * rh]);
                 }
                 if refi1 >= 0 {
                     let rf = &self.refs1[refi1 as usize];
-                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
+                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
                 }
                 drop(_gl);
                 let _gbl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
@@ -3667,21 +3822,21 @@ impl FrameDecoder {
             match (refi0 >= 0, refi1 >= 0, full) {
                 (true, false, true) => {
                     let rf = &self.refs[refi0 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                 }
                 (false, true, true) => {
                     let rf = &self.refs1[refi1 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                 }
                 (true, true, true) => {
                     let rf = &self.refs[refi0 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                     let mut cb = [0u8; 64];
                     let rf = &self.refs1[refi1 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut cb[..crw * crh]);
                     let dst = &mut c_pred[c][cry * 8..cry * 8 + crw * crh];
                     match weights {
@@ -3701,12 +3856,12 @@ impl FrameDecoder {
                     let (mut ca, mut cb) = ([0u8; 64], [0u8; 64]);
                     if refi0 >= 0 {
                         let rf = &self.refs[refi0 as usize];
-                        let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                        let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                         mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut ca[..crw * crh]);
                     }
                     if refi1 >= 0 {
                         let rf = &self.refs1[refi1 as usize];
-                        let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                        let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                         mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut cb[..crw * crh]);
                     }
                     match (refi0 >= 0, refi1 >= 0) {
@@ -3937,7 +4092,7 @@ impl FrameDecoder {
                 let (mvcol, refpoc) = {
                     let col = &self.refs1[0];
                     if col.live.is_some() {
-                        col.wait_motion_ready();
+                        col.wait_motion_rows(mb_y * 4 + coly + 1);
                         let meta = col.live.as_ref().unwrap().meta.read().unwrap();
                         let idx = (mb_y * 4 + coly) * meta.w4 + (mb_x * 4 + colx);
                         if meta.w4 != 0 && idx < meta.mv.len() && meta.ref_poc[idx] != i32::MIN {
@@ -4325,11 +4480,11 @@ impl FrameDecoder {
             for &(px, py, srw, srh, refi, mv) in &regions[..nreg] {
                 let reference = &self.refs[refi as usize];
                 let mut tmp = [0u8; 256];
-                mc_luma_padded(&*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, srw, srh, mv.0, mv.1, &mut tmp);
+                mc_luma_padded(&*reference.luma_guard_mv(mb_y * 16 + py, srh, mv.1), reference.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, srw, srh, mv.0, mv.1, &mut tmp);
                 restride(&mut pred_y, 16, px, py, &tmp, srw, srh);
                 let (crx, cry, crw, crh) = (px / 2, py / 2, srw / 2, srh / 2);
                 for cc in 0..2 {
-                    let rc = if cc == 0 { &*reference.chroma_guard(0, reference.ch) } else { &*reference.chroma_guard(1, reference.ch) };
+                    let rc = &*reference.chroma_guard_mv(cc, mb_y * 8 + cry, crh, mv.1);
                     let mut tc = [0u8; 64];
                     mc_chroma_padded(rc, reference.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv.0, mv.1, &mut tc);
                     restride(&mut c_pred[cc], 8, crx, cry, &tc, crw, crh);
@@ -4655,10 +4810,10 @@ impl FrameDecoder {
                             // by the dominant 16×16/16×8 shapes: 256 B of `t` zeroing
                             // plus a 256 B copy per rect, for nothing.
                             if w == 16 {
-                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut pred_y[y4 * 64..y4 * 64 + w * h]));
+                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard_mv(j.mby * 16 + y4 * 4, h, mv.1), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut pred_y[y4 * 64..y4 * 64 + w * h]));
                             } else {
                                 let mut t = [0u8; 256];
-                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16 + x4 * 4, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut t[..w * h]));
+                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard_mv(j.mby * 16 + y4 * 4, h, mv.1), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16 + x4 * 4, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut t[..w * h]));
                                 let _pb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
                                 for dy in 0..h {
                                     pred_y[(y4 * 4 + dy) * 16 + x4 * 4..][..w]
@@ -4667,7 +4822,7 @@ impl FrameDecoder {
                             }
                             let (cw4, ch4) = (w4 * 2, h4 * 2);
                             for cc in 0..2 {
-                                let rc = if cc == 0 { &*reference.chroma_guard(0, reference.ch) } else { &*reference.chroma_guard(1, reference.ch) };
+                                let rc = &*reference.chroma_guard_mv(cc, j.mby * 8 + y4 * 2, ch4, mv.1);
                                 // Same full-width coincidence for chroma: cw4 == 8 rows
                                 // are contiguous in the 8-wide `c_pred` plane.
                                 if cw4 == 8 {
@@ -4722,13 +4877,18 @@ impl FrameDecoder {
                         // depends solely on the block's reference index, so the two are
                         // equivalent, and `gref` already holds it for every block
                         // regardless of which rect ladder rung ran.
-                        if self.weights.is_some() {
-                            for by in 0..4usize {
-                                for bx in 0..4usize {
-                                    let refi = gref[by * 4 + bx];
-                                    self.weight_partition(
-                                        &mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4,
-                                    );
+                        if let Some(wt) = &self.weights {
+                            let r0 = gref[0];
+                            if gref.iter().all(|&r| r == r0) {
+                                wt.apply_partition(&mut pred_y, &mut c_pred, 0, r0, 0, 0, 16, 16);
+                            } else {
+                                for by in 0..4usize {
+                                    for bx in 0..4usize {
+                                        let refi = gref[by * 4 + bx];
+                                        wt.apply_partition(
+                                            &mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -4779,11 +4939,16 @@ impl FrameDecoder {
             &mut pred_y,
             &mut c_pred,
         );
-        if self.weights.is_some() {
-            for by in 0..4usize {
-                for bx in 0..4usize {
-                    let refi = gref[by * 4 + bx];
-                    self.weight_partition(&mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4);
+        if let Some(wt) = &self.weights {
+            let r0 = gref[0];
+            if gref.iter().all(|&r| r == r0) {
+                wt.apply_partition(&mut pred_y, &mut c_pred, 0, r0, 0, 0, 16, 16);
+            } else {
+                for by in 0..4usize {
+                    for bx in 0..4usize {
+                        let refi = gref[by * 4 + bx];
+                        wt.apply_partition(&mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4);
+                    }
                 }
             }
         }
@@ -4859,7 +5024,7 @@ impl FrameDecoder {
 
         let mut pred = [0u8; 256];
         let rf0 = &self.refs[0];
-        mc_luma_padded(&*rf0.luma_guard(rf0.ch), rf0.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16, 16, 16, mv.0, mv.1, &mut pred);
+        mc_luma_padded(&*rf0.luma_guard_mv(mb_y * 16, 16, mv.1), rf0.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16, 16, 16, mv.0, mv.1, &mut pred);
         if let Some(wt) = &self.weights {
             for p in pred.iter_mut() {
                 *p = wt.apply_luma(*p, 0, 0);
@@ -4875,7 +5040,7 @@ impl FrameDecoder {
         for c in 0..2 {
             let mut pc = [0u8; 64];
             let rf0 = &self.refs[0];
-            let rc = if c == 0 { &*rf0.chroma_guard(0, rf0.ch) } else { &*rf0.chroma_guard(1, rf0.ch) };
+            let rc = &*rf0.chroma_guard_mv(c, mb_y * 8, 8, mv.1);
             mc_chroma_padded(rc, rf0.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8, 8, 8, mv.0, mv.1, &mut pc);
             if let Some(wt) = &self.weights {
                 for p in pc.iter_mut() {
@@ -5659,14 +5824,7 @@ fn cabac_exp_bypass(cab: &mut crate::cabac::Cabac, mut count: i32) -> u32 {
             break;
         }
     }
-    let mut sym2 = 0u32;
-    while count > 0 {
-        count -= 1;
-        if cab.decode_bypass() != 0 {
-            sym2 |= 1 << count;
-        }
-    }
-    sym + sym2
+    sym + cab.decode_bypass_bits(count as u32)
 }
 
 /// UEG0 coeff-level suffix (`DecodeUEGLevelCabac`): TU prefix at `ctx` (≤13) then an
@@ -5801,19 +5959,26 @@ fn parse_residual_cabac(
     let mut n = 0usize;
     let mut last_hit = false;
     let _sg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::EntSig);
-    for i in 0..maxpos {
-        // 4×4: ctxIdxInc IS the scan position. 8×8: it comes from the folded maps.
-        // NOTE (4:2:2 landmine): `(i, i)` is correct for every 4:2:0 category
-        // only because chroma-DC (cat 3) has NumC8x8 == 1 here; spec §9.3.3.1.3
-        // wants `Min(i / NumC8x8, 2)` for its sig/last ctxIdxInc, which
-        // diverges the day 4:2:2 (NumC8x8 == 2) is admitted.
-        let (mi, li) = if is8 { (SIG8X8[i] as usize, LAST8X8[i] as usize) } else { (i, i) };
-        if cab.decode_decision(map + mi) != 0 {
-            pos[n] = i as u8;
-            n += 1;
-            if cab.decode_decision(last + li) != 0 {
-                last_hit = true;
-                break;
+    if is8 {
+        for i in 0..maxpos {
+            if cab.decode_decision(402 + SIG8X8[i] as usize) != 0 {
+                pos[n] = i as u8;
+                n += 1;
+                if cab.decode_decision(417 + LAST8X8[i] as usize) != 0 {
+                    last_hit = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for i in 0..maxpos {
+            if cab.decode_decision(map + i) != 0 {
+                pos[n] = i as u8;
+                n += 1;
+                if cab.decode_decision(last + i) != 0 {
+                    last_hit = true;
+                    break;
+                }
             }
         }
     }
@@ -5932,6 +6097,14 @@ impl PixelCtx {
         if !self.db_ena || self.flt_rows == 0 {
             return;
         }
+        let safe_rows = if self.flt_rows >= self.mb_h {
+            self.mb_h
+        } else {
+            self.flt_rows.saturating_sub(1)
+        };
+        if safe_rows == 0 {
+            return;
+        }
         publish_filtered_rows_to_slot(
             slot,
             &self.rec_y,
@@ -5940,7 +6113,7 @@ impl PixelCtx {
             self.cw,
             self.ccw,
             self.mb_h * 16,
-            self.flt_rows,
+            safe_rows,
         );
     }
 
@@ -5979,6 +6152,7 @@ impl PixelCtx {
         }
     }
 
+    #[inline]
     fn weight_partition(
         &self,
         pred_y: &mut [u8; 256],
@@ -5990,21 +6164,8 @@ impl PixelCtx {
         rw: usize,
         rh: usize,
     ) {
-        let Some(wt) = &self.weights else { return };
-        for dy in 0..rh {
-            for dx in 0..rw {
-                let i = (ry + dy) * 16 + (rx + dx);
-                pred_y[i] = wt.apply_luma(pred_y[i], list, refi);
-            }
-        }
-        let (crx, cry, crw, crh) = (rx / 2, ry / 2, rw / 2, rh / 2);
-        for cc in 0..2 {
-            for dy in 0..crh {
-                for dx in 0..crw {
-                    let i = (cry + dy) * 8 + (crx + dx);
-                    c_pred[cc][i] = wt.apply_chroma(c_pred[cc][i], list, refi, cc);
-                }
-            }
+        if let Some(wt) = &self.weights {
+            wt.apply_partition(pred_y, c_pred, list, refi, rx, ry, rw, rh);
         }
     }
 
@@ -6067,10 +6228,10 @@ impl PixelCtx {
                             // by the dominant 16×16/16×8 shapes: 256 B of `t` zeroing
                             // plus a 256 B copy per rect, for nothing.
                             if w == 16 {
-                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut pred_y[y4 * 64..y4 * 64 + w * h]));
+                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard_mv(j.mby * 16 + y4 * 4, h, mv.1), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut pred_y[y4 * 64..y4 * 64 + w * h]));
                             } else {
                                 let mut t = [0u8; 256];
-                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard(reference.ch), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16 + x4 * 4, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut t[..w * h]));
+                                rusty_h264_common::inter::with_mc_scratch(|scr| rusty_h264_common::inter::mc_luma_padded_pre(scr, &*reference.luma_guard_mv(j.mby * 16 + y4 * 4, h, mv.1), reference.lstride(), crate::LPAD, cw, rh16, j.mbx * 16 + x4 * 4, j.mby * 16 + y4 * 4, w, h, mv.0, mv.1, &mut t[..w * h]));
                                 let _pb = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::PredBuf);
                                 for dy in 0..h {
                                     pred_y[(y4 * 4 + dy) * 16 + x4 * 4..][..w]
@@ -6079,7 +6240,7 @@ impl PixelCtx {
                             }
                             let (cw4, ch4) = (w4 * 2, h4 * 2);
                             for cc in 0..2 {
-                                let rc = if cc == 0 { &*reference.chroma_guard(0, reference.ch) } else { &*reference.chroma_guard(1, reference.ch) };
+                                let rc = &*reference.chroma_guard_mv(cc, j.mby * 8 + y4 * 2, ch4, mv.1);
                                 // Same full-width coincidence for chroma: cw4 == 8 rows
                                 // are contiguous in the 8-wide `c_pred` plane.
                                 if cw4 == 8 {
@@ -6134,13 +6295,18 @@ impl PixelCtx {
                         // depends solely on the block's reference index, so the two are
                         // equivalent, and `gref` already holds it for every block
                         // regardless of which rect ladder rung ran.
-                        if self.weights.is_some() {
-                            for by in 0..4usize {
-                                for bx in 0..4usize {
-                                    let refi = gref[by * 4 + bx];
-                                    self.weight_partition(
-                                        &mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4,
-                                    );
+                        if let Some(wt) = &self.weights {
+                            let r0 = gref[0];
+                            if gref.iter().all(|&r| r == r0) {
+                                wt.apply_partition(&mut pred_y, &mut c_pred, 0, r0, 0, 0, 16, 16);
+                            } else {
+                                for by in 0..4usize {
+                                    for bx in 0..4usize {
+                                        let refi = gref[by * 4 + bx];
+                                        wt.apply_partition(
+                                            &mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -6171,11 +6337,16 @@ impl PixelCtx {
             &mut pred_y,
             &mut c_pred,
         );
-        if self.weights.is_some() {
-            for by in 0..4usize {
-                for bx in 0..4usize {
-                    let refi = gref[by * 4 + bx];
-                    self.weight_partition(&mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4);
+        if let Some(wt) = &self.weights {
+            let r0 = gref[0];
+            if gref.iter().all(|&r| r == r0) {
+                wt.apply_partition(&mut pred_y, &mut c_pred, 0, r0, 0, 0, 16, 16);
+            } else {
+                for by in 0..4usize {
+                    for bx in 0..4usize {
+                        let refi = gref[by * 4 + bx];
+                        wt.apply_partition(&mut pred_y, &mut c_pred, 0, refi, bx * 4, by * 4, 4, 4);
+                    }
                 }
             }
         }
@@ -6202,7 +6373,7 @@ impl PixelCtx {
 
         let mut pred = [0u8; 256];
         let rf0 = &self.refs[0];
-        mc_luma_padded(&*rf0.luma_guard(rf0.ch), rf0.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16, 16, 16, mv.0, mv.1, &mut pred);
+        mc_luma_padded(&*rf0.luma_guard_mv(mb_y * 16, 16, mv.1), rf0.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16, 16, 16, mv.0, mv.1, &mut pred);
         if let Some(wt) = &self.weights {
             for p in pred.iter_mut() {
                 *p = wt.apply_luma(*p, 0, 0);
@@ -6218,7 +6389,7 @@ impl PixelCtx {
         for c in 0..2 {
             let mut pc = [0u8; 64];
             let rf0 = &self.refs[0];
-            let rc = if c == 0 { &*rf0.chroma_guard(0, rf0.ch) } else { &*rf0.chroma_guard(1, rf0.ch) };
+            let rc = &*rf0.chroma_guard_mv(c, mb_y * 8, 8, mv.1);
             mc_chroma_padded(rc, rf0.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8, 8, 8, mv.0, mv.1, &mut pc);
             if let Some(wt) = &self.weights {
                 for p in pc.iter_mut() {
@@ -6274,15 +6445,29 @@ impl PixelCtx {
                     }
                     continue;
                 }
+                if nnz == 1 && l8[b8][0] != 0 {
+                    let w0 = self.scaling8.as_ref().map_or(16, |s| s[1][0]);
+                    let dc = rusty_h264_common::transform::dequant_dc_8x8(l8[b8][0], qp, w0);
+                    let delta = (dc + 32) >> 6;
+                    for dy in 0..8 {
+                        let p = &pred_y[(b8y * 8 + dy) * 16 + b8x * 8..][..8];
+                        let d = &mut self.rec_y[(py + dy) * cw + px..][..8];
+                        for k in 0..8 {
+                            d[k] = (p[k] as i32 + delta).clamp(0, 255) as u8;
+                        }
+                    }
+                    continue;
+                }
                 let raster = un_scan_8x8(&l8[b8]);
                 // list 1 = INTER 8x8 luma scaling list (0 is the intra one).
                 let res8 = self.inv_quant8(&raster, qp, 1);
-                let predb: [i32; 64] =
-                    std::array::from_fn(|i| pred_y[(b8y * 8 + i / 8) * 16 + (b8x * 8 + i % 8)] as i32);
-                let recon = add_residual_8x8(&res8, &predb);
                 for dy in 0..8 {
-                    let r_off = (py + dy) * cw + px;
-                    self.rec_y[r_off..r_off + 8].copy_from_slice(&recon[dy * 8..dy * 8 + 8]);
+                    let p = &pred_y[(b8y * 8 + dy) * 16 + b8x * 8..][..8];
+                    let r = &res8[dy * 8..dy * 8 + 8];
+                    let d = &mut self.rec_y[(py + dy) * cw + px..][..8];
+                    for k in 0..8 {
+                        d[k] = (p[k] as i32 + r[k]).clamp(0, 255) as u8;
+                    }
                 }
             }
         }
@@ -6329,13 +6514,19 @@ impl PixelCtx {
                 reconstruct_4x4_into(&deq, pred_y, p_off, 16, &mut self.rec_y, r_off, cw);
             }
         }
-        let mut c_dc = [[0i32; 4]; 2];
-        if cbp_chroma != 0 {
-            for c in 0..2 {
-                c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
-            }
-        }
         let ccw = self.ccw;
+        if cbp_chroma == 0 {
+            for dy in 0..8 {
+                let d = (mb_y * 8 + dy) * ccw + mb_x * 8;
+                self.rec_u[d..d + 8].copy_from_slice(&c_pred[0][dy * 8..dy * 8 + 8]);
+                self.rec_v[d..d + 8].copy_from_slice(&c_pred[1][dy * 8..dy * 8 + 8]);
+            }
+            return;
+        }
+        let mut c_dc = [[0i32; 4]; 2];
+        for c in 0..2 {
+            c_dc[c] = self.dequant_chroma_dc(&cdc[c], qpc, 4 + c);
+        }
         for c in 0..2 {
             for &(bx, by) in &CHROMA_4X4_SCAN_XY {
                 let mut ac_nz = false;
@@ -6623,20 +6814,20 @@ impl PixelCtx {
         let chroma_done = rusty_h264_common::inter::with_mc_scratch(|scr| match (refi0 >= 0, refi1 >= 0, full) {
             (true, false, true) => {
                 let rf = &self.refs[refi0 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 false
             }
             (false, true, true) => {
                 let rf = &self.refs1[refi1 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 false
             }
             (true, true, true) => {
                 let rf = &self.refs[refi0 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut pred_y[py * 16..py * 16 + rw * rh]);
                 let mut b = [0u8; 256];
                 let rf = &self.refs1[refi1 as usize];
-                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
+                rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
                 drop(_gl);
                 let _gbl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
                 // SLICE-then-zip: proving the bounds ONCE lets rustc emit the whole
@@ -6666,11 +6857,11 @@ impl PixelCtx {
                 let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
                 if refi0 >= 0 {
                     let rf = &self.refs[refi0 as usize];
-                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut a[..rw * rh]);
+                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv0.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv0.0, mv0.1, &mut a[..rw * rh]);
                 }
                 if refi1 >= 0 {
                     let rf = &self.refs1[refi1 as usize];
-                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard(rf.ch), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
+                    rusty_h264_common::inter::mc_luma_padded_pre(scr, &*rf.luma_guard_mv(mb_y * 16 + py, rh, mv1.1), rf.lstride(), crate::LPAD, self.cw, ch, mb_x * 16 + px, mb_y * 16 + py, rw, rh, mv1.0, mv1.1, &mut b[..rw * rh]);
                 }
                 drop(_gl);
                 let _gbl = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DecBBlend);
@@ -6739,21 +6930,21 @@ impl PixelCtx {
             match (refi0 >= 0, refi1 >= 0, full) {
                 (true, false, true) => {
                     let rf = &self.refs[refi0 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                 }
                 (false, true, true) => {
                     let rf = &self.refs1[refi1 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                 }
                 (true, true, true) => {
                     let rf = &self.refs[refi0 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut c_pred[c][cry * 8..cry * 8 + crw * crh]);
                     let mut cb = [0u8; 64];
                     let rf = &self.refs1[refi1 as usize];
-                    let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                    let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                     mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut cb[..crw * crh]);
                     let dst = &mut c_pred[c][cry * 8..cry * 8 + crw * crh];
                     match weights {
@@ -6773,12 +6964,12 @@ impl PixelCtx {
                     let (mut ca, mut cb) = ([0u8; 64], [0u8; 64]);
                     if refi0 >= 0 {
                         let rf = &self.refs[refi0 as usize];
-                        let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                        let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv0.1);
                         mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv0.0, mv0.1, &mut ca[..crw * crh]);
                     }
                     if refi1 >= 0 {
                         let rf = &self.refs1[refi1 as usize];
-                        let pl = if c == 0 { &*rf.chroma_guard(0, rf.ch) } else { &*rf.chroma_guard(1, rf.ch) };
+                        let pl = &*rf.chroma_guard_mv(c, mb_y * 8 + cry, crh, mv1.1);
                         mc_chroma_padded(pl, rf.cstride(), crate::CPAD, self.ccw, cch, mb_x * 8 + crx, mb_y * 8 + cry, crw, crh, mv1.0, mv1.1, &mut cb[..crw * crh]);
                     }
                     match (refi0 >= 0, refi1 >= 0) {
@@ -6905,7 +7096,7 @@ fn coalesce_p_inter_mc(
             rusty_h264_common::inter::with_mc_scratch(|scr| {
                 rusty_h264_common::inter::mc_luma_padded_pre(
                     scr,
-                    &*reference.luma_guard(reference.ch),
+                    &*reference.luma_guard_mv(mby * 16 + y4 * 4, h, mv.1),
                     reference.lstride(),
                     crate::LPAD,
                     cw,
@@ -6924,7 +7115,7 @@ fn coalesce_p_inter_mc(
             rusty_h264_common::inter::with_mc_scratch(|scr| {
                 rusty_h264_common::inter::mc_luma_padded_pre(
                     scr,
-                    &*reference.luma_guard(reference.ch),
+                    &*reference.luma_guard_mv(mby * 16 + y4 * 4, h, mv.1),
                     reference.lstride(),
                     crate::LPAD,
                     cw,
@@ -6946,11 +7137,7 @@ fn coalesce_p_inter_mc(
         }
         let (cw4, ch4) = (w4 * 2, h4 * 2);
         for cc in 0..2 {
-            let rc = if cc == 0 {
-                &*reference.chroma_guard(0, reference.ch)
-            } else {
-                &*reference.chroma_guard(1, reference.ch)
-            };
+            let rc = &*reference.chroma_guard_mv(cc, mby * 8 + y4 * 2, ch4, mv.1);
             if cw4 == 8 {
                 mc_chroma_padded(
                     rc,

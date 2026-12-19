@@ -169,7 +169,7 @@ Following the Phase 4 dedicated runs above, a zero-`unsafe`-added SIMD auto-vect
 | --- | ---: | ---: | ---: | --- |
 | 4K AV1 8-bit (`tos_4k_av1.mp4`, 32f, 1T / 16T / 32T) | `54.51` / `192.95` / `237.08 fps` | `28.97` / `107.40` / `136.66 fps` | **`0.53×`** / **`0.56×`** / **`0.58×`** | Exact stream SHA-256 (`91cd5ea26dd6...`) 1T & 16T == FF9.1 |
 | 4K HEVC 10-bit (`tos_4k_hevc10.mp4`, 48f, 1T / 16T) | `22.82` / `173.74 fps` | `13.99` / `110.01 fps` | **`0.61×`** / **`0.63×`** | 48/48 exact frame SHA-256 set vs. FF9.1; 1T == 16T (`36e7e8f1ebb4...`) |
-| 4K H.264 High (`tos_4k_h264.mp4`, 60f / 2 GOPs, 1T / 16T) | `26.91` / `295.72 fps` | `9.10` / `33.09 fps` | **`0.34×`** / **`0.11×`** | Exact stream SHA-256 (`4d300165ef47...`) 16T == FF9.1; 60/60 1T exact |
+| 4K H.264 High (`tos_4k_h264.mp4`, 60f / 2 GOPs, 1T / 16T / 32T) | `27.19` / `298.72` / `468.93 fps` | `11.57` / `86.16` / `97.68 fps` | **`0.43×`** / **`0.29×`** / **`0.21×`** | Exact stream SHA-256 (`4d300165ef47...`) 16T & 32T == FF9.1; 60/60 1T exact |
 
 ### 2.10 Consistency Across SoundKit's Audio Stack
 
