@@ -11,7 +11,10 @@
 //! Measure with `bench/pinmt.ps1` — not the 1T CPU race.
 
 use crate::params::{Pps, Sps};
-use crate::{DecodeError, Decoder, DetachedMarking, PocState, Ref, RefFrame};
+use crate::{
+    parse_pred_weight_table, parse_ref_pic_list_modification, DecodeError, Decoder,
+    DetachedMarking, Mmco, PocState, Ref, RefFrame,
+};
 use rusty_h264_common::nal::{emulation_unprevent, split_annex_b};
 use rusty_h264_common::{BitReader, NalUnitType, YuvFrame};
 use std::collections::HashMap;
@@ -41,10 +44,6 @@ pub(crate) fn row_progress_on() -> bool {
 pub(crate) fn row_publish_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PUB").is_none_or(|v| v != "0"))
-}
-
-fn dep_allows_early(inflight: &HashMap<usize, Ref>, d: usize) -> bool {
-    inflight.contains_key(&d)
 }
 
 struct PicPacket<'a> {
@@ -163,46 +162,147 @@ fn assemble<'a>(
     Ok((sps_map, pps_map, pics, max_refs))
 }
 
-/// Advance POC state from the first slice of a picture (submit-thread copy).
-/// Returns `(frame_num, pic_poc)` for progress-slot identity.
-fn advance_poc(
+struct SubmitMeta {
+    frame_num: u32,
+    pic_poc: i32,
+    poc_for_worker: PocState,
+    log2_max_fn: u32,
+    max_refs: usize,
+    gaps_allowed: bool,
+    idr_long_term: bool,
+    mmco_ops: Vec<Mmco>,
+}
+
+/// Parse slice header(s) on the submit thread through `dec_ref_pic_marking` so
+/// Frame-MT can maintain an exact submit-time DPB (including B-pyramid MMCO).
+fn parse_submit_meta(
     poc: &mut PocState,
-    sps: &HashMap<u32, Sps>,
-    pps: &HashMap<u32, Pps>,
+    sps_map: &HashMap<u32, Sps>,
+    pps_map: &HashMap<u32, Pps>,
     packet: &PicPacket<'_>,
-) -> Result<(u32, i32), DecodeError> {
-    let nal = packet.nals.first().ok_or(DecodeError::Truncated)?;
-    let nal_ref_idc = (nal[0] >> 5) & 3;
-    let is_idr = NalUnitType::from_id(nal[0]) == NalUnitType::IdrSlice;
-    let hdr_end = nal.len().min(65);
-    let rbsp = emulation_unprevent(&nal[1..hdr_end]);
-    let mut r = BitReader::new(&rbsp);
-    let _first_mb = r.read_ue()?;
-    let _slice_type = r.read_ue()?;
-    let pps_id = r.read_ue()?;
-    let pps = pps.get(&pps_id).ok_or(DecodeError::MissingParameterSet)?;
-    let sps = sps
-        .get(&pps.seq_parameter_set_id)
-        .ok_or(DecodeError::MissingParameterSet)?;
-    let frame_num = r.read_bits(sps.log2_max_frame_num)?;
-    if is_idr {
-        let _idr_pic_id = r.read_ue()?;
-    }
-    let mut poc_lsb = 0u32;
-    let mut delta_poc_bottom = 0i32;
-    if sps.pic_order_cnt_type == 0 {
-        poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
-        if pps.bottom_field_pic_order_present {
-            delta_poc_bottom = r.read_se()?;
+) -> Result<SubmitMeta, DecodeError> {
+    let poc_for_worker = poc.clone();
+    let mut frame_num = 0u32;
+    let mut pic_poc = 0i32;
+    let mut log2_max_fn = 4u32;
+    let mut max_refs = 1usize;
+    let mut gaps_allowed = false;
+    let mut idr_long_term = false;
+    let mut mmco_ops: Vec<Mmco> = Vec::new();
+
+    for (slice_idx, &nal) in packet.nals.iter().enumerate() {
+        if nal.is_empty() {
+            return Err(DecodeError::Truncated);
         }
-    } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
-        let _ = r.read_se()?;
-        if pps.bottom_field_pic_order_present {
+        let nal_ref_idc = (nal[0] >> 5) & 3;
+        let is_idr = NalUnitType::from_id(nal[0]) == NalUnitType::IdrSlice;
+        let hdr_end = nal.len().min(512);
+        let rbsp = emulation_unprevent(&nal[1..hdr_end]);
+        let mut r = BitReader::new(&rbsp);
+        let _first_mb = r.read_ue()?;
+        let slice_type = r.read_ue()?;
+        let is_p = matches!(slice_type, 0 | 5);
+        let is_b = matches!(slice_type, 1 | 6);
+        let pps_id = r.read_ue()?;
+        let pps = pps_map.get(&pps_id).ok_or(DecodeError::MissingParameterSet)?;
+        let sps = sps_map
+            .get(&pps.seq_parameter_set_id)
+            .ok_or(DecodeError::MissingParameterSet)?;
+        let fn_cur = r.read_bits(sps.log2_max_frame_num)?;
+        if is_idr {
+            let _idr_pic_id = r.read_ue()?;
+        }
+        let mut poc_lsb = 0u32;
+        let mut delta_poc_bottom = 0i32;
+        if sps.pic_order_cnt_type == 0 {
+            poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
+            if pps.bottom_field_pic_order_present {
+                delta_poc_bottom = r.read_se()?;
+            }
+        } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
             let _ = r.read_se()?;
+            if pps.bottom_field_pic_order_present {
+                let _ = r.read_se()?;
+            }
+        }
+        if slice_idx == 0 {
+            frame_num = fn_cur;
+            log2_max_fn = sps.log2_max_frame_num;
+            max_refs = sps.max_num_ref_frames.max(1) as usize;
+            gaps_allowed = sps.gaps_in_frame_num_allowed;
+            pic_poc = poc.compute_poc(sps, is_idr, nal_ref_idc, fn_cur, poc_lsb, delta_poc_bottom);
+        }
+        if pps.redundant_pic_cnt_present_flag {
+            let redundant = r.read_ue()?;
+            if redundant != 0 {
+                continue;
+            }
+        }
+        if nal_ref_idc == 0 {
+            continue;
+        }
+        if is_b {
+            let _direct_spatial = r.read_bit()?;
+        }
+        let mut num_ref_idx_l0 = pps.num_ref_idx_l0_default as usize;
+        if is_p || is_b {
+            if r.read_bit()? {
+                num_ref_idx_l0 = (r.read_ue()? + 1) as usize;
+                if is_b {
+                    let _ = r.read_ue()?;
+                }
+            }
+            if r.read_bit()? {
+                let mut tmp = Vec::new();
+                parse_ref_pic_list_modification(&mut r, &mut tmp)?;
+            }
+            if is_b && r.read_bit()? {
+                let mut tmp = Vec::new();
+                parse_ref_pic_list_modification(&mut r, &mut tmp)?;
+            }
+        }
+        if is_p && pps.weighted_pred {
+            let _ = parse_pred_weight_table(&mut r, num_ref_idx_l0, 0, false)?;
+        } else if is_b && pps.weighted_bipred_idc == 1 {
+            return Err(DecodeError::Unsupported("explicit B weighted prediction"));
+        }
+        if is_idr {
+            let _no_output = r.read_bit()?;
+            idr_long_term |= r.read_bit()?;
+        } else if r.read_bit()? {
+            loop {
+                let op = r.read_ue()?;
+                match op {
+                    0 => break,
+                    1 => mmco_ops.push(Mmco::Unref(r.read_ue()?)),
+                    2 => mmco_ops.push(Mmco::UnrefLong(r.read_ue()?)),
+                    3 => {
+                        let diff = r.read_ue()?;
+                        let idx = r.read_ue()?;
+                        mmco_ops.push(Mmco::AssignLong(diff, idx));
+                    }
+                    4 => mmco_ops.push(Mmco::MaxLong(r.read_ue()?)),
+                    5 => mmco_ops.push(Mmco::Reset),
+                    6 => mmco_ops.push(Mmco::CurrentLong(r.read_ue()?)),
+                    _ => return Err(DecodeError::Unsupported("invalid MMCO")),
+                }
+                if mmco_ops.len() > 128 {
+                    return Err(DecodeError::Truncated);
+                }
+            }
         }
     }
-    let pic_poc = poc.compute_poc(sps, is_idr, nal_ref_idc, frame_num, poc_lsb, delta_poc_bottom);
-    Ok((frame_num, pic_poc))
+
+    Ok(SubmitMeta {
+        frame_num,
+        pic_poc,
+        poc_for_worker,
+        log2_max_fn,
+        max_refs,
+        gaps_allowed,
+        idr_long_term,
+        mmco_ops,
+    })
 }
 
 fn decode_pic_detached_reuse(
@@ -240,44 +340,6 @@ fn decode_pic_detached_reuse(
         new_ref,
         marking,
     })
-}
-
-fn snapshot_refs(
-    dpb: &[Ref],
-    pics: &[PicPacket<'_>],
-    inflight: &HashMap<usize, Ref>,
-    deps: &[usize],
-    ref_done: &[bool],
-    row_progress: bool,
-    max_refs: usize,
-    clear_dpb_for_new_gop: bool,
-) -> Vec<Ref> {
-    let mut refs = if clear_dpb_for_new_gop {
-        Vec::new()
-    } else {
-        dpb.to_vec()
-    };
-    if !row_progress {
-        return refs;
-    }
-    // Insert unfinished deps oldest-to-newest at index 0 so the newest
-    // reference ends up at index 0 (DPB is most-recent-first), then enforce
-    // sliding-window capacity `max_refs`.
-    for &d in deps.iter() {
-        if ref_done[d] {
-            continue;
-        }
-        if let Some(arc) = inflight.get(&d) {
-            if !refs.iter().any(|r| std::sync::Arc::ptr_eq(r, arc)) {
-                refs.insert(0, arc.clone());
-            }
-        }
-    }
-    if max_refs > 0 && refs.len() > max_refs {
-        refs.truncate(max_refs);
-    }
-    let _ = pics;
-    refs
 }
 
 pub(crate) fn decode_stream_threaded(
@@ -511,7 +573,7 @@ fn decode_pics_frame_mt(
     sps: &HashMap<u32, Sps>,
     pps: &HashMap<u32, Pps>,
     pics: &[PicPacket<'_>],
-    max_refs: usize,
+    _max_refs: usize,
     threads: usize,
     row_progress: bool,
     mut sink: impl FnMut(YuvFrame),
@@ -541,6 +603,7 @@ fn decode_pics_frame_mt(
                     let Ok((idx, refs, prev_fn, poc_st, progress)) = msg else {
                         break;
                     };
+                    let progress_abort = progress.clone();
                     let mut out = match decode_pic_detached_reuse(
                         &mut d,
                         refs,
@@ -551,6 +614,9 @@ fn decode_pics_frame_mt(
                     ) {
                         Ok(o) => o,
                         Err(e) => {
+                            if let Some(slot) = progress_abort {
+                                slot.mark_aborted();
+                            }
                             let _ = res_tx.send(Err(e));
                             break;
                         }
@@ -565,75 +631,105 @@ fn decode_pics_frame_mt(
         drop(res_tx);
 
         let mut commit_dec = Decoder::default();
+        let mut submit_dec = Decoder::default();
         let mut ref_done = vec![false; n];
         let mut dpb: Vec<Ref> = Vec::new();
         let mut inflight: HashMap<usize, Ref> = HashMap::new();
-        let mut submit_prev_ref_fn = 0u32;
-        let mut last_submitted_idr: Option<usize> = None;
         let mut submit_poc = PocState::default();
         let mut next_submit = 0usize;
         let mut next_commit = 0usize;
         let mut inflight_n = 0usize;
         let mut pending: HashMap<usize, JobOut> = HashMap::new();
+        let mut parsed_meta: Option<(usize, SubmitMeta)> = None;
         let mut frames_out = 0usize;
         let mut gop: Vec<(i32, YuvFrame)> = Vec::new();
 
         while next_commit < n {
             while next_submit < n && inflight_n < threads * 2 {
-                let deps_ok = pics[next_submit].dep_refs.iter().all(|&d| {
-                    ref_done[d] || (row_progress && dep_allows_early(&inflight, d))
-                });
-                if !deps_ok {
-                    break;
+                if !row_progress {
+                    let deps_ok = pics[next_submit].dep_refs.iter().all(|&d| ref_done[d]);
+                    if !deps_ok {
+                        break;
+                    }
                 }
-                if pics[next_submit].is_idr {
-                    last_submitted_idr = Some(next_submit);
-                    submit_prev_ref_fn = 0;
+                if parsed_meta.as_ref().is_none_or(|(idx, _)| *idx != next_submit) {
+                    let meta = parse_submit_meta(&mut submit_poc, sps, pps, &pics[next_submit])?;
+                    parsed_meta = Some((next_submit, meta));
                 }
-                let poc_for_worker = submit_poc.clone();
-                let (frame_num, pic_poc) =
-                    advance_poc(&mut submit_poc, &sps, &pps, &pics[next_submit])?;
+                let (_, meta) = parsed_meta.as_ref().unwrap();
+
+                if row_progress {
+                    // MMCO AssignLong / Reset mutate an existing reference's identity
+                    // in-place; drain prior in-flight workers before applying them.
+                    let mutates_existing = meta
+                        .mmco_ops
+                        .iter()
+                        .any(|op| matches!(op, Mmco::AssignLong(_, _) | Mmco::Reset));
+                    if mutates_existing && !inflight.is_empty() {
+                        break;
+                    }
+                }
+
+                let (_, meta) = parsed_meta.take().unwrap();
+                let is_idr = pics[next_submit].is_idr;
+                if is_idr {
+                    submit_dec.refs.clear();
+                    submit_dec.prev_ref_frame_num = 0;
+                } else if meta.gaps_allowed {
+                    submit_dec.insert_frame_num_gaps(
+                        meta.frame_num,
+                        1u32 << meta.log2_max_fn,
+                        meta.max_refs,
+                        pics[next_submit].cw,
+                        pics[next_submit].ch,
+                    );
+                }
+
+                let worker_prev_fn = submit_dec.prev_ref_frame_num;
+                let refs = if is_idr {
+                    Vec::new()
+                } else if row_progress {
+                    submit_dec.refs.clone()
+                } else {
+                    dpb.clone()
+                };
 
                 let progress = if row_progress && pics[next_submit].is_ref {
-                    let mut slot = RefFrame::new_progress_slot(
+                    let slot = RefFrame::new_progress_slot(
                         pics[next_submit].cw,
                         pics[next_submit].ch,
                         pics[next_submit].b_possible,
                         pics[next_submit].mb_w,
                     );
-                    RefFrame::init_progress_identity(&mut slot, frame_num, pic_poc);
+                    RefFrame::init_progress_identity(
+                        &slot,
+                        meta.frame_num,
+                        meta.pic_poc,
+                        meta.idr_long_term,
+                        0,
+                    );
                     inflight.insert(next_submit, slot.clone());
+                    submit_dec.prev_ref_frame_num = submit_dec.apply_ref_marking_arc(
+                        slot.clone(),
+                        &meta.mmco_ops,
+                        meta.frame_num,
+                        meta.log2_max_fn,
+                        meta.max_refs,
+                    );
                     Some(slot)
                 } else {
+                    if pics[next_submit].is_ref {
+                        submit_dec.prev_ref_frame_num = meta.frame_num;
+                    }
                     None
                 };
 
-                let clear_dpb_for_new_gop =
-                    last_submitted_idr.is_some_and(|idr| next_commit <= idr);
-                let refs = if pics[next_submit].is_idr {
-                    Vec::new()
-                } else {
-                    snapshot_refs(
-                        &dpb,
-                        &pics,
-                        &inflight,
-                        &pics[next_submit].dep_refs,
-                        &ref_done,
-                        row_progress,
-                        max_refs,
-                        clear_dpb_for_new_gop,
-                    )
-                };
-                let worker_prev_fn = submit_prev_ref_fn;
-                if pics[next_submit].is_ref {
-                    submit_prev_ref_fn = frame_num;
-                }
                 if job_tx
                     .send((
                         next_submit,
                         refs,
                         worker_prev_fn,
-                        poc_for_worker,
+                        meta.poc_for_worker,
                         progress,
                     ))
                     .is_err()
@@ -662,10 +758,12 @@ fn decode_pics_frame_mt(
                 }
                 if let Some(r) = job.new_ref.take() {
                     r.mark_fully_ready();
-                    if let Some(marking) = job.marking.take() {
-                        commit_dec.refs = std::mem::take(&mut dpb);
-                        commit_dec.commit_detached_marking(r, marking)?;
-                        dpb = std::mem::take(&mut commit_dec.refs);
+                    if !row_progress {
+                        if let Some(marking) = job.marking.take() {
+                            commit_dec.refs = std::mem::take(&mut dpb);
+                            commit_dec.commit_detached_marking(r, marking)?;
+                            dpb = std::mem::take(&mut commit_dec.refs);
+                        }
                     }
                     inflight.remove(&next_commit);
                     ref_done[next_commit] = true;

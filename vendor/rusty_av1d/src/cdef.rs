@@ -20,7 +20,7 @@ use crate::include::common::bitdepth::bpc_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 use crate::include::common::bitdepth::BPC;
 use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
-use crate::include::common::intops::{apply_sign, iclip};
+use crate::include::common::intops::apply_sign;
 use crate::include::dav1d::picture::{
     FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
 };
@@ -361,8 +361,19 @@ fn cdef_slice<const W: usize>(tmp: &[i16; TMP_STRIDE * TMP_STRIDE], off: usize) 
     tmp[off..off + W].try_into().unwrap()
 }
 
+/// Pack two 4-pixel rows (`y` and `y + 1`) into a single 8-lane `[i16; 8]` vector
+/// so 4x4 and 4x8 CDEF blocks execute at full 128-bit NEON/SSE2 width.
+#[inline(always)]
+fn cdef_slice_4x2(tmp: &[i16; TMP_STRIDE * TMP_STRIDE], off: usize) -> [i16; 8] {
+    let a: &[i16; 4] = tmp[off..off + 4].try_into().unwrap();
+    let b: &[i16; 4] = tmp[off + TMP_STRIDE..off + TMP_STRIDE + 4]
+        .try_into()
+        .unwrap();
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
 #[inline(never)]
-fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
+pub(crate) fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
     dst: Rav1dPictureDataComponentOffset,
     left: &[LeftPixelRow2px<BD::Pixel>; 8],
     top: CdefTop,
@@ -387,7 +398,11 @@ fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
     let dst_stride = dst.pixel_stride::<BD>();
 
     if pri_strength != 0 {
-        let bitdepth_min_8 = bd.bitdepth() - 8;
+        let bitdepth_min_8 = if BD::BITDEPTH == 8 {
+            0
+        } else {
+            bd.bitdepth() - 8
+        };
         let pri_tap0 = (4 - ((pri_strength >> bitdepth_min_8) & 1)) as i16;
         let pri_tap1 = (pri_tap0 & 3) | 2;
         let pri_shift = cmp::max(0, damping - pri_strength.ilog2() as c_int).min(15) as u32;
@@ -414,121 +429,204 @@ fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
                     && o3_1.abs() <= 26
             );
 
-            for y in 0..H {
-                let row_base = y * TMP_STRIDE + tmp_offset;
-                let px = *cdef_slice::<W>(&tmp, row_base);
-                let mut sum = [0i16; W];
-                let mut vmin = [0u16; W];
-                for i in 0..W {
-                    vmin[i] = px[i] as u16;
+            if W == 4 {
+                for y in (0..H).step_by(2) {
+                    let row_base = y * TMP_STRIDE + tmp_offset;
+                    let px = cdef_slice_4x2(&tmp, row_base);
+                    let mut sum = [0i16; 8];
+                    let mut vmin = [0u16; 8];
+                    for i in 0..8 {
+                        vmin[i] = px[i] as u16;
+                    }
+                    let mut vmax = px;
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o1_0));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o1_0));
+                    cdef_pair_acc(&px, &pa, &pb, pri_str, pri_shift, pri_tap0, &mut sum, &mut vmin, &mut vmax);
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o1_1));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o1_1));
+                    cdef_pair_acc(&px, &pa, &pb, pri_str, pri_shift, pri_tap1, &mut sum, &mut vmin, &mut vmax);
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o2_0));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o2_0));
+                    cdef_pair_acc(&px, &pa, &pb, sec_str, sec_shift, 2, &mut sum, &mut vmin, &mut vmax);
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o3_0));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o3_0));
+                    cdef_pair_acc(&px, &pa, &pb, sec_str, sec_shift, 2, &mut sum, &mut vmin, &mut vmax);
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o2_1));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o2_1));
+                    cdef_pair_acc(&px, &pa, &pb, sec_str, sec_shift, 1, &mut sum, &mut vmin, &mut vmax);
+
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o3_1));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o3_1));
+                    cdef_pair_acc(&px, &pa, &pb, sec_str, sec_shift, 1, &mut sum, &mut vmin, &mut vmax);
+
+                    let mut out = [0u16; 8];
+                    for x in 0..8 {
+                        let s = sum[x];
+                        let adj = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                        out[x] = adj.max(vmin[x] as i16).min(vmax[x]) as u16;
+                    }
+                    let drow0 = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(4);
+                    let drow0: &mut [BD::Pixel; 4] = (&mut drow0[..4]).try_into().unwrap();
+                    for x in 0..4 {
+                        drow0[x] = out[x].as_::<BD::Pixel>();
+                    }
+                    let drow1 = &mut *(dst + ((y + 1) as isize * dst_stride)).slice_mut::<BD>(4);
+                    let drow1: &mut [BD::Pixel; 4] = (&mut drow1[..4]).try_into().unwrap();
+                    for x in 0..4 {
+                        drow1[x] = out[x + 4].as_::<BD::Pixel>();
+                    }
                 }
-                let mut vmax = px;
+            } else {
+                for y in 0..H {
+                    let row_base = y * TMP_STRIDE + tmp_offset;
+                    let px = *cdef_slice::<W>(&tmp, row_base);
+                    let mut sum = [0i16; W];
+                    let mut vmin = [0u16; W];
+                    for i in 0..W {
+                        vmin[i] = px[i] as u16;
+                    }
+                    let mut vmax = px;
 
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
-                    pri_str,
-                    pri_shift,
-                    pri_tap0,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
-                    pri_str,
-                    pri_shift,
-                    pri_tap1,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
-                    sec_str,
-                    sec_shift,
-                    2,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
-                    sec_str,
-                    sec_shift,
-                    2,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
-                    sec_str,
-                    sec_shift,
-                    1,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
-                cdef_pair_acc(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
-                    sec_str,
-                    sec_shift,
-                    1,
-                    &mut sum,
-                    &mut vmin,
-                    &mut vmax,
-                );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
+                        pri_str,
+                        pri_shift,
+                        pri_tap0,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
+                        pri_str,
+                        pri_shift,
+                        pri_tap1,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
+                        sec_str,
+                        sec_shift,
+                        2,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
+                        sec_str,
+                        sec_shift,
+                        2,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
+                        sec_str,
+                        sec_shift,
+                        1,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
+                    cdef_pair_acc(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
+                        sec_str,
+                        sec_shift,
+                        1,
+                        &mut sum,
+                        &mut vmin,
+                        &mut vmax,
+                    );
 
-                let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-                let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
-                for x in 0..W {
-                    let s = sum[x];
-                    let adj = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
-                    drow[x] = (adj.clamp(vmin[x] as i16, vmax[x]) as u16).as_::<BD::Pixel>();
+                    let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
+                    let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
+                    for x in 0..W {
+                        let s = sum[x];
+                        let adj = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                        drow[x] = (adj.max(vmin[x] as i16).min(vmax[x]) as u16).as_::<BD::Pixel>();
+                    }
                 }
             }
         } else {
             assert!(o1_0.abs() <= 26 && o1_1.abs() <= 26);
-            for y in 0..H {
-                let row_base = y * TMP_STRIDE + tmp_offset;
-                let px = *cdef_slice::<W>(&tmp, row_base);
-                let mut sum = [0i16; W];
-                cdef_pair_sum_only(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
-                    pri_str,
-                    pri_shift,
-                    pri_tap0,
-                    &mut sum,
-                );
-                cdef_pair_sum_only(
-                    &px,
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
-                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
-                    pri_str,
-                    pri_shift,
-                    pri_tap1,
-                    &mut sum,
-                );
-                let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-                let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
-                for x in 0..W {
-                    let s = sum[x];
-                    let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
-                    drow[x] = (out as u16).as_::<BD::Pixel>();
+            if W == 4 {
+                for y in (0..H).step_by(2) {
+                    let row_base = y * TMP_STRIDE + tmp_offset;
+                    let px = cdef_slice_4x2(&tmp, row_base);
+                    let mut sum = [0i16; 8];
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o1_0));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o1_0));
+                    cdef_pair_sum_only(&px, &pa, &pb, pri_str, pri_shift, pri_tap0, &mut sum);
+                    let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o1_1));
+                    let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o1_1));
+                    cdef_pair_sum_only(&px, &pa, &pb, pri_str, pri_shift, pri_tap1, &mut sum);
+                    let mut out = [0u16; 8];
+                    for x in 0..8 {
+                        let s = sum[x];
+                        out[x] = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4) as u16;
+                    }
+                    let drow0 = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(4);
+                    let drow0: &mut [BD::Pixel; 4] = (&mut drow0[..4]).try_into().unwrap();
+                    for x in 0..4 {
+                        drow0[x] = out[x].as_::<BD::Pixel>();
+                    }
+                    let drow1 = &mut *(dst + ((y + 1) as isize * dst_stride)).slice_mut::<BD>(4);
+                    let drow1: &mut [BD::Pixel; 4] = (&mut drow1[..4]).try_into().unwrap();
+                    for x in 0..4 {
+                        drow1[x] = out[x + 4].as_::<BD::Pixel>();
+                    }
+                }
+            } else {
+                for y in 0..H {
+                    let row_base = y * TMP_STRIDE + tmp_offset;
+                    let px = *cdef_slice::<W>(&tmp, row_base);
+                    let mut sum = [0i16; W];
+                    cdef_pair_sum_only(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_0)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_0)),
+                        pri_str,
+                        pri_shift,
+                        pri_tap0,
+                        &mut sum,
+                    );
+                    cdef_pair_sum_only(
+                        &px,
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o1_1)),
+                        cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o1_1)),
+                        pri_str,
+                        pri_shift,
+                        pri_tap1,
+                        &mut sum,
+                    );
+                    let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
+                    let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
+                    for x in 0..W {
+                        let s = sum[x];
+                        let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                        drow[x] = (out as u16).as_::<BD::Pixel>();
+                    }
                 }
             }
         }
@@ -541,52 +639,87 @@ fn cdef_filter_block_rust<BD: BitDepth, const W: usize, const H: usize>(
         let o3_1 = DAV1D_CDEF_DIRECTIONS[dir + 0][1] as isize;
         assert!(o2_0.abs() <= 26 && o2_1.abs() <= 26 && o3_0.abs() <= 26 && o3_1.abs() <= 26);
 
-        for y in 0..H {
-            let row_base = y * TMP_STRIDE + tmp_offset;
-            let px = *cdef_slice::<W>(&tmp, row_base);
-            let mut sum = [0i16; W];
-            cdef_pair_sum_only(
-                &px,
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
-                sec_str,
-                sec_shift,
-                2,
-                &mut sum,
-            );
-            cdef_pair_sum_only(
-                &px,
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
-                sec_str,
-                sec_shift,
-                2,
-                &mut sum,
-            );
-            cdef_pair_sum_only(
-                &px,
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
-                sec_str,
-                sec_shift,
-                1,
-                &mut sum,
-            );
-            cdef_pair_sum_only(
-                &px,
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
-                cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
-                sec_str,
-                sec_shift,
-                1,
-                &mut sum,
-            );
-            let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
-            let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
-            for x in 0..W {
-                let s = sum[x];
-                let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
-                drow[x] = (out as u16).as_::<BD::Pixel>();
+        if W == 4 {
+            for y in (0..H).step_by(2) {
+                let row_base = y * TMP_STRIDE + tmp_offset;
+                let px = cdef_slice_4x2(&tmp, row_base);
+                let mut sum = [0i16; 8];
+                let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o2_0));
+                let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o2_0));
+                cdef_pair_sum_only(&px, &pa, &pb, sec_str, sec_shift, 2, &mut sum);
+                let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o3_0));
+                let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o3_0));
+                cdef_pair_sum_only(&px, &pa, &pb, sec_str, sec_shift, 2, &mut sum);
+                let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o2_1));
+                let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o2_1));
+                cdef_pair_sum_only(&px, &pa, &pb, sec_str, sec_shift, 1, &mut sum);
+                let pa = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(o3_1));
+                let pb = cdef_slice_4x2(&tmp, row_base.wrapping_add_signed(-o3_1));
+                cdef_pair_sum_only(&px, &pa, &pb, sec_str, sec_shift, 1, &mut sum);
+                let mut out = [0u16; 8];
+                for x in 0..8 {
+                    let s = sum[x];
+                    out[x] = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4) as u16;
+                }
+                let drow0 = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(4);
+                let drow0: &mut [BD::Pixel; 4] = (&mut drow0[..4]).try_into().unwrap();
+                for x in 0..4 {
+                    drow0[x] = out[x].as_::<BD::Pixel>();
+                }
+                let drow1 = &mut *(dst + ((y + 1) as isize * dst_stride)).slice_mut::<BD>(4);
+                let drow1: &mut [BD::Pixel; 4] = (&mut drow1[..4]).try_into().unwrap();
+                for x in 0..4 {
+                    drow1[x] = out[x + 4].as_::<BD::Pixel>();
+                }
+            }
+        } else {
+            for y in 0..H {
+                let row_base = y * TMP_STRIDE + tmp_offset;
+                let px = *cdef_slice::<W>(&tmp, row_base);
+                let mut sum = [0i16; W];
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_0)),
+                    sec_str,
+                    sec_shift,
+                    2,
+                    &mut sum,
+                );
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_0)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_0)),
+                    sec_str,
+                    sec_shift,
+                    2,
+                    &mut sum,
+                );
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o2_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o2_1)),
+                    sec_str,
+                    sec_shift,
+                    1,
+                    &mut sum,
+                );
+                cdef_pair_sum_only(
+                    &px,
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(o3_1)),
+                    cdef_slice::<W>(&tmp, row_base.wrapping_add_signed(-o3_1)),
+                    sec_str,
+                    sec_shift,
+                    1,
+                    &mut sum,
+                );
+                let drow = &mut *(dst + (y as isize * dst_stride)).slice_mut::<BD>(W);
+                let drow: &mut [BD::Pixel; W] = (&mut drow[..W]).try_into().unwrap();
+                for x in 0..W {
+                    let s = sum[x];
+                    let out = px[x].wrapping_add((s.wrapping_add(s >> 15).wrapping_add(8)) >> 4);
+                    drow[x] = (out as u16).as_::<BD::Pixel>();
+                }
             }
         }
     }
@@ -656,12 +789,16 @@ unsafe extern "C" fn cdef_find_dir_c_erased<BD: BitDepth>(
     cdef_find_dir_rust(img, variance, bd)
 }
 
-fn cdef_find_dir_rust<BD: BitDepth>(
+pub(crate) fn cdef_find_dir_rust<BD: BitDepth>(
     img: Rav1dPictureDataComponentOffset,
     variance: &mut c_uint,
     bd: BD,
 ) -> c_int {
-    let bitdepth_min_8 = bd.bitdepth() - 8;
+    let bitdepth_min_8 = if BD::BITDEPTH == 8 {
+        0
+    } else {
+        bd.bitdepth() - 8
+    };
     let stride = img.pixel_stride::<BD>();
     let mut partial_sum_hv = [[0i16; 8]; 2];
     let mut partial_sum_diag = [[0i16; 16]; 2];
@@ -671,8 +808,14 @@ fn cdef_find_dir_rust<BD: BitDepth>(
         let row_slice = &*(img + (y as isize * stride)).slice::<BD>(8);
         let row_src: &[BD::Pixel; 8] = (&row_slice[..8]).try_into().unwrap();
         let mut row = [0i16; 8];
-        for x in 0..8 {
-            row[x] = ((row_src[x].as_::<c_int>() >> bitdepth_min_8) - 128) as i16;
+        if BD::BITDEPTH == 8 {
+            for x in 0..8 {
+                row[x] = row_src[x].as_::<i16>() - 128;
+            }
+        } else {
+            for x in 0..8 {
+                row[x] = ((row_src[x].as_::<c_int>() >> bitdepth_min_8) - 128) as i16;
+            }
         }
 
         let mut hsum = 0i16;

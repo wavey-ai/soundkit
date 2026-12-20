@@ -6,7 +6,6 @@ use std::ops::{Add, Shl, Shr};
 use std::{cmp, mem, ptr};
 
 use crate::ctypes::{intptr_t, ptrdiff_t};
-use to_method::To;
 
 use crate::cpu::CpuFlags;
 use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
@@ -494,6 +493,7 @@ unsafe extern "C" fn generate_grain_uv_c_erased<
 /// Sample from the correct block of a grain LUT,
 /// while taking into account the offsets
 /// provided by the offsets cache.
+#[allow(dead_code)]
 #[inline]
 fn sample_lut<BD: BitDepth>(
     grain_lut: &GrainLut<BD::Entry>,
@@ -610,73 +610,145 @@ fn fgy_32x32xn_rust<BD: BitDepth>(
 
         static W: [[c_int; 2]; 2] = [[27, 17], [17, 27]];
 
-        let src_row_y = |y| {
-            let row = src_row + y as isize * src_row.pixel_stride::<BD>();
-            (row + bx).slice::<BD>(bw)
-        };
-        let dst_row_y = |y| {
-            let row = dst_row + y as isize * dst_row.pixel_stride::<BD>();
-            (row + bx).slice_mut::<BD>(bw)
-        };
+        let src_stride = src_row.pixel_stride::<BD>();
+        let dst_stride = dst_row.pixel_stride::<BD>();
+        let scaling_tbl = scaling.as_ref();
+        let shift = data.scaling_shift;
+        let rnd = (1 as c_int) << shift >> 1;
 
-        let noise_y = |src: BD::Pixel, grain| {
-            let noise = round2(
-                scaling.as_ref()[src.to::<usize>()] as c_int * grain,
-                data.scaling_shift,
-            );
-            iclip(src.as_::<c_int>() + noise, min_value, max_value).as_::<BD::Pixel>()
+        let rand00 = offsets[0][0] as usize;
+        let offx00 = 3 + 2 * (3 + (rand00 >> 4));
+        let offy00 = 3 + 2 * (3 + (rand00 & 15));
+
+        let rand10 = offsets[1][0] as usize;
+        let offx10 = 3 + 2 * (3 + (rand10 >> 4)) + FG_BLOCK_SIZE;
+        let offy10 = 3 + 2 * (3 + (rand10 & 15));
+
+        let rand01 = offsets[0][1] as usize;
+        let offx01 = 3 + 2 * (3 + (rand01 >> 4));
+        let offy01 = 3 + 2 * (3 + (rand01 & 15)) + FG_BLOCK_SIZE;
+
+        let rand11 = offsets[1][1] as usize;
+        let offx11 = 3 + 2 * (3 + (rand11 >> 4)) + FG_BLOCK_SIZE;
+        let offy11 = 3 + 2 * (3 + (rand11 & 15)) + FG_BLOCK_SIZE;
+
+        let apply_y = |s: c_int, grain: c_int| -> BD::Pixel {
+            let noise = (scaling_tbl[s as usize] as c_int * grain + rnd) >> shift;
+            (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>()
         };
 
         for y in ystart..bh {
-            let src = &*src_row_y(y);
-            let dst = &mut *dst_row_y(y);
+            let src = &*(src_row + y as isize * src_stride + bx).slice::<BD>(bw);
+            let dst = &mut *(dst_row + y as isize * dst_stride + bx).slice_mut::<BD>(bw);
+            let src = &src[..bw];
+            let dst = &mut dst[..bw];
+            let g_cur = &grain_lut[offy00 + y][offx00..offx00 + bw];
 
-            // Non-overlapped image region (straightforward)
-            for x in xstart..bw {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, false, false, false, false, x, y);
-                dst[x] = noise_y(src[x], grain);
+            // Non-overlapped image region (hoisted contiguous grain slice, 4-way unrolled for gather ILP)
+            if BD::BITDEPTH == 8 {
+                let stbl: &[u8; 256] = scaling_tbl.try_into().unwrap();
+                let mut x = xstart;
+                while x + 4 <= bw {
+                    let s0 = src[x].as_::<c_int>() as u8;
+                    let s1 = src[x + 1].as_::<c_int>() as u8;
+                    let s2 = src[x + 2].as_::<c_int>() as u8;
+                    let s3 = src[x + 3].as_::<c_int>() as u8;
+                    let n0 = (stbl[s0 as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                    let n1 =
+                        (stbl[s1 as usize] as c_int * g_cur[x + 1].as_::<c_int>() + rnd) >> shift;
+                    let n2 =
+                        (stbl[s2 as usize] as c_int * g_cur[x + 2].as_::<c_int>() + rnd) >> shift;
+                    let n3 =
+                        (stbl[s3 as usize] as c_int * g_cur[x + 3].as_::<c_int>() + rnd) >> shift;
+                    dst[x] = (s0 as c_int + n0)
+                        .max(min_value)
+                        .min(max_value)
+                        .as_::<BD::Pixel>();
+                    dst[x + 1] = (s1 as c_int + n1)
+                        .max(min_value)
+                        .min(max_value)
+                        .as_::<BD::Pixel>();
+                    dst[x + 2] = (s2 as c_int + n2)
+                        .max(min_value)
+                        .min(max_value)
+                        .as_::<BD::Pixel>();
+                    dst[x + 3] = (s3 as c_int + n3)
+                        .max(min_value)
+                        .min(max_value)
+                        .as_::<BD::Pixel>();
+                    x += 4;
+                }
+                while x < bw {
+                    let s = src[x].as_::<c_int>() as u8;
+                    let n = (stbl[s as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                    dst[x] = (s as c_int + n)
+                        .max(min_value)
+                        .min(max_value)
+                        .as_::<BD::Pixel>();
+                    x += 1;
+                }
+            } else {
+                for x in xstart..bw {
+                    let s = src[x].as_::<c_int>();
+                    dst[x] = apply_y(s, g_cur[x].as_::<c_int>());
+                }
             }
 
             // Special case for overlapped column
-            for x in 0..xstart {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, false, false, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, false, false, true, false, x, y);
-                let grain = round2(old * W[x][0] + grain * W[x][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_y(src[x], grain);
+            if xstart != 0 {
+                let g_left = &grain_lut[offy10 + y][offx10..offx10 + xstart];
+                for x in 0..xstart {
+                    let grain = g_cur[x].as_::<c_int>();
+                    let old = g_left[x].as_::<c_int>();
+                    let grain = ((old * W[x][0] + grain * W[x][1] + 16) >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    dst[x] = apply_y(src[x].as_::<c_int>(), grain);
+                }
             }
         }
         for y in 0..ystart {
-            let src = &*src_row_y(y);
-            let dst = &mut *dst_row_y(y);
+            let src = &*(src_row + y as isize * src_stride + bx).slice::<BD>(bw);
+            let dst = &mut *(dst_row + y as isize * dst_stride + bx).slice_mut::<BD>(bw);
+            let src = &src[..bw];
+            let dst = &mut dst[..bw];
+            let g_cur = &grain_lut[offy00 + y][offx00..offx00 + bw];
+            let g_top = &grain_lut[offy01 + y][offx01..offx01 + bw];
+            let wy0 = W[y][0];
+            let wy1 = W[y][1];
 
             // Special case for overlapped row (sans corner)
             for x in xstart..bw {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, false, false, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, false, false, false, true, x, y);
-                let grain = round2(old * W[y][0] + grain * W[y][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_y(src[x], grain);
+                let grain = g_cur[x].as_::<c_int>();
+                let old = g_top[x].as_::<c_int>();
+                let grain = ((old * wy0 + grain * wy1 + 16) >> 5)
+                    .max(grain_min)
+                    .min(grain_max);
+                dst[x] = apply_y(src[x].as_::<c_int>(), grain);
             }
 
             // Special case for doubly-overlapped corner
-            for x in 0..xstart {
-                // Blend the top pixel with the top left block
-                let top = sample_lut::<BD>(grain_lut, &offsets, false, false, false, true, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, false, false, true, true, x, y);
-                let top = round2(old * W[x][0] + top * W[x][1], 5);
-                let top = iclip(top, grain_min, grain_max);
-
-                // Blend the current pixel with the left block
-                let grain = sample_lut::<BD>(grain_lut, &offsets, false, false, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, false, false, true, false, x, y);
-
-                // Mix the row rows together and apply grain
-                let grain = round2(old * W[x][0] + grain * W[x][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                let grain = round2(top * W[y][0] + grain * W[y][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_y(src[x], grain);
+            if xstart != 0 {
+                let g_left = &grain_lut[offy10 + y][offx10..offx10 + xstart];
+                let g_tl = &grain_lut[offy11 + y][offx11..offx11 + xstart];
+                for x in 0..xstart {
+                    let top = ((g_tl[x].as_::<c_int>() * W[x][0]
+                        + g_top[x].as_::<c_int>() * W[x][1]
+                        + 16)
+                        >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let grain = ((g_left[x].as_::<c_int>() * W[x][0]
+                        + g_cur[x].as_::<c_int>() * W[x][1]
+                        + 16)
+                        >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let grain = ((top * wy0 + grain * wy1 + 16) >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    dst[x] = apply_y(src[x].as_::<c_int>(), grain);
+                }
             }
         }
     }
@@ -751,93 +823,228 @@ fn fguv_32x32xn_rust<BD: BitDepth>(
 
         static W: [[[c_int; 2]; 2 /* off */]; 2 /* sub */] = [[[27, 17], [17, 27]], [[23, 22], [0; 2]]];
 
-        let luma_row_uv = |y| {
-            let row = luma_row + (y << sy) as isize * luma_row.pixel_stride::<BD>();
-            (row + (bx << sx)).slice::<BD>(bw << sx)
-        };
-        let src_row_uv = |y| {
-            let row = src_row + y as isize * src_row.pixel_stride::<BD>();
-            (row + bx).slice::<BD>(bw)
-        };
-        let dst_row_uv = |y| {
-            let row = dst_row + y as isize * dst_row.pixel_stride::<BD>();
-            (row + bx).slice_mut::<BD>(bw)
-        };
+        let luma_stride = luma_row.pixel_stride::<BD>();
+        let src_stride = src_row.pixel_stride::<BD>();
+        let dst_stride = dst_row.pixel_stride::<BD>();
+        let scaling_tbl = scaling.as_ref();
+        let scaling_len = scaling_tbl.len();
+        let shift = data.scaling_shift;
+        let rnd = (1 as c_int) << shift >> 1;
+        let max_px = bd.bitdepth_max().as_::<c_int>();
+        let csfl = data.chroma_scaling_from_luma;
+        let uv_luma_mult = data.uv_luma_mult[uv];
+        let uv_mult = data.uv_mult[uv];
+        let uv_offset = data.uv_offset[uv] * (1 << bitdepth_min_8);
 
-        let noise_uv = |src: BD::Pixel, grain, luma: &[BD::Pixel]| {
-            let mut avg = luma[0];
-            if is_sx {
-                avg = ((avg.as_::<c_int>() + luma[1].as_::<c_int>() + 1) >> 1).as_::<BD::Pixel>();
-            }
-            let mut val = avg.as_::<c_int>();
-            if !data.chroma_scaling_from_luma {
-                let combined = avg.as_::<c_int>() * data.uv_luma_mult[uv]
-                    + src.as_::<c_int>() * data.uv_mult[uv];
-                val = bd
-                    .iclip_pixel((combined >> 6) + data.uv_offset[uv] * (1 << bitdepth_min_8))
-                    .as_::<c_int>();
-            }
-            // `val` isn't out of bounds, so we can
-            // eliminate extra panicking code by bit-truncating `val`.
-            let noise = round2(
-                scaling.as_ref()[val as usize % scaling.as_ref().len()] as c_int * grain,
-                data.scaling_shift,
-            );
-            iclip(src.as_::<c_int>() + noise, min_value, max_value).as_::<BD::Pixel>()
+        let rand00 = offsets[0][0] as usize;
+        let offx00 = 3 + (2 >> sx) * (3 + (rand00 >> 4));
+        let offy00 = 3 + (2 >> sy) * (3 + (rand00 & 15));
+
+        let rand10 = offsets[1][0] as usize;
+        let offx10 = 3 + (2 >> sx) * (3 + (rand10 >> 4)) + (FG_BLOCK_SIZE >> sx);
+        let offy10 = 3 + (2 >> sy) * (3 + (rand10 & 15));
+
+        let rand01 = offsets[0][1] as usize;
+        let offx01 = 3 + (2 >> sx) * (3 + (rand01 >> 4));
+        let offy01 = 3 + (2 >> sy) * (3 + (rand01 & 15)) + (FG_BLOCK_SIZE >> sy);
+
+        let rand11 = offsets[1][1] as usize;
+        let offx11 = 3 + (2 >> sx) * (3 + (rand11 >> 4)) + (FG_BLOCK_SIZE >> sx);
+        let offy11 = 3 + (2 >> sy) * (3 + (rand11 & 15)) + (FG_BLOCK_SIZE >> sy);
+
+        let apply_uv = |s: c_int, grain: c_int, avg: c_int| -> BD::Pixel {
+            let val = if csfl {
+                avg
+            } else {
+                let combined = avg * uv_luma_mult + s * uv_mult;
+                ((combined >> 6) + uv_offset).max(0).min(max_px)
+            };
+            let noise = (scaling_tbl[val as usize % scaling_len] as c_int * grain + rnd) >> shift;
+            (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>()
         };
 
         for y in ystart..bh {
-            let luma = &*luma_row_uv(y);
-            let src = &*src_row_uv(y);
-            let dst = &mut *dst_row_uv(y);
+            let luma = &*(luma_row + (y << sy) as isize * luma_stride + (bx << sx)).slice::<BD>(bw << sx);
+            let src = &*(src_row + y as isize * src_stride + bx).slice::<BD>(bw);
+            let dst = &mut *(dst_row + y as isize * dst_stride + bx).slice_mut::<BD>(bw);
+            let luma = &luma[..bw << sx];
+            let src = &src[..bw];
+            let dst = &mut dst[..bw];
+            let g_cur = &grain_lut[offy00 + y][offx00..offx00 + bw];
 
-            // Non-overlapped image region (straightforward)
-            for x in xstart..bw {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, false, x, y);
-                dst[x] = noise_uv(src[x], grain, &luma[x << sx..]);
+            // Non-overlapped image region — hoist `is_sx`, `csfl`, and 8-bit fixed-len LUT.
+            if BD::BITDEPTH == 8 && is_sx {
+                let stbl: &[u8; 256] = scaling_tbl.try_into().unwrap();
+                if csfl {
+                    let mut x = xstart;
+                    while x + 4 <= bw {
+                        let a0 = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let a1 = (luma[x * 2 + 2].as_::<c_int>() + luma[x * 2 + 3].as_::<c_int>() + 1) >> 1;
+                        let a2 = (luma[x * 2 + 4].as_::<c_int>() + luma[x * 2 + 5].as_::<c_int>() + 1) >> 1;
+                        let a3 = (luma[x * 2 + 6].as_::<c_int>() + luma[x * 2 + 7].as_::<c_int>() + 1) >> 1;
+                        let n0 = (stbl[a0 as u8 as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                        let n1 = (stbl[a1 as u8 as usize] as c_int * g_cur[x + 1].as_::<c_int>() + rnd) >> shift;
+                        let n2 = (stbl[a2 as u8 as usize] as c_int * g_cur[x + 2].as_::<c_int>() + rnd) >> shift;
+                        let n3 = (stbl[a3 as u8 as usize] as c_int * g_cur[x + 3].as_::<c_int>() + rnd) >> shift;
+                        dst[x] = (src[x].as_::<c_int>() + n0).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 1] = (src[x + 1].as_::<c_int>() + n1).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 2] = (src[x + 2].as_::<c_int>() + n2).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 3] = (src[x + 3].as_::<c_int>() + n3).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        x += 4;
+                    }
+                    while x < bw {
+                        let avg = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let s = src[x].as_::<c_int>();
+                        let n = (stbl[avg as u8 as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                        dst[x] = (s + n).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        x += 1;
+                    }
+                } else {
+                    let mut x = xstart;
+                    while x + 4 <= bw {
+                        let a0 = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let a1 = (luma[x * 2 + 2].as_::<c_int>() + luma[x * 2 + 3].as_::<c_int>() + 1) >> 1;
+                        let a2 = (luma[x * 2 + 4].as_::<c_int>() + luma[x * 2 + 5].as_::<c_int>() + 1) >> 1;
+                        let a3 = (luma[x * 2 + 6].as_::<c_int>() + luma[x * 2 + 7].as_::<c_int>() + 1) >> 1;
+                        let s0 = src[x].as_::<c_int>();
+                        let s1 = src[x + 1].as_::<c_int>();
+                        let s2 = src[x + 2].as_::<c_int>();
+                        let s3 = src[x + 3].as_::<c_int>();
+                        let v0 = (((a0 * uv_luma_mult + s0 * uv_mult) >> 6) + uv_offset).max(0).min(255) as u8;
+                        let v1 = (((a1 * uv_luma_mult + s1 * uv_mult) >> 6) + uv_offset).max(0).min(255) as u8;
+                        let v2 = (((a2 * uv_luma_mult + s2 * uv_mult) >> 6) + uv_offset).max(0).min(255) as u8;
+                        let v3 = (((a3 * uv_luma_mult + s3 * uv_mult) >> 6) + uv_offset).max(0).min(255) as u8;
+                        let n0 = (stbl[v0 as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                        let n1 = (stbl[v1 as usize] as c_int * g_cur[x + 1].as_::<c_int>() + rnd) >> shift;
+                        let n2 = (stbl[v2 as usize] as c_int * g_cur[x + 2].as_::<c_int>() + rnd) >> shift;
+                        let n3 = (stbl[v3 as usize] as c_int * g_cur[x + 3].as_::<c_int>() + rnd) >> shift;
+                        dst[x] = (s0 + n0).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 1] = (s1 + n1).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 2] = (s2 + n2).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        dst[x + 3] = (s3 + n3).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        x += 4;
+                    }
+                    while x < bw {
+                        let avg = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let s = src[x].as_::<c_int>();
+                        let val = (((avg * uv_luma_mult + s * uv_mult) >> 6) + uv_offset).max(0).min(255) as u8;
+                        let n = (stbl[val as usize] as c_int * g_cur[x].as_::<c_int>() + rnd) >> shift;
+                        dst[x] = (s + n).max(min_value).min(max_value).as_::<BD::Pixel>();
+                        x += 1;
+                    }
+                }
+            } else if is_sx {
+                if csfl {
+                    for x in xstart..bw {
+                        let avg = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let s = src[x].as_::<c_int>();
+                        let grain = g_cur[x].as_::<c_int>();
+                        let noise = (scaling_tbl[avg as usize % scaling_len] as c_int * grain + rnd) >> shift;
+                        dst[x] = (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>();
+                    }
+                } else {
+                    for x in xstart..bw {
+                        let avg = (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1;
+                        let s = src[x].as_::<c_int>();
+                        let combined = avg * uv_luma_mult + s * uv_mult;
+                        let val = ((combined >> 6) + uv_offset).max(0).min(max_px);
+                        let grain = g_cur[x].as_::<c_int>();
+                        let noise = (scaling_tbl[val as usize % scaling_len] as c_int * grain + rnd) >> shift;
+                        dst[x] = (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>();
+                    }
+                }
+            } else if csfl {
+                for x in xstart..bw {
+                    let avg = luma[x].as_::<c_int>();
+                    let s = src[x].as_::<c_int>();
+                    let grain = g_cur[x].as_::<c_int>();
+                    let noise = (scaling_tbl[avg as usize % scaling_len] as c_int * grain + rnd) >> shift;
+                    dst[x] = (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>();
+                }
+            } else {
+                for x in xstart..bw {
+                    let avg = luma[x].as_::<c_int>();
+                    let s = src[x].as_::<c_int>();
+                    let combined = avg * uv_luma_mult + s * uv_mult;
+                    let val = ((combined >> 6) + uv_offset).max(0).min(max_px);
+                    let grain = g_cur[x].as_::<c_int>();
+                    let noise = (scaling_tbl[val as usize % scaling_len] as c_int * grain + rnd) >> shift;
+                    dst[x] = (s + noise).max(min_value).min(max_value).as_::<BD::Pixel>();
+                }
             }
 
             // Special case for overlapped column
-            for x in 0..xstart {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, true, false, x, y);
-                let grain = round2(old * W[sx][x][0] + grain * W[sx][x][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_uv(src[x], grain, &luma[x << sx..]);
+            if xstart != 0 {
+                let g_left = &grain_lut[offy10 + y][offx10..offx10 + xstart];
+                for x in 0..xstart {
+                    let grain = ((g_left[x].as_::<c_int>() * W[sx][x][0]
+                        + g_cur[x].as_::<c_int>() * W[sx][x][1]
+                        + 16)
+                        >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let avg = if is_sx {
+                        (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1
+                    } else {
+                        luma[x].as_::<c_int>()
+                    };
+                    dst[x] = apply_uv(src[x].as_::<c_int>(), grain, avg);
+                }
             }
         }
         for y in 0..ystart {
-            let luma = &*luma_row_uv(y);
-            let src = &*src_row_uv(y);
-            let dst = &mut *dst_row_uv(y);
+            let luma = &*(luma_row + (y << sy) as isize * luma_stride + (bx << sx)).slice::<BD>(bw << sx);
+            let src = &*(src_row + y as isize * src_stride + bx).slice::<BD>(bw);
+            let dst = &mut *(dst_row + y as isize * dst_stride + bx).slice_mut::<BD>(bw);
+            let luma = &luma[..bw << sx];
+            let src = &src[..bw];
+            let dst = &mut dst[..bw];
+            let g_cur = &grain_lut[offy00 + y][offx00..offx00 + bw];
+            let g_top = &grain_lut[offy01 + y][offx01..offx01 + bw];
+            let wy0 = W[sy][y][0];
+            let wy1 = W[sy][y][1];
 
             // Special case for overlapped row (sans corner)
             for x in xstart..bw {
-                let grain = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, true, x, y);
-                let grain = round2(old * W[sy][y][0] + grain * W[sy][y][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_uv(src[x], grain, &luma[x << sx..]);
+                let grain = ((g_top[x].as_::<c_int>() * wy0 + g_cur[x].as_::<c_int>() * wy1 + 16)
+                    >> 5)
+                    .max(grain_min)
+                    .min(grain_max);
+                let avg = if is_sx {
+                    (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1
+                } else {
+                    luma[x].as_::<c_int>()
+                };
+                dst[x] = apply_uv(src[x].as_::<c_int>(), grain, avg);
             }
 
             // Special case for doubly-overlapped corner
-            for x in 0..xstart {
-                // Blend the top pixel with the top left block
-                let top = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, true, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, true, true, x, y);
-                let top = round2(old * W[sx][x][0] + top * W[sx][x][1], 5);
-                let top = iclip(top, grain_min, grain_max);
-
-                // Blend the current pixel with the left block
-                let grain = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, false, false, x, y);
-                let old = sample_lut::<BD>(grain_lut, &offsets, is_sx, is_sy, true, false, x, y);
-
-                // Mix the row rows together and apply to image
-                let grain = round2(old * W[sx][x][0] + grain * W[sx][x][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                let grain = round2(top * W[sy][y][0] + grain * W[sy][y][1], 5);
-                let grain = iclip(grain, grain_min, grain_max);
-                dst[x] = noise_uv(src[x], grain, &luma[x << sx..]);
+            if xstart != 0 {
+                let g_left = &grain_lut[offy10 + y][offx10..offx10 + xstart];
+                let g_tl = &grain_lut[offy11 + y][offx11..offx11 + xstart];
+                for x in 0..xstart {
+                    let top = ((g_tl[x].as_::<c_int>() * W[sx][x][0]
+                        + g_top[x].as_::<c_int>() * W[sx][x][1]
+                        + 16)
+                        >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let grain = ((g_left[x].as_::<c_int>() * W[sx][x][0]
+                        + g_cur[x].as_::<c_int>() * W[sx][x][1]
+                        + 16)
+                        >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let grain = ((top * wy0 + grain * wy1 + 16) >> 5)
+                        .max(grain_min)
+                        .min(grain_max);
+                    let avg = if is_sx {
+                        (luma[x * 2].as_::<c_int>() + luma[x * 2 + 1].as_::<c_int>() + 1) >> 1
+                    } else {
+                        luma[x].as_::<c_int>()
+                    };
+                    dst[x] = apply_uv(src[x].as_::<c_int>(), grain, avg);
+                }
             }
         }
     }

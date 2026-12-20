@@ -1184,6 +1184,7 @@ pub mod x4 {
             Self(r)
         }
 
+        #[allow(dead_code)]
         #[inline(always)]
         pub fn neg(self) -> Self {
             let mut r = [0i32; 4];
@@ -1224,7 +1225,7 @@ pub mod x4 {
         pub fn clip(self, min: i32, max: i32) -> Self {
             let mut r = [0i32; 4];
             for i in 0..4 {
-                r[i] = self.0[i].clamp(min, max);
+                r[i] = self.0[i].max(min).min(max);
             }
             Self(r)
         }

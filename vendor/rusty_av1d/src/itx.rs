@@ -211,16 +211,17 @@ fn inv_txfm_add_x4_buf<BD: BitDepth>(
             let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
             let drow = &mut drow[..w];
             for x in 0..w {
-                drow[x] = (drow[x].as_::<i32>() + deltas[x])
-                    .clamp(0, bitdepth_max)
-                    .as_::<BD::Pixel>();
+                drow[x] = ((drow[x].as_::<i32>() + deltas[x])
+                    .max(0)
+                    .min(bitdepth_max))
+                .as_::<BD::Pixel>();
             }
         }
         return;
     }
 
-    // Pass 2 (vertical): `tmp` is row-major (stride `w`), so 4 columns `x..x+4`
-    // are contiguous in memory — zero transpose needed.
+    // Pass 2 (vertical): `tmp` is row-major (stride `w`, height <= 32), so 4 columns
+    // `x..x+4` are contiguous — add directly into `dst` without a second `tmp` roundtrip.
     let col_zero_end = if second_is_dct {
         max_nz_y.next_power_of_two().max(4).min(32).min(h)
     } else {
@@ -237,23 +238,15 @@ fn inv_txfm_add_x4_buf<BD: BitDepth>(
         }
         second_x4(&mut col_buf[..h], max_nz_y, col_clip_min, col_clip_max);
         for y in 0..h {
-            let base = y * w + x;
+            let drow = &mut *(dst + (y as isize * dstride) + x).slice_mut::<BD>(4);
+            let drow: &mut [BD::Pixel; 4] = (&mut drow[..4]).try_into().unwrap();
             let v = col_buf[y].0;
-            tmp[base] = v[0];
-            tmp[base + 1] = v[1];
-            tmp[base + 2] = v[2];
-            tmp[base + 3] = v[3];
-        }
-    }
-
-    for y in 0..h {
-        let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
-        let drow = &mut drow[..w];
-        let trow = &tmp[y * w..][..w];
-        for x in 0..w {
-            drow[x] = (drow[x].as_::<i32>() + ((trow[x] + 8) >> 4))
-                .clamp(0, bitdepth_max)
+            for k in 0..4 {
+                drow[k] = ((drow[k].as_::<i32>() + ((v[k] + 8) >> 4))
+                    .max(0)
+                    .min(bitdepth_max))
                 .as_::<BD::Pixel>();
+            }
         }
     }
 }
@@ -294,15 +287,15 @@ fn inv_txfm_add_x4<BD: BitDepth>(
             let drow = &mut *(dst + (y as isize * dstride)).slice_mut::<BD>(w);
             let drow = &mut drow[..w];
             for x in 0..w {
-                drow[x] = (drow[x].as_::<i32>() + dc)
-                    .clamp(0, bitdepth_max)
-                    .as_::<BD::Pixel>();
+                drow[x] = ((drow[x].as_::<i32>() + dc).max(0).min(bitdepth_max)).as_::<BD::Pixel>();
             }
         }
         return;
     }
 
-    let area = w * h;
+    // Pass 1 only writes `0..eff_h` where `eff_h <= min(h, 32)`, and Pass 2 writes
+    // directly into `dst`, so `tmp` only needs `min(h, 32) * w <= 2048` entries.
+    let area = w * cmp::min(h, 32);
     if area <= 64 {
         let mut tmp = [0i32; 64];
         inv_txfm_add_x4_buf(
@@ -352,7 +345,7 @@ fn inv_txfm_add_x4<BD: BitDepth>(
             bd,
         );
     } else {
-        let mut tmp = [0i32; 4096];
+        let mut tmp = [0i32; 2048];
         inv_txfm_add_x4_buf(
             dst,
             coeff,
@@ -461,8 +454,12 @@ fn inv_txfm_add<BD: BitDepth>(
     for y in 0..h {
         let dst = dst + (y as isize * dst.pixel_stride::<BD>());
         let dst = &mut *dst.slice_mut::<BD>(w);
+        let trow = &tmp[y * w..][..w];
         for x in 0..w {
-            dst[x] = bd.iclip_pixel(dst[x].as_::<i32>() + (tmp[y * w + x] + 8 >> 4));
+            dst[x] = ((dst[x].as_::<i32>() + ((trow[x] + 8) >> 4))
+                .max(0)
+                .min(bitdepth_max))
+            .as_::<BD::Pixel>();
         }
     }
 }

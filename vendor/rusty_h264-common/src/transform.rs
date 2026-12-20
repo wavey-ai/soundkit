@@ -647,6 +647,142 @@ pub fn inverse_quant_8x8(levels: &[i32; 64], qp: u8, weight: &[i32; 64]) -> [i32
     inverse_core_8x8(&dequantize_8x8(levels, qp, weight))
 }
 
+/// 8×8 zig-zag scan → raster position (`spec` Table 8-14, frame scan).
+const ZIGZAG_8X8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
+    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Fused sparse zig-zag un-scan + dequantize + row-skipping 8×8 IDCT + add-and-clip
+/// straight into `rec`. Stops scanning as soon as all `nnz` non-zero levels are
+/// visited and skips the 1D row butterfly for all-zero rows.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn reconstruct_8x8_scan_into(
+    scan: &[i32; 64],
+    nnz: u32,
+    qp: u8,
+    weight: Option<&[i32; 64]>,
+    pred: &[u8],
+    pred_off: usize,
+    pred_stride: usize,
+    rec: &mut [u8],
+    rec_off: usize,
+    rec_stride: usize,
+) {
+    let m = (qp % 6) as usize;
+    let shift = (qp / 6) as i32;
+    let norm = &NORM_ADJUST_8X8[m];
+    let mut grid = [[0i32; 8]; 8];
+    let mut row_mask = 0u8;
+    let mut rem = nnz;
+
+    if qp >= 36 {
+        let sh = shift - 6;
+        if let Some(w) = weight {
+            for k in 0..64 {
+                let lv = scan[k];
+                if lv != 0 {
+                    let pos = ZIGZAG_8X8[k] as usize;
+                    let r = pos >> 3;
+                    let c = pos & 7;
+                    let ls = w[pos] * norm[POS_GROUP_8X8_FLAT[pos]];
+                    grid[r][c] = (lv * ls) << sh;
+                    row_mask |= 1u8 << r;
+                    rem -= 1;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let ls6 = [
+                16 * norm[0],
+                16 * norm[1],
+                16 * norm[2],
+                16 * norm[3],
+                16 * norm[4],
+                16 * norm[5],
+            ];
+            for k in 0..64 {
+                let lv = scan[k];
+                if lv != 0 {
+                    let pos = ZIGZAG_8X8[k] as usize;
+                    let r = pos >> 3;
+                    let c = pos & 7;
+                    grid[r][c] = (lv * ls6[POS_GROUP_8X8_FLAT[pos]]) << sh;
+                    row_mask |= 1u8 << r;
+                    rem -= 1;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let add = 1 << (5 - shift);
+        let sh = 6 - shift;
+        if let Some(w) = weight {
+            for k in 0..64 {
+                let lv = scan[k];
+                if lv != 0 {
+                    let pos = ZIGZAG_8X8[k] as usize;
+                    let r = pos >> 3;
+                    let c = pos & 7;
+                    let ls = w[pos] * norm[POS_GROUP_8X8_FLAT[pos]];
+                    grid[r][c] = (lv * ls + add) >> sh;
+                    row_mask |= 1u8 << r;
+                    rem -= 1;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let ls6 = [
+                16 * norm[0],
+                16 * norm[1],
+                16 * norm[2],
+                16 * norm[3],
+                16 * norm[4],
+                16 * norm[5],
+            ];
+            for k in 0..64 {
+                let lv = scan[k];
+                if lv != 0 {
+                    let pos = ZIGZAG_8X8[k] as usize;
+                    let r = pos >> 3;
+                    let c = pos & 7;
+                    grid[r][c] = (lv * ls6[POS_GROUP_8X8_FLAT[pos]] + add) >> sh;
+                    row_mask |= 1u8 << r;
+                    rem -= 1;
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows = [[0i32; 8]; 8];
+    let mut rm = row_mask;
+    while rm != 0 {
+        let r = rm.trailing_zeros() as usize;
+        rm &= rm - 1;
+        rows[r] = inv_1d_8x8(&grid[r]);
+    }
+    let col_out = inv_1d_8x8_x8(&rows);
+    for r in 0..8 {
+        let p = &pred[pred_off + r * pred_stride..][..8];
+        let d = &mut rec[rec_off + r * rec_stride..][..8];
+        let co = &col_out[r];
+        for c in 0..8 {
+            d[c] = (p[c] as i32 + ((co[c] + 32) >> 6)).max(0).min(255) as u8;
+        }
+    }
+}
+
 /// 8×8 forward-quant multiplier `MF = round(2^18 / normAdjust8x8)` per `[QP%6]`
 /// then position group. Chosen as the exact arithmetic inverse of
 /// [`dequantize_8x8`]'s scale (`MF · weight · normAdjust ≈ 2^qbits`, qbits =

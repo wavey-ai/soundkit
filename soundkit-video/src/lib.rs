@@ -1125,15 +1125,29 @@ fn get_one_av1(decoder: &mut rusty_av1d::Decoder) -> Result<Option<VideoFrame>, 
                     data.extend_from_slice(&source[start..start + plane_width as usize]);
                 }
             } else {
-                let source = picture.plane16(component);
-                validate_source_plane(source.len(), stride, plane_width, plane_height)?;
-                let row_bytes = plane_width as usize * 2;
-                data.resize(row_bytes * plane_height as usize, 0);
-                for (row, target) in data.chunks_exact_mut(row_bytes.max(1)).enumerate() {
-                    let start = row * stride;
-                    let samples = &source[start..start + plane_width as usize];
-                    for (bytes, sample) in target.chunks_exact_mut(2).zip(samples) {
-                        bytes.copy_from_slice(&sample.to_le_bytes());
+                #[cfg(target_endian = "little")]
+                {
+                    let source = picture.plane(component);
+                    let row_bytes = plane_width as usize * 2;
+                    let byte_stride = stride * 2;
+                    validate_source_plane(source.len() / 2, stride, plane_width, plane_height)?;
+                    for row in 0..plane_height as usize {
+                        let start = row * byte_stride;
+                        data.extend_from_slice(&source[start..start + row_bytes]);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    let source = picture.plane16(component);
+                    validate_source_plane(source.len(), stride, plane_width, plane_height)?;
+                    let row_bytes = plane_width as usize * 2;
+                    data.resize(row_bytes * plane_height as usize, 0);
+                    for (row, target) in data.chunks_exact_mut(row_bytes.max(1)).enumerate() {
+                        let start = row * stride;
+                        let samples = &source[start..start + plane_width as usize];
+                        for (bytes, sample) in target.chunks_exact_mut(2).zip(samples) {
+                            bytes.copy_from_slice(&sample.to_le_bytes());
+                        }
                     }
                 }
             }

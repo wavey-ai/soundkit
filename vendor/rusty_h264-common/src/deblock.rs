@@ -50,6 +50,328 @@ fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
     v.clamp(lo, hi)
 }
 
+/// Branchless 8-lane (`[i16; 8]`) NEON-vectorizable `bs == 4` H.264 luma filter kernel.
+#[cfg(not(accel))]
+#[inline(always)]
+fn deblock_luma_eq4_x8(
+    p3: [i16; 8],
+    p2: [i16; 8],
+    p1: [i16; 8],
+    p0: [i16; 8],
+    q0: [i16; 8],
+    q1: [i16; 8],
+    q2: [i16; 8],
+    q3: [i16; 8],
+    alpha: i16,
+    beta: i16,
+) -> ([i16; 8], [i16; 8], [i16; 8], [i16; 8], [i16; 8], [i16; 8]) {
+    let strong_thresh = (alpha >> 2) + 2;
+    let mut out_p2 = [0i16; 8];
+    let mut out_p1 = [0i16; 8];
+    let mut out_p0 = [0i16; 8];
+    let mut out_q0 = [0i16; 8];
+    let mut out_q1 = [0i16; 8];
+    let mut out_q2 = [0i16; 8];
+    for k in 0..8 {
+        let d0 = (p0[k] - q0[k]).wrapping_abs();
+        let pass = (d0 < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        let strong = d0 < strong_thresh;
+        let sp = pass & strong & ((p2[k] - p0[k]).wrapping_abs() < beta);
+        let sq = pass & strong & ((q2[k] - q0[k]).wrapping_abs() < beta);
+
+        let np0_s = (p2[k] + (p1[k] << 1) + (p0[k] << 1) + (q0[k] << 1) + q1[k] + 4) >> 3;
+        let np1_s = (p2[k] + p1[k] + p0[k] + q0[k] + 2) >> 2;
+        let np2_s = ((p3[k] << 1) + 3 * p2[k] + p1[k] + p0[k] + q0[k] + 4) >> 3;
+        let np0_w = ((p1[k] << 1) + p0[k] + q1[k] + 2) >> 2;
+
+        let nq0_s = (q2[k] + (q1[k] << 1) + (q0[k] << 1) + (p0[k] << 1) + p1[k] + 4) >> 3;
+        let nq1_s = (q2[k] + q1[k] + q0[k] + p0[k] + 2) >> 2;
+        let nq2_s = ((q3[k] << 1) + 3 * q2[k] + q1[k] + q0[k] + p0[k] + 4) >> 3;
+        let nq0_w = ((q1[k] << 1) + q0[k] + p1[k] + 2) >> 2;
+
+        out_p0[k] = if !pass { p0[k] } else if sp { np0_s } else { np0_w };
+        out_p1[k] = if sp { np1_s } else { p1[k] };
+        out_p2[k] = if sp { np2_s } else { p2[k] };
+        out_q0[k] = if !pass { q0[k] } else if sq { nq0_s } else { nq0_w };
+        out_q1[k] = if sq { nq1_s } else { q1[k] };
+        out_q2[k] = if sq { nq2_s } else { q2[k] };
+    }
+    (out_p2, out_p1, out_p0, out_q0, out_q1, out_q2)
+}
+
+#[cfg(not(accel))]
+#[inline(never)]
+fn filter_luma_h_eq4_x8(plane: &mut [u8], q0_off: usize, stride: usize, alpha: i16, beta: i16) {
+    let r_p1 = q0_off - 2 * stride;
+    let r_p0 = q0_off - stride;
+    let r_q0 = q0_off;
+    let r_q1 = q0_off + stride;
+    let load8 = |off: usize| -> [i16; 8] {
+        let s = &plane[off..off + 8];
+        let mut a = [0i16; 8];
+        for k in 0..8 {
+            a[k] = s[k] as i16;
+        }
+        a
+    };
+    let p1 = load8(r_p1);
+    let p0 = load8(r_p0);
+    let q0 = load8(r_q0);
+    let q1 = load8(r_q1);
+    let mut any_pass = 0u8;
+    for k in 0..8 {
+        let pass = ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return;
+    }
+    let r_p3 = q0_off - 4 * stride;
+    let r_p2 = q0_off - 3 * stride;
+    let r_q2 = q0_off + 2 * stride;
+    let r_q3 = q0_off + 3 * stride;
+    let p3 = load8(r_p3);
+    let p2 = load8(r_p2);
+    let q2 = load8(r_q2);
+    let q3 = load8(r_q3);
+    let (np2, np1, np0, nq0, nq1, nq2) =
+        deblock_luma_eq4_x8(p3, p2, p1, p0, q0, q1, q2, q3, alpha, beta);
+    let store8 = |plane: &mut [u8], off: usize, a: [i16; 8]| {
+        let d = &mut plane[off..off + 8];
+        for k in 0..8 {
+            d[k] = a[k] as u8;
+        }
+    };
+    store8(plane, r_p2, np2);
+    store8(plane, r_p1, np1);
+    store8(plane, r_p0, np0);
+    store8(plane, r_q0, nq0);
+    store8(plane, r_q1, nq1);
+    store8(plane, r_q2, nq2);
+}
+
+#[cfg(not(accel))]
+#[inline(never)]
+fn filter_luma_v_eq4_x8(plane: &mut [u8], top_q0: usize, stride: usize, alpha: i16, beta: i16) {
+    let blk = &mut plane[top_q0 - 4..top_q0 + 7 * stride + 4];
+    let mut p1 = [0i16; 8];
+    let mut p0 = [0i16; 8];
+    let mut q0 = [0i16; 8];
+    let mut q1 = [0i16; 8];
+    for r in 0..8usize {
+        let s = &blk[r * stride + 2..][..4];
+        p1[r] = s[0] as i16;
+        p0[r] = s[1] as i16;
+        q0[r] = s[2] as i16;
+        q1[r] = s[3] as i16;
+    }
+    let mut any_pass = 0u8;
+    for k in 0..8 {
+        let pass = ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return;
+    }
+    let mut p3 = [0i16; 8];
+    let mut p2 = [0i16; 8];
+    let mut q2 = [0i16; 8];
+    let mut q3 = [0i16; 8];
+    for r in 0..8usize {
+        let s = &blk[r * stride..][..8];
+        p3[r] = s[0] as i16;
+        p2[r] = s[1] as i16;
+        q2[r] = s[6] as i16;
+        q3[r] = s[7] as i16;
+    }
+    let (np2, np1, np0, nq0, nq1, nq2) =
+        deblock_luma_eq4_x8(p3, p2, p1, p0, q0, q1, q2, q3, alpha, beta);
+    for r in 0..8usize {
+        let d = &mut blk[r * stride + 1..][..6];
+        d[0] = np2[r] as u8;
+        d[1] = np1[r] as u8;
+        d[2] = np0[r] as u8;
+        d[3] = nq0[r] as u8;
+        d[4] = nq1[r] as u8;
+        d[5] = nq2[r] as u8;
+    }
+}
+
+/// Branchless 4-lane (`[i16; 4]`) vertical-edge luma deblock for a single active 4-row segment (`bs < 4`).
+/// Avoids gathering/scattering 4 inactive rows when only one half of an 8-row pair has `bs != 0`.
+#[cfg(not(accel))]
+#[inline(never)]
+fn filter_luma_v_lt4_x4(
+    plane: &mut [u8],
+    top_q0: usize,
+    stride: usize,
+    tc0: i16,
+    alpha: i16,
+    beta: i16,
+) {
+    let blk = &mut plane[top_q0 - 3..top_q0 + 3 * stride + 3];
+    let mut p1 = [0i16; 4];
+    let mut p0 = [0i16; 4];
+    let mut q0 = [0i16; 4];
+    let mut q1 = [0i16; 4];
+    for r in 0..4usize {
+        let s = &blk[r * stride + 1..][..4];
+        p1[r] = s[0] as i16;
+        p0[r] = s[1] as i16;
+        q0[r] = s[2] as i16;
+        q1[r] = s[3] as i16;
+    }
+    let mut any_pass = 0u8;
+    for k in 0..4 {
+        let pass = ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return;
+    }
+    let mut p2 = [0i16; 4];
+    let mut q2 = [0i16; 4];
+    for r in 0..4usize {
+        let s = &blk[r * stride..][..6];
+        p2[r] = s[0] as i16;
+        q2[r] = s[5] as i16;
+    }
+    let mut out_p1 = [0i16; 4];
+    let mut out_p0 = [0i16; 4];
+    let mut out_q0 = [0i16; 4];
+    let mut out_q1 = [0i16; 4];
+    for k in 0..4 {
+        let pass = ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        let ap_lt = (p2[k] - p0[k]).wrapping_abs() < beta;
+        let aq_lt = (q2[k] - q0[k]).wrapping_abs() < beta;
+        let tc = tc0 + ap_lt as i16 + aq_lt as i16;
+        let delta = ((((q0[k] - p0[k]) << 2) + (p1[k] - q1[k]) + 4) >> 3)
+            .max(-tc)
+            .min(tc);
+        let np0 = (p0[k] + delta).max(0).min(255);
+        let nq0 = (q0[k] - delta).max(0).min(255);
+        let avg = (p0[k] + q0[k] + 1) >> 1;
+        let dp1 = ((p2[k] + avg - (p1[k] << 1)) >> 1).max(-tc0).min(tc0);
+        let dq1 = ((q2[k] + avg - (q1[k] << 1)) >> 1).max(-tc0).min(tc0);
+        let np1 = (p1[k] + dp1).max(0).min(255);
+        let nq1 = (q1[k] + dq1).max(0).min(255);
+        out_p0[k] = if pass { np0 } else { p0[k] };
+        out_q0[k] = if pass { nq0 } else { q0[k] };
+        out_p1[k] = if pass & ap_lt { np1 } else { p1[k] };
+        out_q1[k] = if pass & aq_lt { nq1 } else { q1[k] };
+    }
+    for r in 0..4usize {
+        let d = &mut blk[r * stride + 1..][..4];
+        d[0] = out_p1[r] as u8;
+        d[1] = out_p0[r] as u8;
+        d[2] = out_q0[r] as u8;
+        d[3] = out_q1[r] as u8;
+    }
+}
+
+/// Branchless 8-lane chroma `bs == 4` filter kernel (full 8-sample chroma MB edge).
+#[cfg(not(accel))]
+#[inline(always)]
+fn deblock_chroma_eq4_x8(
+    p1: [i16; 8],
+    p0: [i16; 8],
+    q0: [i16; 8],
+    q1: [i16; 8],
+    alpha: i16,
+    beta: i16,
+) -> (bool, [i16; 8], [i16; 8]) {
+    let mut any_pass = 0u8;
+    let mut pass_arr = [false; 8];
+    for k in 0..8 {
+        let pass = ((p0[k] - q0[k]).wrapping_abs() < alpha)
+            & ((p1[k] - p0[k]).wrapping_abs() < beta)
+            & ((q1[k] - q0[k]).wrapping_abs() < beta);
+        pass_arr[k] = pass;
+        any_pass |= pass as u8;
+    }
+    if any_pass == 0 {
+        return (false, p0, q0);
+    }
+    let mut out_p0 = [0i16; 8];
+    let mut out_q0 = [0i16; 8];
+    for k in 0..8 {
+        let np0 = ((p1[k] << 1) + p0[k] + q1[k] + 2) >> 2;
+        let nq0 = ((q1[k] << 1) + q0[k] + p1[k] + 2) >> 2;
+        out_p0[k] = if pass_arr[k] { np0 } else { p0[k] };
+        out_q0[k] = if pass_arr[k] { nq0 } else { q0[k] };
+    }
+    (true, out_p0, out_q0)
+}
+
+#[cfg(not(accel))]
+#[inline(never)]
+fn filter_chroma_h_eq4_x8(plane: &mut [u8], q0_off: usize, stride: usize, alpha: i16, beta: i16) {
+    let r_p1 = q0_off - 2 * stride;
+    let r_p0 = q0_off - stride;
+    let r_q0 = q0_off;
+    let r_q1 = q0_off + stride;
+    let load8 = |off: usize| -> [i16; 8] {
+        let s = &plane[off..off + 8];
+        let mut a = [0i16; 8];
+        for k in 0..8 {
+            a[k] = s[k] as i16;
+        }
+        a
+    };
+    let p1 = load8(r_p1);
+    let p0 = load8(r_p0);
+    let q0 = load8(r_q0);
+    let q1 = load8(r_q1);
+    let (changed, np0, nq0) = deblock_chroma_eq4_x8(p1, p0, q0, q1, alpha, beta);
+    if !changed {
+        return;
+    }
+    let d_p0 = &mut plane[r_p0..r_p0 + 8];
+    for k in 0..8 {
+        d_p0[k] = np0[k] as u8;
+    }
+    let d_q0 = &mut plane[r_q0..r_q0 + 8];
+    for k in 0..8 {
+        d_q0[k] = nq0[k] as u8;
+    }
+}
+
+#[cfg(not(accel))]
+#[inline(never)]
+fn filter_chroma_v_eq4_x8(plane: &mut [u8], top_q0: usize, stride: usize, alpha: i16, beta: i16) {
+    let blk = &mut plane[top_q0 - 2..top_q0 + 7 * stride + 2];
+    let mut p1 = [0i16; 8];
+    let mut p0 = [0i16; 8];
+    let mut q0 = [0i16; 8];
+    let mut q1 = [0i16; 8];
+    for r in 0..8usize {
+        let s = &blk[r * stride..][..4];
+        p1[r] = s[0] as i16;
+        p0[r] = s[1] as i16;
+        q0[r] = s[2] as i16;
+        q1[r] = s[3] as i16;
+    }
+    let (changed, np0, nq0) = deblock_chroma_eq4_x8(p1, p0, q0, q1, alpha, beta);
+    if !changed {
+        return;
+    }
+    for r in 0..8usize {
+        let d = &mut blk[r * stride + 1..][..2];
+        d[0] = np0[r] as u8;
+        d[1] = nq0[r] as u8;
+    }
+}
+
 /// Branchless 8-lane (`[i16; 8]`) NEON-vectorizable `bs < 4` H.264 luma filter kernel.
 /// Uses `.max().min()` instead of `.clamp()` so LLVM never emits a `lo > hi` panic check
 /// inside the 8-lane loop and cleanly auto-vectorizes to AArch64 NEON / x86 AVX2.
@@ -187,12 +509,13 @@ fn filter_luma_v_lt4_x8(
     alpha: i16,
     beta: i16,
 ) {
+    let blk = &mut plane[top_q0 - 3..top_q0 + 7 * stride + 3];
     let mut p1 = [0i16; 8];
     let mut p0 = [0i16; 8];
     let mut q0 = [0i16; 8];
     let mut q1 = [0i16; 8];
     for r in 0..8usize {
-        let s = &plane[top_q0 + r * stride - 2..][..4];
+        let s = &blk[r * stride + 1..][..4];
         p1[r] = s[0] as i16;
         p0[r] = s[1] as i16;
         q0[r] = s[2] as i16;
@@ -218,9 +541,9 @@ fn filter_luma_v_lt4_x8(
     let mut p2 = [0i16; 8];
     let mut q2 = [0i16; 8];
     for r in 0..8usize {
-        let base = top_q0 + r * stride;
-        p2[r] = plane[base - 3] as i16;
-        q2[r] = plane[base + 2] as i16;
+        let s = &blk[r * stride..][..6];
+        p2[r] = s[0] as i16;
+        q2[r] = s[5] as i16;
     }
     let tc0_pos = [tc0_a, tc0_a, tc0_a, tc0_a, tc0_b, tc0_b, tc0_b, tc0_b];
 
@@ -228,7 +551,7 @@ fn filter_luma_v_lt4_x8(
         deblock_luma_lt4_x8(p2, p1, p0, q0, q1, q2, active, tc0_pos, alpha, beta);
 
     for r in 0..8usize {
-        let d = &mut plane[top_q0 + r * stride - 2..][..4];
+        let d = &mut blk[r * stride + 1..][..4];
         d[0] = np1[r] as u8;
         d[1] = np0[r] as u8;
         d[2] = nq0[r] as u8;
@@ -328,12 +651,13 @@ fn filter_chroma_v_lt4_x8(
     alpha: i16,
     beta: i16,
 ) {
+    let blk = &mut plane[top_q0 - 2..top_q0 + 7 * stride + 2];
     let mut p1 = [0i16; 8];
     let mut p0 = [0i16; 8];
     let mut q0 = [0i16; 8];
     let mut q1 = [0i16; 8];
     for r in 0..8usize {
-        let s = &plane[top_q0 + r * stride - 2..][..4];
+        let s = &blk[r * stride..][..4];
         p1[r] = s[0] as i16;
         p0[r] = s[1] as i16;
         q0[r] = s[2] as i16;
@@ -344,7 +668,7 @@ fn filter_chroma_v_lt4_x8(
         return;
     }
     for r in 0..8usize {
-        let d = &mut plane[top_q0 + r * stride - 1..][..2];
+        let d = &mut blk[r * stride + 1..][..2];
         d[0] = np0[r] as u8;
         d[1] = nq0[r] as u8;
     }
@@ -1483,29 +1807,124 @@ pub fn pack_frame_into(info: &BlockInfo, mb_w: usize, mb_h: usize, out: &mut Vec
     }
 }
 
+/// Fast kind-specialized `pack_mb`: Intra reads nothing, Skip reads 1 block,
+/// InterUniform reads 1 motion block + 16 nnz bytes.
+#[inline]
+pub fn pack_mb_kind(
+    info: &BlockInfo,
+    has1: bool,
+    mb_x: usize,
+    mb_y: usize,
+    kind: Option<MbKind>,
+) -> MbPack {
+    match kind {
+        Some(MbKind::Intra) => MbPack::default(),
+        Some(MbKind::Skip) => {
+            let i = (mb_y * 4) * info.w4 + (mb_x * 4);
+            let (mx, my) = info.mv[i];
+            let r0 = info.rid(i);
+            let mut rec = MbPack {
+                nnz_mask: 0,
+                inter: true,
+                _pad: 0,
+                mvx: [mx as i16; 16],
+                mvy: [my as i16; 16],
+                l1_used: 0,
+                mvx1: [0; 16],
+                mvy1: [0; 16],
+                ref1: [NO_REF; 16],
+                ref_id: [r0; 16],
+            };
+            if has1 {
+                let r1 = info.rid1(i);
+                if r1 != NO_REF {
+                    let (mx1, my1) = info.mv1[i];
+                    rec.l1_used = 0xFFFF;
+                    rec.ref1 = [r1; 16];
+                    rec.mvx1 = [mx1 as i16; 16];
+                    rec.mvy1 = [my1 as i16; 16];
+                }
+            }
+            rec
+        }
+        Some(MbKind::InterUniform) => {
+            let (bx0, by0) = (mb_x * 4, mb_y * 4);
+            let i0 = by0 * info.w4 + bx0;
+            let (mx, my) = info.mv[i0];
+            let r0 = info.rid(i0);
+            let mut nnz_mask = 0u16;
+            for r in 0..4 {
+                let row = (by0 + r) * info.w4 + bx0;
+                let s = &info.nnz[row..row + 4];
+                if s[0] != 0 { nnz_mask |= 1 << (r * 4); }
+                if s[1] != 0 { nnz_mask |= 1 << (r * 4 + 1); }
+                if s[2] != 0 { nnz_mask |= 1 << (r * 4 + 2); }
+                if s[3] != 0 { nnz_mask |= 1 << (r * 4 + 3); }
+            }
+            let mut rec = MbPack {
+                nnz_mask,
+                inter: true,
+                _pad: 0,
+                mvx: [mx as i16; 16],
+                mvy: [my as i16; 16],
+                l1_used: 0,
+                mvx1: [0; 16],
+                mvy1: [0; 16],
+                ref1: [NO_REF; 16],
+                ref_id: [r0; 16],
+            };
+            if has1 {
+                let r1 = info.rid1(i0);
+                if r1 != NO_REF {
+                    let (mx1, my1) = info.mv1[i0];
+                    rec.l1_used = 0xFFFF;
+                    rec.ref1 = [r1; 16];
+                    rec.mvx1 = [mx1 as i16; 16];
+                    rec.mvy1 = [my1 as i16; 16];
+                }
+            }
+            rec
+        }
+        _ => pack_mb(info, has1, mb_x, mb_y),
+    }
+}
+
 /// One macroblock's packed record — the unit of both `pack_frame_into` and the
 /// rolling-window precompute pass.
 #[inline]
 pub fn pack_mb(info: &BlockInfo, has1: bool, mb_x: usize, mb_y: usize) -> MbPack {
     let mut rec = MbPack::default();
     let (bx0, by0) = (mb_x * 4, mb_y * 4);
-    rec.inter = info.inter[by0 * info.w4 + bx0];
+    let i0 = by0 * info.w4 + bx0;
+    let inter = info.inter[i0];
+    rec.inter = inter;
+    if !inter {
+        return rec;
+    }
+    let w4 = info.w4;
     for r in 0..4 {
-        let row = (by0 + r) * info.w4 + bx0;
+        let row = (by0 + r) * w4 + bx0;
+        let nnz_r = &info.nnz[row..row + 4];
+        let mv_r = &info.mv[row..row + 4];
         for c in 0..4 {
             let i = row + c;
             let k = r * 4 + c;
-            if info.nnz[i] != 0 {
+            if nnz_r[c] != 0 {
                 rec.nnz_mask |= 1 << k;
             }
-            rec.mvx[k] = info.mv[i].0 as i16;
-            rec.mvy[k] = info.mv[i].1 as i16;
+            rec.mvx[k] = mv_r[c].0 as i16;
+            rec.mvy[k] = mv_r[c].1 as i16;
             rec.ref_id[k] = info.rid(i);
-            if has1 {
+        }
+        if has1 {
+            let mv1_r = &info.mv1[row..row + 4];
+            for c in 0..4 {
+                let i = row + c;
+                let k = r * 4 + c;
                 let r1 = info.rid1(i);
                 rec.ref1[k] = r1;
-                rec.mvx1[k] = info.mv1[i].0 as i16;
-                rec.mvy1[k] = info.mv1[i].1 as i16;
+                rec.mvx1[k] = mv1_r[c].0 as i16;
+                rec.mvy1[k] = mv1_r[c].1 as i16;
                 if r1 != NO_REF {
                     rec.l1_used |= 1 << k;
                 }
@@ -1589,15 +2008,25 @@ thread_local! {
 /// UNIFORM macroblocks (where this walks all 15 comparisons).
 #[inline]
 pub fn mb_uniform_scalar(p: &MbPack) -> bool {
-    p.inter
-        && (1..16).all(|k| {
-            p.ref_id[k] == p.ref_id[0]
-                && p.mvx[k] == p.mvx[0]
-                && p.mvy[k] == p.mvy[0]
-                && p.ref1[k] == p.ref1[0]
-                && p.mvx1[k] == p.mvx1[0]
-                && p.mvy1[k] == p.mvy1[0]
-        })
+    if !p.inter {
+        return false;
+    }
+    let r0 = p.ref_id[0];
+    let mx0 = p.mvx[0];
+    let my0 = p.mvy[0];
+    let mut diff = 0i32;
+    for k in 1..16 {
+        diff |= (p.ref_id[k] ^ r0) | ((p.mvx[k] ^ mx0) as i32) | ((p.mvy[k] ^ my0) as i32);
+    }
+    if p.l1_used != 0 {
+        let r1 = p.ref1[0];
+        let mx1 = p.mvx1[0];
+        let my1 = p.mvy1[0];
+        for k in 1..16 {
+            diff |= (p.ref1[k] ^ r1) | ((p.mvx1[k] ^ mx1) as i32) | ((p.mvy1[k] ^ my1) as i32);
+        }
+    }
+    diff == 0
 }
 
 /// Dispatcher: AVX2 when present, scalar otherwise. `p.inter` is a per-macroblock
@@ -1617,6 +2046,25 @@ pub fn mb_uniform(p: &MbPack) -> bool {
 
 #[inline]
 pub fn bs_motion_masks_scalar(p: &MbPack) -> (u16, u16) {
+    if p.l1_used == 0 {
+        let mut left = 0u16;
+        let mut up = 0u16;
+        for k in 1..16usize {
+            let diff_l = (p.ref_id[k] != p.ref_id[k - 1])
+                | ((p.ref_id[k] != NO_REF)
+                    & (((p.mvx[k].wrapping_sub(p.mvx[k - 1])).wrapping_abs() >= 4)
+                        | ((p.mvy[k].wrapping_sub(p.mvy[k - 1])).wrapping_abs() >= 4)));
+            left |= (diff_l as u16) << k;
+        }
+        for k in 4..16usize {
+            let diff_u = (p.ref_id[k] != p.ref_id[k - 4])
+                | ((p.ref_id[k] != NO_REF)
+                    & (((p.mvx[k].wrapping_sub(p.mvx[k - 4])).wrapping_abs() >= 4)
+                        | ((p.mvy[k].wrapping_sub(p.mvy[k - 4])).wrapping_abs() >= 4)));
+            up |= (diff_u as u16) << k;
+        }
+        return (left & 0xEEEE, up & 0xFFF0);
+    }
     let differs = |a: usize, b: usize| -> bool { pk_differs(p, a, p, b) };
     let (mut left, mut up) = (0u16, 0u16);
     for k in 0..16usize {
@@ -1627,8 +2075,6 @@ pub fn bs_motion_masks_scalar(p: &MbPack) -> (u16, u16) {
             up |= 1 << k;
         }
     }
-    // Don't-care bits are already zero here by construction; the masks are spelled out
-    // so the SIMD twin (which must clear them explicitly) is comparable on the FULL u16.
     (left & 0xEEEE, up & 0xFFF0)
 }
 
@@ -1677,11 +2123,27 @@ pub fn bs_motion_masks(p: &MbPack) -> (u16, u16) {
 /// is all of P and most uni-predicted B blocks; only the remainder pays the set match.
 #[inline]
 fn pk_differs(p: &MbPack, pk: usize, q: &MbPack, qk: usize) -> bool {
-    let p_has1 = p.ref1[pk] != NO_REF;
-    let q_has1 = q.ref1[qk] != NO_REF;
-    if !p_has1 && !q_has1 {
+    let pr0 = p.ref_id[pk];
+    let qr0 = q.ref_id[qk];
+    let pr1 = p.ref1[pk];
+    let qr1 = q.ref1[qk];
+    if pr1 == NO_REF && qr1 == NO_REF {
         let far = ((p.mvx[pk] - q.mvx[qk]).abs() >= 4) | ((p.mvy[pk] - q.mvy[qk]).abs() >= 4);
-        return (p.ref_id[pk] != q.ref_id[qk]) | ((p.ref_id[pk] != NO_REF) & far);
+        return (pr0 != qr0) | ((pr0 != NO_REF) & far);
+    }
+    // Fast path for matching (ref0, ref1) pairs (~95% of B-frame edges):
+    // avoids building two-slot `used()` arrays and branching on slot count.
+    if pr0 == qr0 && pr1 == qr1 {
+        let d0 = pr0 != NO_REF
+            && (((p.mvx[pk] - q.mvx[qk]).abs() >= 4) | ((p.mvy[pk] - q.mvy[qk]).abs() >= 4));
+        let d1 = pr1 != NO_REF
+            && (((p.mvx1[pk] - q.mvx1[qk]).abs() >= 4) | ((p.mvy1[pk] - q.mvy1[qk]).abs() >= 4));
+        if !d0 && !d1 {
+            return false;
+        }
+        if pr0 != pr1 {
+            return true;
+        }
     }
     // Collect the USED reference slots, exactly as `bs1_tile::used` does.
     let used = |b: &MbPack, k: usize| {
@@ -1754,6 +2216,94 @@ pub fn derive_mb_packed(
     let left = if mb_x > 0 { Some(&packs[mb_y * mb_w + mb_x - 1]) } else { None };
     let top = if mb_y > 0 { Some(&packs[(mb_y - 1) * mb_w + mb_x]) } else { None };
     derive_mb_records(cur, left, top, mb_t8, bs_v, bs_h)
+}
+
+/// Direct-to-`MbBs` record derivation for row-interleaved decoding: uses
+/// caller-provided `MbKind` when available to skip `mb_uniform` / motion masks
+/// and reads neighbour `MbPack` records straight from L1 instead of strided `Blk::load`.
+#[inline]
+pub fn derive_mb_records_bs(
+    cur: &MbPack,
+    left: Option<&MbPack>,
+    top: Option<&MbPack>,
+    mb_t8: bool,
+    kind: Option<MbKind>,
+) -> MbBs {
+    let mut m = MbBs::default();
+    let cur_intra = !cur.inter;
+    if let Some(l) = left {
+        m.v[0] = if cur_intra || !l.inter {
+            [4; 4]
+        } else {
+            [
+                pk_bs_inter(l, 3, cur, 0) as u8,
+                pk_bs_inter(l, 7, cur, 4) as u8,
+                pk_bs_inter(l, 11, cur, 8) as u8,
+                pk_bs_inter(l, 15, cur, 12) as u8,
+            ]
+        };
+    }
+    if let Some(t) = top {
+        m.h[0] = if cur_intra || !t.inter {
+            [4; 4]
+        } else {
+            [
+                pk_bs_inter(t, 12, cur, 0) as u8,
+                pk_bs_inter(t, 13, cur, 1) as u8,
+                pk_bs_inter(t, 14, cur, 2) as u8,
+                pk_bs_inter(t, 15, cur, 3) as u8,
+            ]
+        };
+    }
+    if cur_intra {
+        for be in 1..4usize {
+            if mb_t8 && (be == 1 || be == 3) {
+                continue;
+            }
+            m.v[be] = [3; 4];
+            m.h[be] = [3; 4];
+        }
+        return m;
+    }
+    let uniform = match kind {
+        Some(MbKind::Skip) => return m,
+        Some(MbKind::InterUniform) => true,
+        _ => mb_uniform(cur),
+    };
+    if uniform && cur.nnz_mask == 0 {
+        return m;
+    }
+    let masks = if uniform { (0, 0) } else { bs_motion_masks(cur) };
+    for be in 1..4usize {
+        if mb_t8 && (be == 1 || be == 3) {
+            continue;
+        }
+        if uniform {
+            for seg in 0..4usize {
+                let kv = seg * 4 + be;
+                m.v[be][seg] = 2 * (pk_nz(cur, kv) | pk_nz(cur, kv - 1)) as u8;
+                let kh = be * 4 + seg;
+                m.h[be][seg] = 2 * (pk_nz(cur, kh) | pk_nz(cur, kh - 4)) as u8;
+            }
+        } else {
+            let (lm, um) = masks;
+            for seg in 0..4usize {
+                let kv = seg * 4 + be;
+                m.v[be][seg] = if pk_nz(cur, kv) | pk_nz(cur, kv - 1) {
+                    2
+                } else {
+                    ((lm >> kv) & 1) as u8
+                };
+                let kh = be * 4 + seg;
+                m.h[be][seg] = if pk_nz(cur, kh) | pk_nz(cur, kh - 4) {
+                    2
+                } else {
+                    ((um >> kh) & 1) as u8
+                };
+            }
+        }
+    }
+    m
 }
 
 /// The record-based core of [`derive_mb_packed`]: derive one macroblock's
@@ -2336,6 +2886,256 @@ pub fn filter_frame(
     filter_frame_rows(y, u, v, mb_w, mb_h, 0..mb_h, mb_qp, chroma_qp_offset, offset_a, offset_b, info)
 }
 
+/// Fast dedicated path for precomputed `MbBs` (`!info.bs.is_empty()`): skips all
+/// runtime derivation/mode switches, skips all-zero MBs in 4 ops, skips `alpha == 0`,
+/// and dispatches both `bs < 4` and `bs == 4` to branchless 8-lane NEON kernels.
+#[cfg(not(accel))]
+#[allow(clippy::too_many_arguments)]
+fn filter_frame_rows_precomputed(
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    mb_w: usize,
+    rows: core::ops::Range<usize>,
+    mb_qp: &[u8],
+    chroma_qp_offset: i32,
+    offset_a: i32,
+    offset_b: i32,
+    info: &BlockInfo,
+) {
+    let cw = mb_w * 16;
+    let ccw = mb_w * 8;
+    let has_t8 = !info.t8x8.is_empty();
+    let qpc = |qpy_val: i32| {
+        crate::predict::chroma_qp((qpy_val + chroma_qp_offset).max(0).min(51) as u8) as i32
+    };
+    let tc0_of = |arr: [i32; 3], bs: u8| if bs >= 1 && bs < 4 { arr[bs as usize - 1] } else { 0 };
+
+    for mb_y in rows {
+        let row_mb = mb_y * mb_w;
+        for mb_x in 0..mb_w {
+            let slot = row_mb + mb_x;
+            let m = &info.bs[slot];
+            let v0 = u32::from_ne_bytes(m.v[0]);
+            let v1 = u32::from_ne_bytes(m.v[1]);
+            let v2 = u32::from_ne_bytes(m.v[2]);
+            let v3 = u32::from_ne_bytes(m.v[3]);
+            let h0 = u32::from_ne_bytes(m.h[0]);
+            let h1 = u32::from_ne_bytes(m.h[1]);
+            let h2 = u32::from_ne_bytes(m.h[2]);
+            let h3 = u32::from_ne_bytes(m.h[3]);
+            if (v0 | v1 | v2 | v3 | h0 | h1 | h2 | h3) == 0 {
+                continue;
+            }
+            let mb_t8 = has_t8 && info.t8x8[slot];
+            let cur_qpy = mb_qp[slot] as i32;
+            let (cur_alpha_y, cur_beta_y, cur_tc0_y) = thresholds(cur_qpy, offset_a, offset_b);
+
+            // ---- luma vertical edges ----
+            let vw = [v0, v1, v2, v3];
+            for be in 0..4usize {
+                if vw[be] == 0 || (be == 0 && mb_x == 0) || (mb_t8 && (be == 1 || be == 3)) {
+                    continue;
+                }
+                let (alpha_y, beta_y, tc0a) = if be == 0 {
+                    let qpav = (mb_qp[slot - 1] as i32 + cur_qpy + 1) >> 1;
+                    thresholds(qpav, offset_a, offset_b)
+                } else {
+                    (cur_alpha_y, cur_beta_y, cur_tc0_y)
+                };
+                if alpha_y == 0 {
+                    continue;
+                }
+                let b = m.v[be];
+                let x = mb_x * 16 + be * 4;
+                let alpha_i16 = alpha_y as i16;
+                let beta_i16 = beta_y as i16;
+                for half in 0..2usize {
+                    let b0 = b[half * 2];
+                    let b1 = b[half * 2 + 1];
+                    if (b0 | b1) == 0 {
+                        continue;
+                    }
+                    let top_q0 = (mb_y * 16 + half * 8) * cw + x;
+                    if b0 == 4 && b1 == 4 {
+                        filter_luma_v_eq4_x8(y, top_q0, cw, alpha_i16, beta_i16);
+                    } else if b0 < 4 && b1 < 4 {
+                        if b1 == 0 {
+                            filter_luma_v_lt4_x4(y, top_q0, cw, tc0_of(tc0a, b0) as i16, alpha_i16, beta_i16);
+                        } else if b0 == 0 {
+                            filter_luma_v_lt4_x4(y, top_q0 + 4 * cw, cw, tc0_of(tc0a, b1) as i16, alpha_i16, beta_i16);
+                        } else {
+                            filter_luma_v_lt4_x8(
+                                y,
+                                top_q0,
+                                cw,
+                                b0 as i32,
+                                b1 as i32,
+                                tc0_of(tc0a, b0) as i16,
+                                tc0_of(tc0a, b1) as i16,
+                                alpha_i16,
+                                beta_i16,
+                            );
+                        }
+                    } else {
+                        if b0 != 0 {
+                            filter_luma_v_seg(y, top_q0, cw, b0 as i32, alpha_y, beta_y, tc0_of(tc0a, b0));
+                        }
+                        if b1 != 0 {
+                            filter_luma_v_seg(y, top_q0 + 4 * cw, cw, b1 as i32, alpha_y, beta_y, tc0_of(tc0a, b1));
+                        }
+                    }
+                }
+            }
+
+            // ---- luma horizontal edges ----
+            let hw = [h0, h1, h2, h3];
+            for be in 0..4usize {
+                if hw[be] == 0 || (be == 0 && mb_y == 0) || (mb_t8 && (be == 1 || be == 3)) {
+                    continue;
+                }
+                let (alpha_y, beta_y, tc0a) = if be == 0 {
+                    let qpav = (mb_qp[slot - mb_w] as i32 + cur_qpy + 1) >> 1;
+                    thresholds(qpav, offset_a, offset_b)
+                } else {
+                    (cur_alpha_y, cur_beta_y, cur_tc0_y)
+                };
+                if alpha_y == 0 {
+                    continue;
+                }
+                let b = m.h[be];
+                let yy = mb_y * 16 + be * 4;
+                let alpha_i16 = alpha_y as i16;
+                let beta_i16 = beta_y as i16;
+                for half in 0..2usize {
+                    let b0 = b[half * 2];
+                    let b1 = b[half * 2 + 1];
+                    if (b0 | b1) == 0 {
+                        continue;
+                    }
+                    let q0_off = yy * cw + mb_x * 16 + half * 8;
+                    if b0 == 4 && b1 == 4 {
+                        filter_luma_h_eq4_x8(y, q0_off, cw, alpha_i16, beta_i16);
+                    } else if b0 < 4 && b1 < 4 {
+                        filter_luma_h_lt4_x8(
+                            y,
+                            q0_off,
+                            cw,
+                            b0 as i32,
+                            b1 as i32,
+                            tc0_of(tc0a, b0) as i16,
+                            tc0_of(tc0a, b1) as i16,
+                            alpha_i16,
+                            beta_i16,
+                        );
+                    } else {
+                        if b0 != 0 {
+                            filter_luma_h_seg(y, q0_off, cw, b0 as i32, alpha_y, beta_y, tc0_of(tc0a, b0));
+                        }
+                        if b1 != 0 {
+                            filter_luma_h_seg(y, q0_off + 4, cw, b1 as i32, alpha_y, beta_y, tc0_of(tc0a, b1));
+                        }
+                    }
+                }
+            }
+
+            // ---- chroma edges (edges 0 and 2) ----
+            if (v0 | v2 | h0 | h2) == 0 {
+                continue;
+            }
+            let cur_qpc = qpc(cur_qpy);
+            for (cxe, be, w) in [(0usize, 0usize, v0), (4usize, 2usize, v2)] {
+                if w == 0 || (cxe == 0 && mb_x == 0) {
+                    continue;
+                }
+                let q = if cxe == 0 {
+                    (qpc(mb_qp[slot - 1] as i32) + cur_qpc + 1) >> 1
+                } else {
+                    cur_qpc
+                };
+                let (alpha_c, beta_c, tc0c) = thresholds(q, offset_a, offset_b);
+                if alpha_c == 0 {
+                    continue;
+                }
+                let b = m.v[be];
+                let x = mb_x * 8 + cxe;
+                let top_q0 = (mb_y * 8) * ccw + x;
+                if w == 0x0404_0404 {
+                    filter_chroma_v_eq4_x8(u, top_q0, ccw, alpha_c as i16, beta_c as i16);
+                    filter_chroma_v_eq4_x8(v, top_q0, ccw, alpha_c as i16, beta_c as i16);
+                } else if (b[0] | b[1] | b[2] | b[3]) < 4 {
+                    let a0 = (b[0] != 0) as i16;
+                    let a1 = (b[1] != 0) as i16;
+                    let a2 = (b[2] != 0) as i16;
+                    let a3 = (b[3] != 0) as i16;
+                    let active = [a0, a0, a1, a1, a2, a2, a3, a3];
+                    let t0 = (tc0_of(tc0c, b[0]) + 1) as i16;
+                    let t1 = (tc0_of(tc0c, b[1]) + 1) as i16;
+                    let t2 = (tc0_of(tc0c, b[2]) + 1) as i16;
+                    let t3 = (tc0_of(tc0c, b[3]) + 1) as i16;
+                    let tc = [t0, t0, t1, t1, t2, t2, t3, t3];
+                    filter_chroma_v_lt4_x8(u, top_q0, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                    filter_chroma_v_lt4_x8(v, top_q0, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                } else {
+                    for (seg, &bs) in b.iter().enumerate() {
+                        if bs == 0 {
+                            continue;
+                        }
+                        let tc0 = tc0_of(tc0c, bs);
+                        let off = (mb_y * 8 + seg * 2) * ccw + x;
+                        filter_chroma_v_seg(u, off, ccw, bs as i32, alpha_c, beta_c, tc0);
+                        filter_chroma_v_seg(v, off, ccw, bs as i32, alpha_c, beta_c, tc0);
+                    }
+                }
+            }
+            for (cye, be, w) in [(0usize, 0usize, h0), (4usize, 2usize, h2)] {
+                if w == 0 || (cye == 0 && mb_y == 0) {
+                    continue;
+                }
+                let q = if cye == 0 {
+                    (qpc(mb_qp[slot - mb_w] as i32) + cur_qpc + 1) >> 1
+                } else {
+                    cur_qpc
+                };
+                let (alpha_c, beta_c, tc0c) = thresholds(q, offset_a, offset_b);
+                if alpha_c == 0 {
+                    continue;
+                }
+                let b = m.h[be];
+                let yy = mb_y * 8 + cye;
+                let q0_off = yy * ccw + mb_x * 8;
+                if w == 0x0404_0404 {
+                    filter_chroma_h_eq4_x8(u, q0_off, ccw, alpha_c as i16, beta_c as i16);
+                    filter_chroma_h_eq4_x8(v, q0_off, ccw, alpha_c as i16, beta_c as i16);
+                } else if (b[0] | b[1] | b[2] | b[3]) < 4 {
+                    let a0 = (b[0] != 0) as i16;
+                    let a1 = (b[1] != 0) as i16;
+                    let a2 = (b[2] != 0) as i16;
+                    let a3 = (b[3] != 0) as i16;
+                    let active = [a0, a0, a1, a1, a2, a2, a3, a3];
+                    let t0 = (tc0_of(tc0c, b[0]) + 1) as i16;
+                    let t1 = (tc0_of(tc0c, b[1]) + 1) as i16;
+                    let t2 = (tc0_of(tc0c, b[2]) + 1) as i16;
+                    let t3 = (tc0_of(tc0c, b[3]) + 1) as i16;
+                    let tc = [t0, t0, t1, t1, t2, t2, t3, t3];
+                    filter_chroma_h_lt4_x8(u, q0_off, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                    filter_chroma_h_lt4_x8(v, q0_off, ccw, active, tc, alpha_c as i16, beta_c as i16);
+                } else {
+                    for (seg, &bs) in b.iter().enumerate() {
+                        if bs == 0 {
+                            continue;
+                        }
+                        let tc0 = tc0_of(tc0c, bs);
+                        let off = q0_off + seg * 2;
+                        filter_chroma_h_seg(u, off, ccw, bs as i32, alpha_c, beta_c, tc0);
+                        filter_chroma_h_seg(v, off, ccw, bs as i32, alpha_c, beta_c, tc0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// [`filter_frame`] restricted to macroblock rows `rows` — the row-interleave
 /// campaign's unit (docs/row-interleave-plan.md R3): the decoder filters row
 /// `r` the moment it finishes decoding, spec raster order preserved exactly.
@@ -2354,6 +3154,13 @@ pub fn filter_frame_rows(
     info: &BlockInfo,
 ) {
     let _g = crate::prof::scope(crate::prof::Stage::Deblock);
+    #[cfg(not(accel))]
+    if !info.bs.is_empty() {
+        filter_frame_rows_precomputed(
+            y, u, v, mb_w, rows, mb_qp, chroma_qp_offset, offset_a, offset_b, info,
+        );
+        return;
+    }
     let cw = mb_w * 16;
     let ccw = mb_w * 8;
     // Per-edge QP: deblock strength uses the average of the two adjacent

@@ -296,11 +296,22 @@ const _: () = assert!(EC_MIN_PROB <= (1 << EC_PROB_SHIFT) / 16);
 
 const EC_WIN_SIZE: usize = mem::size_of::<EcWin>() << 3;
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn ctx_refill(s: &mut MsacContext) {
     let mut c = (EC_WIN_SIZE as c_int) - 24 - s.cnt;
     let mut dif = s.dif;
     s.with_buf(|mut buf| {
+        #[cfg(target_pointer_width = "64")]
+        if c >= 0 && c < 56 && buf.len() >= 8 {
+            let k = ((c >> 3) + 1) as u32;
+            let chunk = u64::from_be_bytes(buf[..8].try_into().unwrap()) ^ u64::MAX;
+            let kept = chunk >> ((8 - k) * 8);
+            dif |= (kept as EcWin) << (c & 7);
+            buf = &buf[k as usize..];
+            c -= (k as c_int) * 8;
+            return buf;
+        }
         loop {
             if buf.is_empty() {
                 // set remaining bits to 1;
@@ -320,11 +331,11 @@ fn ctx_refill(s: &mut MsacContext) {
     s.cnt = (EC_WIN_SIZE as c_int) - 24 - c;
 }
 
-#[inline]
+#[inline(always)]
 fn ctx_norm(s: &mut MsacContext, dif: EcWin, rng: c_uint) {
     let d = 15 ^ (31 ^ clz(rng));
     let cnt = s.cnt;
-    assert!(rng <= 65535);
+    debug_assert!(rng <= 65535);
     s.dif = dif << d;
     s.rng = rng << d;
     s.cnt = cnt - d;
@@ -338,15 +349,15 @@ fn ctx_norm(s: &mut MsacContext, dif: EcWin, rng: c_uint) {
     all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
     allow(dead_code)
 )]
+#[inline(always)]
 fn rav1d_msac_decode_bool_equi_rust(s: &mut MsacContext) -> bool {
     let r = s.rng;
-    let mut dif = s.dif;
-    assert!(dif >> (EC_WIN_SIZE - 16) < r as EcWin);
-    let mut v = (r >> 8 << 7) + EC_MIN_PROB;
+    let dif = s.dif;
+    debug_assert!(dif >> (EC_WIN_SIZE - 16) < r as EcWin);
+    let v = (r >> 8 << 7) + EC_MIN_PROB;
     let vw = (v as EcWin) << (EC_WIN_SIZE - 16);
     let ret = dif >= vw;
-    dif -= (ret as EcWin) * vw;
-    v = v.wrapping_add((ret as c_uint) * (r.wrapping_sub(2 * v)));
+    let (dif, v) = if ret { (dif - vw, r - v) } else { (dif, v) };
     ctx_norm(s, dif, v);
     !ret
 }
@@ -355,15 +366,15 @@ fn rav1d_msac_decode_bool_equi_rust(s: &mut MsacContext) -> bool {
     all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
     allow(dead_code)
 )]
+#[inline(always)]
 fn rav1d_msac_decode_bool_rust(s: &mut MsacContext, f: c_uint) -> bool {
     let r = s.rng;
-    let mut dif = s.dif;
-    assert!(dif >> (EC_WIN_SIZE - 16) < r as EcWin);
-    let mut v = ((r >> 8) * (f >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+    let dif = s.dif;
+    debug_assert!(dif >> (EC_WIN_SIZE - 16) < r as EcWin);
+    let v = ((r >> 8) * (f >> EC_PROB_SHIFT) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
     let vw = (v as EcWin) << (EC_WIN_SIZE - 16);
     let ret = dif >= vw;
-    dif -= (ret as EcWin) * vw;
-    v = v.wrapping_add((ret as c_uint) * (r.wrapping_sub(2 * v)));
+    let (dif, v) = if ret { (dif - vw, r - v) } else { (dif, v) };
     ctx_norm(s, dif, v);
     !ret
 }
@@ -394,8 +405,8 @@ fn rav1d_msac_decode_symbol_adapt_rust(s: &mut MsacContext, cdf: &mut [u16], n_s
     let mut u;
     let mut v = s.rng;
     let mut val = 0;
-    assert!(n_symbols < 16);
-    assert!(cdf[n_symbols as usize] <= 32);
+    debug_assert!(n_symbols < 16);
+    debug_assert!(cdf[n_symbols as usize] <= 32);
     loop {
         u = v;
         v = r * ((cdf[val as usize] >> EC_PROB_SHIFT) as c_uint);
@@ -406,7 +417,7 @@ fn rav1d_msac_decode_symbol_adapt_rust(s: &mut MsacContext, cdf: &mut [u16], n_s
         }
         val += 1;
     }
-    assert!(u <= s.rng);
+    debug_assert!(u <= s.rng);
     ctx_norm(
         s,
         s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
@@ -425,6 +436,149 @@ fn rav1d_msac_decode_symbol_adapt_rust(s: &mut MsacContext, cdf: &mut [u16], n_s
         cdf[n_symbols as usize] = count + (count < 32) as u16;
     }
     debug_assert!(val <= n_symbols as _);
+    val as u8
+}
+
+/// Branchless specialized symbol decode + CDF update for `n_symbols < 4`.
+#[cfg_attr(
+    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn rav1d_msac_decode_symbol_adapt4_rust(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
+    debug_assert!(n_symbols < 4);
+    let ns = n_symbols as usize;
+    if ns == 3 && cdf.len() >= 4 {
+        let c = (s.dif >> (EC_WIN_SIZE - 16)) as c_uint;
+        let r = s.rng >> 8;
+        let c0 = cdf[0];
+        let c1 = cdf[1];
+        let c2 = cdf[2];
+        debug_assert!(c0 < 32768 && c1 < 32768 && c2 < 32768 && cdf[3] <= 32);
+        let v0 = ((r * ((c0 >> EC_PROB_SHIFT) as c_uint)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * 3;
+        let v1 = ((r * ((c1 >> EC_PROB_SHIFT) as c_uint)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * 2;
+        let v2 = ((r * ((c2 >> EC_PROB_SHIFT) as c_uint)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+        let b0 = (c < v0) as u32;
+        let b1 = (c < v1) as u32;
+        let b2 = (c < v2) as u32;
+        let val = (b0 + b1 + b2) as usize;
+        let vs = [s.rng, v0, v1, v2, 0];
+        let u = vs[val];
+        let v = vs[val + 1];
+        ctx_norm(
+            s,
+            s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
+            u - v,
+        );
+        if s.allow_update_cdf() {
+            let count = cdf[3];
+            let rate = (5 + (count >> 4)) as u32;
+            let bias_on = ((1i32 << 15) - (1i32 << rate) + 1) as i16;
+            let m0 = 0i16.wrapping_sub(b0 as i16) & bias_on;
+            let m1 = 0i16.wrapping_sub(b1 as i16) & bias_on;
+            let m2 = 0i16.wrapping_sub(b2 as i16) & bias_on;
+            cdf[0] = (c0 as i16).wrapping_sub((c0 as i16).wrapping_sub(m0) >> rate) as u16;
+            cdf[1] = (c1 as i16).wrapping_sub((c1 as i16).wrapping_sub(m1) >> rate) as u16;
+            cdf[2] = (c2 as i16).wrapping_sub((c2 as i16).wrapping_sub(m2) >> rate) as u16;
+            cdf[3] = count + (count < 32) as u16;
+        }
+        return val as u8;
+    }
+    if ns == 2 && cdf.len() >= 3 {
+        let c = (s.dif >> (EC_WIN_SIZE - 16)) as c_uint;
+        let r = s.rng >> 8;
+        let c0 = cdf[0];
+        let c1 = cdf[1];
+        debug_assert!(c0 < 32768 && c1 < 32768 && cdf[2] <= 32);
+        let v0 = ((r * ((c0 >> EC_PROB_SHIFT) as c_uint)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * 2;
+        let v1 = ((r * ((c1 >> EC_PROB_SHIFT) as c_uint)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB;
+        let b0 = (c < v0) as u32;
+        let b1 = (c < v1) as u32;
+        let val = (b0 + b1) as usize;
+        let vs = [s.rng, v0, v1, 0];
+        let u = vs[val];
+        let v = vs[val + 1];
+        ctx_norm(
+            s,
+            s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
+            u - v,
+        );
+        if s.allow_update_cdf() {
+            let count = cdf[2];
+            let rate = (4 + (count >> 4)) as u32;
+            let bias_on = ((1i32 << 15) - (1i32 << rate) + 1) as i16;
+            let m0 = 0i16.wrapping_sub(b0 as i16) & bias_on;
+            let m1 = 0i16.wrapping_sub(b1 as i16) & bias_on;
+            cdf[0] = (c0 as i16).wrapping_sub((c0 as i16).wrapping_sub(m0) >> rate) as u16;
+            cdf[1] = (c1 as i16).wrapping_sub((c1 as i16).wrapping_sub(m1) >> rate) as u16;
+            cdf[2] = count + (count < 32) as u16;
+        }
+        return val as u8;
+    }
+    rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols)
+}
+
+/// Branchless SIMD-friendly symbol decode + CDF update for `n_symbols < N` (`N = 8` or `16`).
+#[cfg_attr(
+    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
+    allow(dead_code)
+)]
+#[inline]
+fn rav1d_msac_decode_symbol_adapt_vec<const N: usize>(
+    s: &mut MsacContext,
+    cdf: &mut [u16],
+    n_symbols: u8,
+) -> u8 {
+    let ns = n_symbols as usize;
+    debug_assert!(ns < N && cdf.len() > ns && cdf[ns] <= 32);
+    let c = (s.dif >> (EC_WIN_SIZE - 16)) as c_uint;
+    let r = s.rng >> 8;
+
+    let mut c_arr = [0u16; N];
+    c_arr[..ns].copy_from_slice(&cdf[..ns]);
+
+    let mut vs = [0u32; N];
+    let mut bs = [0u16; N];
+    let mut val = 0usize;
+    let mut min_k = (ns as u32) * EC_MIN_PROB;
+    for i in 0..N {
+        let active = i < ns;
+        let ci = (c_arr[i] >> EC_PROB_SHIFT) as u32;
+        let vi = if active {
+            ((r * ci) >> (7 - EC_PROB_SHIFT)) + min_k
+        } else {
+            0
+        };
+        min_k = min_k.saturating_sub(EC_MIN_PROB);
+        vs[i] = vi;
+        let lt = c < vi;
+        bs[i] = lt as u16;
+        val += lt as usize;
+    }
+
+    let u = if val == 0 { s.rng } else { vs[val - 1] };
+    let v = if val < ns { vs[val] } else { 0 };
+    ctx_norm(
+        s,
+        s.dif.wrapping_sub((v as EcWin) << (EC_WIN_SIZE - 16)),
+        u - v,
+    );
+
+    if s.allow_update_cdf() {
+        let count = cdf[ns];
+        let rate = (4 + (count >> 4) + (ns > 2) as u16) as u32;
+        let bias_on = ((1i32 << 15) - (1i32 << rate) + 1) as i16;
+        let mut updated = [0u16; N];
+        for i in 0..N {
+            let ci = c_arr[i] as i16;
+            let m = 0i16.wrapping_sub(bs[i] as i16) & bias_on;
+            updated[i] = ci.wrapping_sub(ci.wrapping_sub(m) >> rate) as u16;
+        }
+        cdf[..ns].copy_from_slice(&updated[..ns]);
+        cdf[ns] = count + (count < 32) as u16;
+    }
+
+    debug_assert!(val <= ns);
     val as u8
 }
 
@@ -461,6 +615,7 @@ unsafe extern "C" fn rav1d_msac_decode_symbol_adapt_c(
     all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
     allow(dead_code)
 )]
+#[inline(always)]
 fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
     let bit = rav1d_msac_decode_bool(s, cdf[0] as c_uint);
     if s.allow_update_cdf() {
@@ -481,6 +636,7 @@ fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) ->
     all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
     allow(dead_code)
 )]
+#[inline]
 fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
     let mut tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
     let mut tok = 3 + tok_br;
@@ -538,7 +694,7 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
                 dav1d_msac_decode_symbol_adapt4_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
             };
         } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
+            ret = rav1d_msac_decode_symbol_adapt4_rust(s, cdf, n_symbols);
         }
     }
     debug_assert!(ret < 4);
@@ -564,7 +720,7 @@ pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_s
                 dav1d_msac_decode_symbol_adapt8_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
             };
         } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
+            ret = rav1d_msac_decode_symbol_adapt_vec::<8>(s, cdf, n_symbols);
         }
     }
     debug_assert!(ret < 8);
@@ -595,13 +751,14 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
                 dav1d_msac_decode_symbol_adapt16_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
             };
         } else {
-            ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
+            ret = rav1d_msac_decode_symbol_adapt_vec::<16>(s, cdf, n_symbols);
         }
     }
     debug_assert!(ret < 16);
     ret as u8 % 16
 }
 
+#[inline(always)]
 pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
     cfg_if! {
         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
@@ -620,6 +777,7 @@ pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> 
     }
 }
 
+#[inline(always)]
 pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
     cfg_if! {
         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
@@ -638,6 +796,7 @@ pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
     }
 }
 
+#[inline(always)]
 pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
     cfg_if! {
         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {

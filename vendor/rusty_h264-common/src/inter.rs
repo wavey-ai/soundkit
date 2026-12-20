@@ -120,7 +120,7 @@ fn at(reference: &[u8], cw: usize, ch: usize, x: isize, y: isize) -> i32 {
 
 #[inline]
 fn clip_u8(v: i32) -> i32 {
-    v.clamp(0, 255)
+    v.max(0).min(255)
 }
 
 /// Per-pixel quarter-pel luma sample (spec §8.4.2.2.1) — the readable reference
@@ -407,7 +407,7 @@ fn luma_h_w<const W: usize>(t: &[u8], ts: usize, bh: usize, dr: usize, dc: usize
             let f = (s[c] as i16 + s[c + 5] as i16)
                 - 5 * (s[c + 1] as i16 + s[c + 4] as i16)
                 + 20 * (s[c + 2] as i16 + s[c + 3] as i16);
-            d[c] = ((f + 16) >> 5).clamp(0, 255) as u8;
+            d[c] = ((f + 16) >> 5).max(0).min(255) as u8;
         }
     }
 }
@@ -431,7 +431,7 @@ fn luma_h(t: &[u8], ts: usize, bw: usize, bh: usize, dr: usize, dc: usize, dst: 
                     let f = (s[c] as i16 + s[c + 5] as i16)
                         - 5 * (s[c + 1] as i16 + s[c + 4] as i16)
                         + 20 * (s[c + 2] as i16 + s[c + 3] as i16);
-                    d[c] = ((f + 16) >> 5).clamp(0, 255) as u8;
+                    d[c] = ((f + 16) >> 5).max(0).min(255) as u8;
                 }
             }
         }
@@ -453,7 +453,7 @@ fn luma_v_w<const W: usize>(t: &[u8], ts: usize, bh: usize, dr: usize, dc: usize
             let f = (r0[c] as i16 + r5[c] as i16)
                 - 5 * (r1[c] as i16 + r4[c] as i16)
                 + 20 * (r2[c] as i16 + r3[c] as i16);
-            d[c] = ((f + 16) >> 5).clamp(0, 255) as u8;
+            d[c] = ((f + 16) >> 5).max(0).min(255) as u8;
         }
     }
 }
@@ -483,7 +483,7 @@ fn luma_v(t: &[u8], ts: usize, bw: usize, bh: usize, dr: usize, dc: usize, dst: 
                     let f = (r0[c] as i16 + r5[c] as i16)
                         - 5 * (r1[c] as i16 + r4[c] as i16)
                         + 20 * (r2[c] as i16 + r3[c] as i16);
-                    d[c] = ((f + 16) >> 5).clamp(0, 255) as u8;
+                    d[c] = ((f + 16) >> 5).max(0).min(255) as u8;
                 }
             }
         }
@@ -511,7 +511,83 @@ fn luma_centre_w<const W: usize>(t: &[u8], ts: usize, bh: usize, dst: &mut [u8])
             let f = (itmp[c] as i32 + itmp[c + 5] as i32)
                 - 5 * (itmp[c + 1] as i32 + itmp[c + 4] as i32)
                 + 20 * (itmp[c + 2] as i32 + itmp[c + 3] as i32);
-            d[c] = ((f + 512) >> 10).clamp(0, 255) as u8;
+            d[c] = ((f + 512) >> 10).max(0).min(255) as u8;
+        }
+    }
+}
+
+/// Fused `(1,2)/(3,2)`: computes vertical 6-tap intermediates ONCE and produces
+/// `avg(luma_v(0, vdc), luma_centre)` directly into `dst` (zero scratch `a`/`b`).
+#[inline(always)]
+fn luma_centre_v_avg_w<const W: usize>(
+    t: &[u8],
+    ts: usize,
+    bh: usize,
+    vdc: usize,
+    dst: &mut [u8],
+) {
+    let mut itmp = [0i16; LUMA_TILE];
+    for r in 0..bh {
+        let base = r * ts;
+        let r0 = &t[base..][..W + 5];
+        let r1 = &t[base + ts..][..W + 5];
+        let r2 = &t[base + 2 * ts..][..W + 5];
+        let r3 = &t[base + 3 * ts..][..W + 5];
+        let r4 = &t[base + 4 * ts..][..W + 5];
+        let r5 = &t[base + 5 * ts..][..W + 5];
+        for j in 0..W + 5 {
+            itmp[j] = (r0[j] as i16 + r5[j] as i16)
+                - 5 * (r1[j] as i16 + r4[j] as i16)
+                + 20 * (r2[j] as i16 + r3[j] as i16);
+        }
+        let d = &mut dst[r * W..][..W];
+        for c in 0..W {
+            let v = ((itmp[c + 2 + vdc] + 16) >> 5).max(0).min(255) as u16;
+            let f = (itmp[c] as i32 + itmp[c + 5] as i32)
+                - 5 * (itmp[c + 1] as i32 + itmp[c + 4] as i32)
+                + 20 * (itmp[c + 2] as i32 + itmp[c + 3] as i32);
+            let j = ((f + 512) >> 10).max(0).min(255) as u16;
+            d[c] = ((v + j + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Fused `(2,1)/(2,3)`: computes `luma_h(hdr, 0)` from the already-loaded `r2`/`r3`
+/// row alongside `luma_centre`, writing `avg(h, j)` directly into `dst`.
+#[inline(always)]
+fn luma_centre_h_avg_w<const W: usize>(
+    t: &[u8],
+    ts: usize,
+    bh: usize,
+    hdr: usize,
+    dst: &mut [u8],
+) {
+    let mut itmp = [0i16; LUMA_TILE];
+    for r in 0..bh {
+        let base = r * ts;
+        let r0 = &t[base..][..W + 5];
+        let r1 = &t[base + ts..][..W + 5];
+        let r2 = &t[base + 2 * ts..][..W + 5];
+        let r3 = &t[base + 3 * ts..][..W + 5];
+        let r4 = &t[base + 4 * ts..][..W + 5];
+        let r5 = &t[base + 5 * ts..][..W + 5];
+        for j in 0..W + 5 {
+            itmp[j] = (r0[j] as i16 + r5[j] as i16)
+                - 5 * (r1[j] as i16 + r4[j] as i16)
+                + 20 * (r2[j] as i16 + r3[j] as i16);
+        }
+        let rh = if hdr == 0 { r2 } else { r3 };
+        let d = &mut dst[r * W..][..W];
+        for c in 0..W {
+            let fh = (rh[c] as i16 + rh[c + 5] as i16)
+                - 5 * (rh[c + 1] as i16 + rh[c + 4] as i16)
+                + 20 * (rh[c + 2] as i16 + rh[c + 3] as i16);
+            let h = ((fh + 16) >> 5).max(0).min(255) as u16;
+            let fj = (itmp[c] as i32 + itmp[c + 5] as i32)
+                - 5 * (itmp[c + 1] as i32 + itmp[c + 4] as i32)
+                + 20 * (itmp[c + 2] as i32 + itmp[c + 3] as i32);
+            let j = ((fj + 512) >> 10).max(0).min(255) as u16;
+            d[c] = ((h + j + 1) >> 1) as u8;
         }
     }
 }
@@ -548,7 +624,7 @@ fn luma_centre(t: &[u8], ts: usize, bw: usize, bh: usize, dst: &mut [u8]) {
                     let f = (itmp[c] as i32 + itmp[c + 5] as i32)
                         - 5 * (itmp[c + 1] as i32 + itmp[c + 4] as i32)
                         + 20 * (itmp[c + 2] as i32 + itmp[c + 3] as i32);
-                    d[c] = ((f + 512) >> 10).clamp(0, 255) as u8;
+                    d[c] = ((f + 512) >> 10).max(0).min(255) as u8;
                 }
             }
         }
@@ -611,7 +687,7 @@ fn qpel_h_fused_w<const W: usize>(t: &[u8], ts: usize, bh: usize, fshift: usize,
             let f = (s[c] as i16 + s[c + 5] as i16)
                 - 5 * (s[c + 1] as i16 + s[c + 4] as i16)
                 + 20 * (s[c + 2] as i16 + s[c + 3] as i16);
-            let h = ((f + 16) >> 5).clamp(0, 255) as u16;
+            let h = ((f + 16) >> 5).max(0).min(255) as u16;
             d[c] = ((h + full[c] as u16 + 1) >> 1) as u8;
         }
     }
@@ -633,7 +709,7 @@ fn qpel_v_fused_w<const W: usize>(t: &[u8], ts: usize, bh: usize, fshift: usize,
             let f = (r0[c] as i16 + r5[c] as i16)
                 - 5 * (r1[c] as i16 + r4[c] as i16)
                 + 20 * (r2[c] as i16 + r3[c] as i16);
-            let h = ((f + 16) >> 5).clamp(0, 255) as u16;
+            let h = ((f + 16) >> 5).max(0).min(255) as u16;
             d[c] = ((h + full[c] as u16 + 1) >> 1) as u8;
         }
     }
@@ -710,7 +786,7 @@ fn luma_v_avg_w<const W: usize>(
             let f = (r0[c] as i16 + r5[c] as i16)
                 - 5 * (r1[c] as i16 + r4[c] as i16)
                 + 20 * (r2[c] as i16 + r3[c] as i16);
-            let v = ((f + 16) >> 5).clamp(0, 255) as u16;
+            let v = ((f + 16) >> 5).max(0).min(255) as u16;
             d[c] = ((a_row[c] as u16 + v + 1) >> 1) as u8;
         }
     }
@@ -780,26 +856,46 @@ fn mc_luma_subpel(
         (3, 1) => qpel_hv(t, ts, bw, bh, 0, 0, 0, 1, a, out),
         (1, 3) => qpel_hv(t, ts, bw, bh, 1, 0, 0, 0, a, out),
         (3, 3) => qpel_hv(t, ts, bw, bh, 1, 0, 0, 1, a, out),
-        (2, 1) => {
-            luma_h(t, ts, bw, bh, 0, 0, a);
-            luma_centre(t, ts, bw, bh, b);
-            pixel_avg(a, b, bw, bh, out);
-        }
-        (2, 3) => {
-            luma_h(t, ts, bw, bh, 1, 0, a);
-            luma_centre(t, ts, bw, bh, b);
-            pixel_avg(a, b, bw, bh, out);
-        }
-        (1, 2) => {
-            luma_v(t, ts, bw, bh, 0, 0, a);
-            luma_centre(t, ts, bw, bh, b);
-            pixel_avg(a, b, bw, bh, out);
-        }
-        (3, 2) => {
-            luma_v(t, ts, bw, bh, 0, 1, a);
-            luma_centre(t, ts, bw, bh, b);
-            pixel_avg(a, b, bw, bh, out);
-        }
+        (2, 1) => match bw {
+            16 => luma_centre_h_avg_w::<16>(t, ts, bh, 0, out),
+            8 => luma_centre_h_avg_w::<8>(t, ts, bh, 0, out),
+            4 => luma_centre_h_avg_w::<4>(t, ts, bh, 0, out),
+            _ => {
+                luma_h(t, ts, bw, bh, 0, 0, a);
+                luma_centre(t, ts, bw, bh, b);
+                pixel_avg(a, b, bw, bh, out);
+            }
+        },
+        (2, 3) => match bw {
+            16 => luma_centre_h_avg_w::<16>(t, ts, bh, 1, out),
+            8 => luma_centre_h_avg_w::<8>(t, ts, bh, 1, out),
+            4 => luma_centre_h_avg_w::<4>(t, ts, bh, 1, out),
+            _ => {
+                luma_h(t, ts, bw, bh, 1, 0, a);
+                luma_centre(t, ts, bw, bh, b);
+                pixel_avg(a, b, bw, bh, out);
+            }
+        },
+        (1, 2) => match bw {
+            16 => luma_centre_v_avg_w::<16>(t, ts, bh, 0, out),
+            8 => luma_centre_v_avg_w::<8>(t, ts, bh, 0, out),
+            4 => luma_centre_v_avg_w::<4>(t, ts, bh, 0, out),
+            _ => {
+                luma_v(t, ts, bw, bh, 0, 0, a);
+                luma_centre(t, ts, bw, bh, b);
+                pixel_avg(a, b, bw, bh, out);
+            }
+        },
+        (3, 2) => match bw {
+            16 => luma_centre_v_avg_w::<16>(t, ts, bh, 1, out),
+            8 => luma_centre_v_avg_w::<8>(t, ts, bh, 1, out),
+            4 => luma_centre_v_avg_w::<4>(t, ts, bh, 1, out),
+            _ => {
+                luma_v(t, ts, bw, bh, 0, 1, a);
+                luma_centre(t, ts, bw, bh, b);
+                pixel_avg(a, b, bw, bh, out);
+            }
+        },
         _ => unreachable!("(0,0) is the full-pel path"),
     }
 }
@@ -1642,6 +1738,224 @@ pub fn mc_luma_padded_pre(
     }
 }
 
+/// Quarter-pel luma MC directly off a pre-validated band slice (used by Frame-MT
+/// lock-free `OnceLock` row-band publishing). Caller guarantees `(rel_x, rel_y)` has
+/// at least 2px top/left and 3px bottom/right halo inside `band`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn mc_luma_band_pre(
+    scr: &mut McScratch,
+    band: &[u8],
+    stride: usize,
+    rel_x: usize,
+    rel_y: usize,
+    bw: usize,
+    bh: usize,
+    fx: i32,
+    fy: i32,
+    out: &mut [u8],
+) {
+    let _g = crate::prof::scope(crate::prof::Stage::InterMc);
+    if fx == 0 && fy == 0 {
+        macro_rules! rows {
+            ($n:expr) => {{
+                for dy in 0..bh {
+                    let src = (rel_y + dy) * stride + rel_x;
+                    out[dy * $n..dy * $n + $n].copy_from_slice(&band[src..src + $n]);
+                }
+            }};
+        }
+        match bw {
+            16 => rows!(16),
+            8 => rows!(8),
+            4 => rows!(4),
+            _ => {
+                for dy in 0..bh {
+                    let src = (rel_y + dy) * stride + rel_x;
+                    out[dy * bw..dy * bw + bw].copy_from_slice(&band[src..src + bw]);
+                }
+            }
+        }
+    } else {
+        let halo = (rel_y - 2) * stride + (rel_x - 2);
+        mc_luma_subpel(&band[halo..], stride, bw, bh, fx, fy, &mut scr.a, &mut scr.b, out);
+    }
+}
+
+/// Shared in-range chroma MC kernel used by both [`mc_chroma_padded`] and [`mc_chroma_band`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mc_chroma_in_range(
+    padded: &[u8],
+    halo: usize,
+    stride: usize,
+    bw: usize,
+    bh: usize,
+    fx: i32,
+    fy: i32,
+    out: &mut [u8],
+) {
+    if fx == 0 && fy == 0 {
+        macro_rules! copy_rows {
+            ($w:expr) => {{
+                for dy in 0..bh {
+                    let src = halo + dy * stride;
+                    out[dy * $w..dy * $w + $w].copy_from_slice(&padded[src..src + $w]);
+                }
+            }};
+        }
+        match bw {
+            8 => copy_rows!(8),
+            4 => copy_rows!(4),
+            2 => copy_rows!(2),
+            _ => {
+                for dy in 0..bh {
+                    let src = halo + dy * stride;
+                    out[dy * bw..dy * bw + bw].copy_from_slice(&padded[src..src + bw]);
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(accel)]
+    {
+        let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
+        let abcd = [wa as u8, wb as u8, wc as u8, wd as u8];
+        if bw == 8 {
+            rusty_h264_accel::mc_chroma_w8(&padded[halo..], stride, out, bw, &abcd, bh);
+            return;
+        }
+        if bw == 4 {
+            rusty_h264_accel::mc_chroma_w4(&padded[halo..], stride, out, bw, &abcd, bh);
+            return;
+        }
+    }
+    if fy == 0 {
+        let (wx0, wx1) = ((8 - fx) as u16, fx as u16);
+        macro_rules! chroma_h {
+            ($w:expr) => {{
+                for r in 0..bh {
+                    let s = &padded[halo + r * stride..][..$w + 1];
+                    let d = &mut out[r * $w..][..$w];
+                    for c in 0..$w {
+                        d[c] = ((wx0 * s[c] as u16 + wx1 * s[c + 1] as u16 + 4) >> 3) as u8;
+                    }
+                }
+            }};
+        }
+        match bw {
+            8 => chroma_h!(8),
+            4 => chroma_h!(4),
+            2 => chroma_h!(2),
+            _ => {
+                for r in 0..bh {
+                    let s = &padded[halo + r * stride..][..bw + 1];
+                    let d = &mut out[r * bw..][..bw];
+                    for c in 0..bw {
+                        d[c] = ((wx0 * s[c] as u16 + wx1 * s[c + 1] as u16 + 4) >> 3) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if fx == 0 {
+        let (wy0, wy1) = ((8 - fy) as u16, fy as u16);
+        macro_rules! chroma_v {
+            ($w:expr) => {{
+                let mut prev = &padded[halo..][..$w];
+                for r in 0..bh {
+                    let cur = &padded[halo + (r + 1) * stride..][..$w];
+                    let d = &mut out[r * $w..][..$w];
+                    for c in 0..$w {
+                        d[c] = ((wy0 * prev[c] as u16 + wy1 * cur[c] as u16 + 4) >> 3) as u8;
+                    }
+                    prev = cur;
+                }
+            }};
+        }
+        match bw {
+            8 => chroma_v!(8),
+            4 => chroma_v!(4),
+            2 => chroma_v!(2),
+            _ => {
+                let mut prev = &padded[halo..][..bw];
+                for r in 0..bh {
+                    let cur = &padded[halo + (r + 1) * stride..][..bw];
+                    let d = &mut out[r * bw..][..bw];
+                    for c in 0..bw {
+                        d[c] = ((wy0 * prev[c] as u16 + wy1 * cur[c] as u16 + 4) >> 3) as u8;
+                    }
+                    prev = cur;
+                }
+            }
+        }
+        return;
+    }
+    let (wx0, wx1) = ((8 - fx) as u16, fx as u16);
+    let (wy0, wy1) = ((8 - fy) as u16, fy as u16);
+    macro_rules! chroma_2d {
+        ($w:expr) => {{
+            let mut prev = [0u16; $w];
+            let s0 = &padded[halo..][..$w + 1];
+            for c in 0..$w {
+                prev[c] = wx0 * s0[c] as u16 + wx1 * s0[c + 1] as u16;
+            }
+            for r in 0..bh {
+                let s1 = &padded[halo + (r + 1) * stride..][..$w + 1];
+                let d = &mut out[r * $w..][..$w];
+                let mut cur = [0u16; $w];
+                for c in 0..$w {
+                    let h = wx0 * s1[c] as u16 + wx1 * s1[c + 1] as u16;
+                    cur[c] = h;
+                    d[c] = ((wy0 * prev[c] + wy1 * h + 32) >> 6) as u8;
+                }
+                prev = cur;
+            }
+        }};
+    }
+    match bw {
+        8 => chroma_2d!(8),
+        4 => chroma_2d!(4),
+        2 => chroma_2d!(2),
+        _ => {
+            let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
+            let (wa16, wb16, wc16, wd16) = (wa as u16, wb as u16, wc as u16, wd as u16);
+            for r in 0..bh {
+                let s0 = &padded[halo + r * stride..][..bw + 1];
+                let s1 = &padded[halo + (r + 1) * stride..][..bw + 1];
+                let d = &mut out[r * bw..][..bw];
+                for c in 0..bw {
+                    let v = wa16 * s0[c] as u16
+                        + wb16 * s0[c + 1] as u16
+                        + wc16 * s1[c] as u16
+                        + wd16 * s1[c + 1] as u16;
+                    d[c] = ((v + 32) >> 6) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Eighth-pel chroma MC directly off a pre-validated band slice (Frame-MT `OnceLock` band).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn mc_chroma_band(
+    band: &[u8],
+    stride: usize,
+    rel_x: usize,
+    rel_y: usize,
+    bw: usize,
+    bh: usize,
+    fx: i32,
+    fy: i32,
+    out: &mut [u8],
+) {
+    let _g = crate::prof::scope(crate::prof::Stage::InterMc);
+    let halo = rel_y * stride + rel_x;
+    mc_chroma_in_range(band, halo, stride, bw, bh, fx, fy, out);
+}
+
 /// Eighth-pel chroma MC reading a padded reference directly. Bit-identical to
 /// [`mc_chroma`] on the equivalent exact frame.
 #[allow(clippy::too_many_arguments)]
@@ -1669,70 +1983,12 @@ pub fn mc_chroma_padded(
         && iy0 >= -p
         && ix0 + (bw + 1) as isize <= pw as isize + p
         && iy0 + (bh + 1) as isize <= ph as isize + p;
-    let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
     if in_range {
-        if fx == 0 && fy == 0 {
-            for dy in 0..bh {
-                let src = ((iy0 + dy as isize + p) as usize) * stride + (ix0 + p) as usize;
-                out[dy * bw..dy * bw + bw].copy_from_slice(&padded[src..src + bw]);
-            }
-            return;
-        }
         let halo = ((iy0 + p) as usize) * stride + (ix0 + p) as usize;
-        #[cfg(accel)]
-        {
-            // H-38: BOTH widths now take asm. The 4-wide path was missing, so every
-            // 8×8 B-direct sub-block and sub-8×8 partition fell to the scalar
-            // bilinear below — chroma MC then cost as much as luma on half the
-            // pixels. Both kernels are pinned bit-identical to that scalar arm.
-            let abcd = [wa as u8, wb as u8, wc as u8, wd as u8];
-            if bw == 8 {
-                rusty_h264_accel::mc_chroma_w8(&padded[halo..], stride, out, bw, &abcd, bh);
-                return;
-            }
-            if bw == 4 {
-                rusty_h264_accel::mc_chroma_w4(&padded[halo..], stride, out, bw, &abcd, bh);
-                return;
-            }
-        }
-        let (wa16, wb16, wc16, wd16) = (wa as u16, wb as u16, wc as u16, wd as u16);
-        macro_rules! chroma_bilinear {
-            ($w:expr) => {{
-                for r in 0..bh {
-                    let s0 = &padded[halo + r * stride..][..$w + 1];
-                    let s1 = &padded[halo + (r + 1) * stride..][..$w + 1];
-                    let d = &mut out[r * $w..][..$w];
-                    for c in 0..$w {
-                        let v = wa16 * s0[c] as u16
-                            + wb16 * s0[c + 1] as u16
-                            + wc16 * s1[c] as u16
-                            + wd16 * s1[c + 1] as u16;
-                        d[c] = ((v + 32) >> 6) as u8;
-                    }
-                }
-            }};
-        }
-        match bw {
-            8 => chroma_bilinear!(8),
-            4 => chroma_bilinear!(4),
-            2 => chroma_bilinear!(2),
-            _ => {
-                for r in 0..bh {
-                    let s0 = &padded[halo + r * stride..][..bw + 1];
-                    let s1 = &padded[halo + (r + 1) * stride..][..bw + 1];
-                    let d = &mut out[r * bw..][..bw];
-                    for c in 0..bw {
-                        let v = wa16 * s0[c] as u16
-                            + wb16 * s0[c + 1] as u16
-                            + wc16 * s1[c] as u16
-                            + wd16 * s1[c + 1] as u16;
-                        d[c] = ((v + 32) >> 6) as u8;
-                    }
-                }
-            }
-        }
+        mc_chroma_in_range(padded, halo, stride, bw, bh, fx, fy, out);
         return;
     }
+    let (wa, wb, wc, wd) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
     // Extreme MV: clamp the (bw+1)² halo to the real picture, read the padded interior.
     let ts = bw + 1;
     let mut t = [0u8; 9 * 9];

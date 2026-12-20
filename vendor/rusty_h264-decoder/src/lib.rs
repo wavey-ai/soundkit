@@ -130,9 +130,9 @@ pub(crate) struct RefFrame {
     /// Preferred over [`Self::live`] / empty [`Self::py`] once set.
     pub frozen: std::sync::OnceLock<FrozenPlanes>,
     /// `frame_num` of the picture, for PicNum-based reference-list reordering.
-    pub frame_num: u32,
+    pub frame_num: std::sync::atomic::AtomicU32,
     /// `PicOrderCnt` of the picture, for B-slice reference-list ordering.
-    pub poc: i32,
+    pub poc: std::sync::atomic::AtomicI32,
     /// Per-4×4-block List-0 motion field (motion vector + reference index, `-1`
     /// for intra), and the block-grid width. Read as the *co-located* picture's
     /// motion for B-slice direct prediction (`colZeroFlag`, temporal direct).
@@ -154,8 +154,8 @@ pub(crate) struct RefFrame {
     /// Long-term reference state. Long-term refs sit after short-term ones in
     /// `RefPicList0` (ordered by `long_term_idx` ascending) and survive the
     /// sliding window until explicitly unmarked (spec §8.2.4).
-    pub long_term: bool,
-    pub long_term_idx: u32,
+    pub long_term: std::sync::atomic::AtomicBool,
+    pub long_term_idx: std::sync::atomic::AtomicU32,
 }
 
 impl Clone for RefFrame {
@@ -177,16 +177,16 @@ impl Clone for RefFrame {
             ),
             live: self.live.clone(),
             frozen,
-            frame_num: self.frame_num,
-            poc: self.poc,
+            frame_num: std::sync::atomic::AtomicU32::new(self.frame_num.load(Relaxed)),
+            poc: std::sync::atomic::AtomicI32::new(self.poc.load(Relaxed)),
             mv: self.mv.clone(),
             ref_idx: self.ref_idx.clone(),
             mv1: self.mv1.clone(),
             ref_idx1: self.ref_idx1.clone(),
             ref_poc: self.ref_poc.clone(),
             w4: self.w4,
-            long_term: self.long_term,
-            long_term_idx: self.long_term_idx,
+            long_term: std::sync::atomic::AtomicBool::new(self.long_term.load(Relaxed)),
+            long_term_idx: std::sync::atomic::AtomicU32::new(self.long_term_idx.load(Relaxed)),
         }
     }
 }
@@ -196,6 +196,17 @@ impl Clone for RefFrame {
 /// take `mc_*_padded`'s clamped-halo fallback — correct, just slower.
 pub(crate) const LPAD: usize = 16;
 pub(crate) const CPAD: usize = 8;
+
+/// Frame-MT lock-free row-band geometry (2 MB rows = 32 luma / 16 chroma / 8 4×4 rows).
+/// Top overlap (`24` luma / `12` chroma) guarantees that 100% of MC blocks
+/// (height ≤ 16 luma + 5 halo = 21; ≤ 8 chroma + 1 = 9) — both in-pad and
+/// clamped out-of-pad — lie completely inside one band with zero `wait_frozen` stalls.
+pub(crate) const BAND_MBS: usize = 2;
+pub(crate) const BAND_LUMA: usize = BAND_MBS * 16;
+pub(crate) const BAND_CHROMA: usize = BAND_MBS * 8;
+pub(crate) const BAND_BLK: usize = BAND_MBS * 4;
+pub(crate) const BAND_OV_L: usize = 24;
+pub(crate) const BAND_OV_C: usize = 12;
 
 thread_local! {
     /// Per-thread MB-row MC watermark (`rows_needed_for_mb`). `usize::MAX` = unset.
@@ -210,49 +221,53 @@ pub(crate) struct FrozenPlanes {
     pub pv: Vec<u8>,
 }
 
-/// Concurrent padded planes + metadata for frame-MT Phase B (row-progress).
+/// One immutable 2-MB-row strip of padded luma + chroma samples (single contiguous
+/// allocation), published once via `OnceLock` so consumer threads read lock-free.
 #[derive(Debug)]
-pub(crate) struct LivePlanes {
-    pub py: std::sync::RwLock<Vec<u8>>,
-    pub pu: std::sync::RwLock<Vec<u8>>,
-    pub pv: std::sync::RwLock<Vec<u8>>,
-    /// Identity + coloc motion; written at submit (fn/poc) and finalize (mv).
-    pub meta: std::sync::RwLock<LiveMeta>,
-    /// Park consumers until [`RefFrame::ready_rows`] advances (no spin tax).
-    pub wait: std::sync::Mutex<()>,
-    pub cv: std::sync::Condvar,
+pub(crate) struct PlaneBand {
+    pub buf: Box<[u8]>,
+    pub u_off: usize,
+    pub v_off: usize,
+    pub y_start: isize,
+    pub y_end: isize,
+    pub c_start: isize,
+    pub c_end: isize,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LiveMeta {
-    pub frame_num: u32,
-    pub poc: i32,
-    pub long_term: bool,
-    pub long_term_idx: u32,
+/// One immutable 4-MB-row (16 4×4-block-row) strip of colocated motion metadata.
+#[derive(Debug)]
+pub(crate) struct MotionBand {
+    pub mv: Box<[(i32, i32)]>,
+    pub ref_idx: Box<[i32]>,
+    pub mv1: Box<[(i32, i32)]>,
+    pub ref_idx1: Box<[i32]>,
+    pub ref_poc: Box<[i32]>,
+}
+
+/// Finalized lock-free colocated motion snapshot (after picture completion).
+#[derive(Debug)]
+pub(crate) struct FrozenMotion {
     pub mv: Vec<(i32, i32)>,
     pub ref_idx: Vec<i32>,
     pub mv1: Vec<(i32, i32)>,
     pub ref_idx1: Vec<i32>,
     pub ref_poc: Vec<i32>,
     pub w4: usize,
-    /// True once finalize has published coloc motion (temporal direct may read).
-    pub motion_ready: bool,
 }
 
-/// Guard over a luma/chroma plane (borrowed or Phase B live lock).
-pub(crate) enum PlaneGuard<'a> {
-    Borrowed(&'a [u8]),
-    Locked(std::sync::RwLockReadGuard<'a, Vec<u8>>),
-}
-
-impl std::ops::Deref for PlaneGuard<'_> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Locked(g) => g.as_slice(),
-        }
-    }
+/// Lock-free concurrent row-band publishing + CV parking for Frame-MT Phase B.
+/// Zero `RwLock`s on pixel planes or motion grids; zero upfront 25 MB zero-fill.
+#[derive(Debug)]
+pub(crate) struct LivePlanes {
+    pub bands: Box<[std::sync::OnceLock<PlaneBand>]>,
+    pub motion_bands: Box<[std::sync::OnceLock<MotionBand>]>,
+    pub frozen_motion: std::sync::OnceLock<FrozenMotion>,
+    pub w4: usize,
+    pub num_bands: usize,
+    /// Number of threads currently parked on `cv`; producer skips `wait.lock()` when 0.
+    pub waiters: std::sync::atomic::AtomicUsize,
+    pub wait: std::sync::Mutex<()>,
+    pub cv: std::sync::Condvar,
 }
 
 impl RefFrame {
@@ -262,210 +277,386 @@ impl RefFrame {
         ((mb_y + 1) * 16 + LPAD).min(ch.max(1))
     }
 
-    /// Publish the current MB-row MC watermark for this thread (parse or EDC worker).
-    /// [`Self::luma_guard`] / chroma take `min(caller_need, hint)` so legacy
-    /// `guard(ch)` call sites still early-start correctly under Phase B.
     #[inline]
     pub(crate) fn set_mc_row_need(mb_y: usize, ch: usize) {
-        // 1T / Phase A: no in-flight watermarks. TLS write on every MC was a
-        // no-op consumer of the hint (guards still waited on ready_rows).
         if !crate::frame_mt::row_progress_on() {
             return;
         }
         MC_ROW_NEED.with(|c| c.set(Self::rows_needed_for_mb(mb_y, ch)));
     }
 
-    #[inline]
-    fn effective_need(&self, need_rows: usize) -> usize {
-        let hint = MC_ROW_NEED.with(|c| c.get());
-        need_rows.min(hint).min(self.ch.max(1))
-    }
-
-    /// Luma plane for MC with exact MV-derived row wait (`y`, `h`, `mvy` in qpel).
-    #[inline]
-    pub(crate) fn luma_guard_mv(&self, y: usize, h: usize, mvy: i32) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            if let Some(f) = self.frozen.get() {
-                return PlaneGuard::Borrowed(&f.py);
-            }
-            return PlaneGuard::Borrowed(&self.py);
-        }
-        if let Some(f) = self.frozen.get() {
-            return PlaneGuard::Borrowed(&f.py);
-        }
-        let need = (y as isize + (mvy >> 2) as isize + h as isize + 4).clamp(1, self.ch as isize)
-            as usize;
-        self.wait_ready_rows(need);
-        if let Some(f) = self.frozen.get() {
-            return PlaneGuard::Borrowed(&f.py);
-        }
-        if !self.py.is_empty() {
-            return PlaneGuard::Borrowed(&self.py);
+    /// Wait until `self.frozen` is populated (fallback for extreme out-of-pad MVs
+    /// or when strip publishing is disabled).
+    #[cold]
+    #[inline(never)]
+    fn wait_frozen(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.frozen.get().is_some() {
+            return;
         }
         if let Some(live) = &self.live {
-            PlaneGuard::Locked(live.py.read().unwrap())
-        } else {
-            PlaneGuard::Borrowed(&self.py)
+            let mut g = live.wait.lock().unwrap();
+            live.waiters.fetch_add(1, SeqCst);
+            while self.frozen.get().is_none() {
+                g = live.cv.wait(g).unwrap();
+            }
+            live.waiters.fetch_sub(1, SeqCst);
         }
     }
 
-    /// Chroma plane for MC with exact MV-derived row wait (`cy`, `ch_blk`, `mvy` in qpel).
-    #[inline]
-    pub(crate) fn chroma_guard_mv(
+    /// Lock-free luma motion compensation against this reference (1T, frozen, or
+    /// in-flight Frame-MT Phase B `OnceLock` band).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn mc_luma_pre(
+        &self,
+        scr: &mut rusty_h264_common::inter::McScratch,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        bh: usize,
+        mvx: i32,
+        mvy: i32,
+        out: &mut [u8],
+    ) {
+        let lstride = self.lstride();
+        if let Some(f) = self.frozen.get() {
+            rusty_h264_common::inter::mc_luma_padded_pre(
+                scr, &f.py, lstride, LPAD, self.cw, self.ch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
+        }
+        let Some(live) = &self.live else {
+            rusty_h264_common::inter::mc_luma_padded_pre(
+                scr, &self.py, lstride, LPAD, self.cw, self.ch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
+        };
+        let (ix0, iy0) = (x0 as isize + (mvx >> 2) as isize, y0 as isize + (mvy >> 2) as isize);
+        let lo_y = iy0 - 2;
+        let hi_y = iy0 + bh as isize + 2;
+        let pic_lo = lo_y.clamp(0, self.ch as isize - 1);
+        let pic_hi = hi_y.clamp(0, self.ch as isize - 1);
+        let need = (pic_hi + 1) as usize;
+        self.wait_ready_rows(need);
+        if let Some(f) = self.frozen.get() {
+            rusty_h264_common::inter::mc_luma_padded_pre(
+                scr, &f.py, lstride, LPAD, self.cw, self.ch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
+        }
+        if live.num_bands > 0 {
+            let b_hi = (pic_hi as usize) / BAND_LUMA;
+            if let Some(band) = live.bands[b_hi].get() {
+                let y_plane = &band.buf[..band.u_off];
+                let p = LPAD as isize;
+                let in_pad = lo_y >= band.y_start
+                    && hi_y < band.y_end
+                    && ix0 - 2 >= -p
+                    && ix0 + bw as isize + 3 <= self.cw as isize + p;
+                if in_pad {
+                    rusty_h264_common::inter::mc_luma_band_pre(
+                        scr,
+                        y_plane,
+                        lstride,
+                        (ix0 + p) as usize,
+                        (iy0 - band.y_start) as usize,
+                        bw,
+                        bh,
+                        mvx & 3,
+                        mvy & 3,
+                        out,
+                    );
+                    return;
+                }
+                if pic_lo >= band.y_start && pic_hi < band.y_end && bw <= 16 && bh <= 16 {
+                    // Edge-overshooting MV: assemble clamped halo on stack directly
+                    // from this band so we NEVER stall in `wait_frozen()`.
+                    let mut halo = [0u8; 24 * 24];
+                    let cw_max = self.cw as isize - 1;
+                    let ch_max = self.ch as isize - 1;
+                    let h_rows = bh + 5;
+                    let h_cols = bw + 5;
+                    for dy in 0..h_rows {
+                        let sy = (iy0 - 2 + dy as isize).clamp(0, ch_max);
+                        let row = &y_plane[(sy - band.y_start) as usize * lstride..];
+                        let dst = &mut halo[dy * 24..dy * 24 + h_cols];
+                        for dx in 0..h_cols {
+                            let sx = (ix0 - 2 + dx as isize).clamp(0, cw_max);
+                            dst[dx] = row[LPAD + sx as usize];
+                        }
+                    }
+                    rusty_h264_common::inter::mc_luma_band_pre(
+                        scr, &halo, 24, 2, 2, bw, bh, mvx & 3, mvy & 3, out,
+                    );
+                    return;
+                }
+            }
+        }
+        // Fallback when row_publish is explicitly disabled (`RS_H264_ROW_PUB=0`).
+        self.wait_frozen();
+        if let Some(f) = self.frozen.get() {
+            rusty_h264_common::inter::mc_luma_padded_pre(
+                scr, &f.py, lstride, LPAD, self.cw, self.ch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+        } else {
+            out.fill(128);
+        }
+    }
+
+    /// Lock-free chroma motion compensation against this reference (1T, frozen, or
+    /// in-flight Frame-MT Phase B `OnceLock` band).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn mc_chroma(
         &self,
         plane: usize,
-        cy: usize,
-        ch_blk: usize,
+        x0: usize,
+        y0: usize,
+        bw: usize,
+        bh: usize,
+        mvx: i32,
         mvy: i32,
-    ) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            if let Some(f) = self.frozen.get() {
-                return if plane == 0 {
-                    PlaneGuard::Borrowed(&f.pu)
-                } else {
-                    PlaneGuard::Borrowed(&f.pv)
-                };
-            }
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
-        }
+        out: &mut [u8],
+    ) {
+        let cstride = self.cstride();
+        let (ccw, cch) = (self.cw / 2, self.ch / 2);
         if let Some(f) = self.frozen.get() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&f.pu)
-            } else {
-                PlaneGuard::Borrowed(&f.pv)
-            };
+            let pl = if plane == 0 { &f.pu } else { &f.pv };
+            rusty_h264_common::inter::mc_chroma_padded(
+                pl, cstride, CPAD, ccw, cch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
         }
-        let cy_max = cy as isize + (mvy >> 3) as isize + ch_blk as isize + 2;
-        let need = (cy_max * 2).clamp(1, self.ch as isize) as usize;
+        let Some(live) = &self.live else {
+            let pl = if plane == 0 { &self.pu } else { &self.pv };
+            rusty_h264_common::inter::mc_chroma_padded(
+                pl, cstride, CPAD, ccw, cch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
+        };
+        let (ix0, iy0) = (x0 as isize + (mvx >> 3) as isize, y0 as isize + (mvy >> 3) as isize);
+        let lo_cy = iy0;
+        let hi_cy = iy0 + bh as isize;
+        let pic_lo = lo_cy.clamp(0, cch as isize - 1);
+        let pic_hi = hi_cy.clamp(0, cch as isize - 1);
+        let need = (((pic_hi + 1) * 2) as usize).min(self.ch);
         self.wait_ready_rows(need);
         if let Some(f) = self.frozen.get() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&f.pu)
-            } else {
-                PlaneGuard::Borrowed(&f.pv)
-            };
+            let pl = if plane == 0 { &f.pu } else { &f.pv };
+            rusty_h264_common::inter::mc_chroma_padded(
+                pl, cstride, CPAD, ccw, cch, x0, y0, bw, bh, mvx, mvy, out,
+            );
+            return;
         }
-        if !self.py.is_empty() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
-        }
-        if let Some(live) = &self.live {
-            if plane == 0 {
-                PlaneGuard::Locked(live.pu.read().unwrap())
-            } else {
-                PlaneGuard::Locked(live.pv.read().unwrap())
-            }
-        } else if plane == 0 {
-            PlaneGuard::Borrowed(&self.pu)
-        } else {
-            PlaneGuard::Borrowed(&self.pv)
-        }
-    }
-
-    /// Luma plane for MC, waiting on Phase B row watermark when needed.
-    /// Prefers frozen / plain planes (no lock); only in-flight slots take `live`.
-    #[inline]
-    pub(crate) fn luma_guard(&self, need_rows: usize) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            // 1T / Phase A: planes are complete. Skip TLS + ready_rows.
-            if let Some(f) = self.frozen.get() {
-                return PlaneGuard::Borrowed(&f.py);
-            }
-            return PlaneGuard::Borrowed(&self.py);
-        }
-        if let Some(f) = self.frozen.get() {
-            return PlaneGuard::Borrowed(&f.py);
-        }
-        self.wait_ready_rows(need_rows);
-        if let Some(f) = self.frozen.get() {
-            return PlaneGuard::Borrowed(&f.py);
-        }
-        if !self.py.is_empty() {
-            return PlaneGuard::Borrowed(&self.py);
-        }
-        if let Some(live) = &self.live {
-            PlaneGuard::Locked(live.py.read().unwrap())
-        } else {
-            PlaneGuard::Borrowed(&self.py)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn chroma_guard(&self, plane: usize, need_rows: usize) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            if let Some(f) = self.frozen.get() {
-                return if plane == 0 {
-                    PlaneGuard::Borrowed(&f.pu)
+        if live.num_bands > 0 {
+            let b_hi = (pic_hi as usize) / BAND_CHROMA;
+            if let Some(band) = live.bands[b_hi].get() {
+                let bslice = if plane == 0 {
+                    &band.buf[band.u_off..band.v_off]
                 } else {
-                    PlaneGuard::Borrowed(&f.pv)
+                    &band.buf[band.v_off..]
                 };
+                let p = CPAD as isize;
+                let in_pad = lo_cy >= band.c_start
+                    && hi_cy < band.c_end
+                    && ix0 >= -p
+                    && ix0 + bw as isize + 1 <= ccw as isize + p;
+                if in_pad {
+                    rusty_h264_common::inter::mc_chroma_band(
+                        bslice,
+                        cstride,
+                        (ix0 + p) as usize,
+                        (iy0 - band.c_start) as usize,
+                        bw,
+                        bh,
+                        mvx & 7,
+                        mvy & 7,
+                        out,
+                    );
+                    return;
+                }
+                if pic_lo >= band.c_start && pic_hi < band.c_end && bw <= 8 && bh <= 8 {
+                    let mut halo = [0u8; 12 * 12];
+                    let ccw_max = ccw as isize - 1;
+                    let cch_max = cch as isize - 1;
+                    let h_rows = bh + 1;
+                    let h_cols = bw + 1;
+                    for dy in 0..h_rows {
+                        let sy = (iy0 + dy as isize).clamp(0, cch_max);
+                        let row = &bslice[(sy - band.c_start) as usize * cstride..];
+                        let dst = &mut halo[dy * 12..dy * 12 + h_cols];
+                        for dx in 0..h_cols {
+                            let sx = (ix0 + dx as isize).clamp(0, ccw_max);
+                            dst[dx] = row[CPAD + sx as usize];
+                        }
+                    }
+                    rusty_h264_common::inter::mc_chroma_band(
+                        &halo, 12, 0, 0, bw, bh, mvx & 7, mvy & 7, out,
+                    );
+                    return;
+                }
             }
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
         }
+        self.wait_frozen();
         if let Some(f) = self.frozen.get() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&f.pu)
-            } else {
-                PlaneGuard::Borrowed(&f.pv)
-            };
-        }
-        self.wait_ready_rows(need_rows);
-        if let Some(f) = self.frozen.get() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&f.pu)
-            } else {
-                PlaneGuard::Borrowed(&f.pv)
-            };
-        }
-        if !self.py.is_empty() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
-        }
-        if let Some(live) = &self.live {
-            if plane == 0 {
-                PlaneGuard::Locked(live.pu.read().unwrap())
-            } else {
-                PlaneGuard::Locked(live.pv.read().unwrap())
-            }
-        } else if plane == 0 {
-            PlaneGuard::Borrowed(&self.pu)
+            let pl = if plane == 0 { &f.pu } else { &f.pv };
+            rusty_h264_common::inter::mc_chroma_padded(
+                pl, cstride, CPAD, ccw, cch, x0, y0, bw, bh, mvx, mvy, out,
+            );
         } else {
-            PlaneGuard::Borrowed(&self.pv)
+            out.fill(128);
         }
     }
+
+    /// Lock-free `colZeroFlag` probe at 4×4 block `(bx, by)`.
+    #[inline]
+    pub(crate) fn col_zero_at(&self, bx: usize, by: usize) -> bool {
+        if self.is_long_term() {
+            return false;
+        }
+        let Some(live) = &self.live else {
+            if self.w4 == 0 {
+                return false;
+            }
+            let idx = by * self.w4 + bx;
+            if idx >= self.ref_idx.len() {
+                return false;
+            }
+            let (cref, cmv) = if self.ref_idx[idx] >= 0 {
+                (self.ref_idx[idx], self.mv[idx])
+            } else if idx < self.ref_idx1.len() && self.ref_idx1[idx] >= 0 {
+                (self.ref_idx1[idx], self.mv1[idx])
+            } else {
+                return false;
+            };
+            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+        };
+        if live.w4 == 0 {
+            return false;
+        }
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx >= fm.ref_idx.len() {
+                return false;
+            }
+            let (cref, cmv) = if fm.ref_idx[idx] >= 0 {
+                (fm.ref_idx[idx], fm.mv[idx])
+            } else if idx < fm.ref_idx1.len() && fm.ref_idx1[idx] >= 0 {
+                (fm.ref_idx1[idx], fm.mv1[idx])
+            } else {
+                return false;
+            };
+            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+        }
+        self.wait_motion_rows(by + 1);
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx >= fm.ref_idx.len() {
+                return false;
+            }
+            let (cref, cmv) = if fm.ref_idx[idx] >= 0 {
+                (fm.ref_idx[idx], fm.mv[idx])
+            } else if idx < fm.ref_idx1.len() && fm.ref_idx1[idx] >= 0 {
+                (fm.ref_idx1[idx], fm.mv1[idx])
+            } else {
+                return false;
+            };
+            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+        }
+        let b = by / BAND_BLK;
+        if let Some(mb) = live.motion_bands.get(b).and_then(|c| c.get()) {
+            let idx = (by % BAND_BLK) * live.w4 + bx;
+            if idx >= mb.ref_idx.len() {
+                return false;
+            }
+            let (cref, cmv) = if mb.ref_idx[idx] >= 0 {
+                (mb.ref_idx[idx], mb.mv[idx])
+            } else if idx < mb.ref_idx1.len() && mb.ref_idx1[idx] >= 0 {
+                (mb.ref_idx1[idx], mb.mv1[idx])
+            } else {
+                return false;
+            };
+            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+        }
+        self.wait_frozen();
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx >= fm.ref_idx.len() {
+                return false;
+            }
+            let (cref, cmv) = if fm.ref_idx[idx] >= 0 {
+                (fm.ref_idx[idx], fm.mv[idx])
+            } else if idx < fm.ref_idx1.len() && fm.ref_idx1[idx] >= 0 {
+                (fm.ref_idx1[idx], fm.mv1[idx])
+            } else {
+                return false;
+            };
+            return cref == 0 && cmv.0.abs() <= 1 && cmv.1.abs() <= 1;
+        }
+        false
+    }
+
+    /// Lock-free colocated List-0 `(mv, ref_poc)` lookup for temporal direct mode.
+    #[inline]
+    pub(crate) fn col_l0_at(&self, bx: usize, by: usize) -> ((i32, i32), i32) {
+        let Some(live) = &self.live else {
+            let idx = by * self.w4 + bx;
+            if self.w4 != 0 && idx < self.mv.len() && self.ref_poc[idx] != i32::MIN {
+                return (self.mv[idx], self.ref_poc[idx]);
+            }
+            return ((0, 0), i32::MIN);
+        };
+        if live.w4 == 0 {
+            return ((0, 0), i32::MIN);
+        }
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx < fm.mv.len() && fm.ref_poc[idx] != i32::MIN {
+                return (fm.mv[idx], fm.ref_poc[idx]);
+            }
+            return ((0, 0), i32::MIN);
+        }
+        self.wait_motion_rows(by + 1);
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx < fm.mv.len() && fm.ref_poc[idx] != i32::MIN {
+                return (fm.mv[idx], fm.ref_poc[idx]);
+            }
+            return ((0, 0), i32::MIN);
+        }
+        let b = by / BAND_BLK;
+        if let Some(mb) = live.motion_bands.get(b).and_then(|c| c.get()) {
+            let idx = (by % BAND_BLK) * live.w4 + bx;
+            if idx < mb.mv.len() && mb.ref_poc[idx] != i32::MIN {
+                return (mb.mv[idx], mb.ref_poc[idx]);
+            }
+            return ((0, 0), i32::MIN);
+        }
+        self.wait_frozen();
+        if let Some(fm) = live.frozen_motion.get() {
+            let idx = by * fm.w4 + bx;
+            if idx < fm.mv.len() && fm.ref_poc[idx] != i32::MIN {
+                return (fm.mv[idx], fm.ref_poc[idx]);
+            }
+        }
+        ((0, 0), i32::MIN)
+    }
+
     pub(crate) fn new_progress_slot(cw: usize, ch: usize, b_possible: bool, mb_w: usize) -> Ref {
-        let (lpw, lph) = (cw + 2 * LPAD, ch + 2 * LPAD);
-        let (cpw, cph) = (cw / 2 + 2 * CPAD, ch / 2 + 2 * CPAD);
-        let w4 = if b_possible { mb_w * 4 } else { 0 };
-        let n4 = if b_possible {
-            mb_w * 4 * (ch / 16) * 4
+        let mb_h = (ch + 15) / 16;
+        let num_bands = if crate::frame_mt::row_publish_on() {
+            (mb_h + BAND_MBS - 1) / BAND_MBS
         } else {
             0
         };
-        // Fat live planes only when strip-publishing; otherwise meta+CV only
-        // (MC parks until finalize freezes lock-free planes).
-        let (py, pu, pv) = if crate::frame_mt::row_publish_on() {
-            (
-                vec![0; lpw * lph],
-                vec![0; cpw * cph],
-                vec![0; cpw * cph],
-            )
+        let w4 = if b_possible { mb_w * 4 } else { 0 };
+        let bands: Box<[std::sync::OnceLock<PlaneBand>]> =
+            (0..num_bands).map(|_| std::sync::OnceLock::new()).collect();
+        let motion_bands: Box<[std::sync::OnceLock<MotionBand>]> = if b_possible {
+            (0..num_bands).map(|_| std::sync::OnceLock::new()).collect()
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            Box::new([])
         };
         std::sync::Arc::new(RefFrame {
             py: Vec::new(),
@@ -476,162 +667,132 @@ impl RefFrame {
             ready_rows: std::sync::atomic::AtomicUsize::new(0),
             ready_motion_rows: std::sync::atomic::AtomicUsize::new(0),
             live: Some(std::sync::Arc::new(LivePlanes {
-                py: std::sync::RwLock::new(py),
-                pu: std::sync::RwLock::new(pu),
-                pv: std::sync::RwLock::new(pv),
-                meta: std::sync::RwLock::new(LiveMeta {
-                    mv: vec![(0, 0); n4],
-                    ref_idx: vec![-1; n4],
-                    mv1: vec![(0, 0); n4],
-                    ref_idx1: vec![-1; n4],
-                    ref_poc: vec![i32::MIN; n4],
-                    w4,
-                    ..LiveMeta::default()
-                }),
+                bands,
+                motion_bands,
+                frozen_motion: std::sync::OnceLock::new(),
+                w4,
+                num_bands,
+                waiters: std::sync::atomic::AtomicUsize::new(0),
                 wait: std::sync::Mutex::new(()),
                 cv: std::sync::Condvar::new(),
             })),
             frozen: std::sync::OnceLock::new(),
-            frame_num: 0,
-            poc: 0,
-            // Outer motion vectors are never read when `live` is Some; avoid ~12 MB
-            // duplicate zero-fill allocation per 4K reference picture.
+            frame_num: std::sync::atomic::AtomicU32::new(0),
+            poc: std::sync::atomic::AtomicI32::new(0),
             mv: Vec::new(),
             ref_idx: Vec::new(),
             mv1: Vec::new(),
             ref_idx1: Vec::new(),
             ref_poc: Vec::new(),
             w4,
-            long_term: false,
-            long_term_idx: 0,
+            long_term: std::sync::atomic::AtomicBool::new(false),
+            long_term_idx: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
     /// Set identity while the progress Arc is still unique (submit thread).
-    pub(crate) fn init_progress_identity(slot: &mut Ref, frame_num: u32, poc: i32) {
-        if let Some(s) = std::sync::Arc::get_mut(slot) {
-            s.frame_num = frame_num;
-            s.poc = poc;
-            if let Some(live) = &s.live {
-                let mut m = live.meta.write().unwrap();
-                m.frame_num = frame_num;
-                m.poc = poc;
-            }
-        }
+    pub(crate) fn init_progress_identity(
+        slot: &Ref,
+        frame_num: u32,
+        poc: i32,
+        long_term: bool,
+        long_term_idx: u32,
+    ) {
+        use std::sync::atomic::Ordering::Release;
+        slot.frame_num.store(frame_num, Release);
+        slot.poc.store(poc, Release);
+        slot.long_term.store(long_term, Release);
+        slot.long_term_idx.store(long_term_idx, Release);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fn_num(&self) -> u32 {
-        if let Some(live) = &self.live {
-            live.meta.read().unwrap().frame_num
-        } else {
-            self.frame_num
-        }
+        self.frame_num.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn pic_poc(&self) -> i32 {
-        if let Some(live) = &self.live {
-            live.meta.read().unwrap().poc
-        } else {
-            self.poc
-        }
+        self.poc.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_long_term(&self) -> bool {
-        if let Some(live) = &self.live {
-            live.meta.read().unwrap().long_term
-        } else {
-            self.long_term
-        }
+        self.long_term.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn lt_idx(&self) -> u32 {
-        if let Some(live) = &self.live {
-            live.meta.read().unwrap().long_term_idx
-        } else {
-            self.long_term_idx
-        }
+        self.long_term_idx.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn set_long_term_marks(&self, long_term: bool, idx: u32) {
-        if let Some(live) = &self.live {
-            let mut m = live.meta.write().unwrap();
-            m.long_term = long_term;
-            m.long_term_idx = idx;
-        }
+        use std::sync::atomic::Ordering::Release;
+        self.long_term.store(long_term, Release);
+        self.long_term_idx.store(idx, Release);
     }
 
     pub(crate) fn set_frame_num_live(&self, frame_num: u32) {
-        if let Some(live) = &self.live {
-            live.meta.write().unwrap().frame_num = frame_num;
-        }
+        self.frame_num
+            .store(frame_num, std::sync::atomic::Ordering::Release);
     }
 
-    /// Wait until coloc motion is published (picture fully finalized).
-    pub(crate) fn wait_motion_ready(&self) {
-        if self.live.is_none() {
-            return;
-        }
+    /// Abort-safe wake if a worker decoding this reference encounters a corrupt frame.
+    pub(crate) fn mark_aborted(&self) {
+        let _ = self.frozen.set(FrozenPlanes {
+            py: Vec::new(),
+            pu: Vec::new(),
+            pv: Vec::new(),
+        });
         if let Some(live) = &self.live {
-            if live.meta.read().unwrap().motion_ready {
-                return;
-            }
+            let _ = live.frozen_motion.set(FrozenMotion {
+                mv: Vec::new(),
+                ref_idx: Vec::new(),
+                mv1: Vec::new(),
+                ref_idx1: Vec::new(),
+                ref_poc: Vec::new(),
+                w4: 0,
+            });
         }
-        if let Some(live) = &self.live {
-            let mut g = live.wait.lock().unwrap();
-            while !live.meta.read().unwrap().motion_ready {
-                g = live.cv.wait(g).unwrap();
-            }
-        }
+        self.mark_fully_ready();
     }
 
     /// Mark this reference fully ready (Phase A commit / serial path).
     #[inline]
     pub fn mark_fully_ready(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
         let m_rows = self.ch / 4;
+        self.ready_motion_rows.store(m_rows, SeqCst);
+        self.ready_rows.store(self.ch, SeqCst);
         if let Some(live) = &self.live {
-            let _g = live.wait.lock().unwrap();
-            self.ready_motion_rows
-                .store(m_rows, std::sync::atomic::Ordering::Release);
-            self.ready_rows
-                .store(self.ch, std::sync::atomic::Ordering::Release);
-            live.cv.notify_all();
-        } else {
-            self.ready_motion_rows
-                .store(m_rows, std::sync::atomic::Ordering::Release);
-            self.ready_rows
-                .store(self.ch, std::sync::atomic::Ordering::Release);
+            if live.waiters.load(SeqCst) > 0 {
+                let _g = live.wait.lock().unwrap();
+                live.cv.notify_all();
+            }
         }
     }
 
     /// Frame-MT Phase B: publish that 4×4 block rows `[0, blk_rows)` of colocated
-    /// motion metadata are visible in `live.meta`.
+    /// motion metadata are visible in `live.motion_bands`.
     #[inline]
     pub(crate) fn publish_ready_motion_rows(&self, blk_rows: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
         let r = blk_rows.min(self.ch / 4);
-        if let Some(live) = &self.live {
-            let _g = live.wait.lock().unwrap();
-            let prev = self
-                .ready_motion_rows
-                .fetch_max(r, std::sync::atomic::Ordering::Release);
-            if r > prev {
-                live.cv.notify_all();
+        let prev = self.ready_motion_rows.fetch_max(r, SeqCst);
+        if r > prev {
+            if let Some(live) = &self.live {
+                if live.waiters.load(SeqCst) > 0 {
+                    let _g = live.wait.lock().unwrap();
+                    live.cv.notify_all();
+                }
             }
-        } else {
-            let _ = self
-                .ready_motion_rows
-                .fetch_max(r, std::sync::atomic::Ordering::Release);
         }
     }
 
     /// Wait until at least `need_blk_rows` 4×4 block rows of colocated motion are
-    /// published in `live.meta` (avoids blocking B-frames on full picture finalize).
+    /// published in `live.motion_bands` or `live.frozen_motion`.
     #[inline]
     pub(crate) fn wait_motion_rows(&self, need_blk_rows: usize) {
-        use std::sync::atomic::Ordering::Acquire;
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
         let need = need_blk_rows.min(self.ch / 4);
         if need == 0 || self.ready_motion_rows.load(Acquire) >= need {
             return;
@@ -640,39 +801,40 @@ impl RefFrame {
             return;
         }
         if let Some(live) = &self.live {
+            if live.frozen_motion.get().is_some() {
+                return;
+            }
             let mut g = live.wait.lock().unwrap();
-            while self.ready_motion_rows.load(Acquire) < need
-                && !live.meta.read().unwrap().motion_ready
+            live.waiters.fetch_add(1, SeqCst);
+            while self.ready_motion_rows.load(SeqCst) < need
+                && live.frozen_motion.get().is_none()
             {
                 g = live.cv.wait(g).unwrap();
             }
+            live.waiters.fetch_sub(1, SeqCst);
         }
     }
 
     /// Frame-MT Phase B: publish that luma rows `[0, rows)` are MC-safe.
     #[inline]
     pub fn publish_ready_rows(&self, rows: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
         let r = rows.min(self.ch);
-        if let Some(live) = &self.live {
-            let _g = live.wait.lock().unwrap();
-            let prev = self
-                .ready_rows
-                .fetch_max(r, std::sync::atomic::Ordering::Release);
-            if r > prev {
-                live.cv.notify_all();
+        let prev = self.ready_rows.fetch_max(r, SeqCst);
+        if r > prev {
+            if let Some(live) = &self.live {
+                if live.waiters.load(SeqCst) > 0 {
+                    let _g = live.wait.lock().unwrap();
+                    live.cv.notify_all();
+                }
             }
-        } else {
-            let _ = self
-                .ready_rows
-                .fetch_max(r, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Block until at least `rows` luma rows are ready (Phase B). Phase A refs
-    /// are published fully ready, so this returns immediately.
+    /// Block until at least `rows` luma rows are ready (Phase B).
     #[inline]
     pub fn wait_ready_rows(&self, rows: usize) {
-        use std::sync::atomic::Ordering::Acquire;
+        use std::sync::atomic::Ordering::{Acquire, SeqCst};
         let need = rows.min(self.ch);
         if need == 0 || self.ready_rows.load(Acquire) >= need {
             return;
@@ -682,9 +844,11 @@ impl RefFrame {
         }
         if let Some(live) = &self.live {
             let mut g = live.wait.lock().unwrap();
-            while self.ready_rows.load(Acquire) < need {
+            live.waiters.fetch_add(1, SeqCst);
+            while self.ready_rows.load(SeqCst) < need && self.frozen.get().is_none() {
                 g = live.cv.wait(g).unwrap();
             }
+            live.waiters.fetch_sub(1, SeqCst);
         } else {
             while self.ready_rows.load(Acquire) < need {
                 std::thread::yield_now();
@@ -712,7 +876,7 @@ pub(crate) struct DetachedMarking {
 
 /// A memory-management control operation (`dec_ref_pic_marking`, spec §7.4.3.3).
 #[derive(Clone, Copy)]
-enum Mmco {
+pub(crate) enum Mmco {
     /// 1: mark a short-term reference (by PicNum) as unused.
     Unref(u32),
     /// 2: mark a long-term reference (by LongTermPicNum) as unused.
@@ -1410,15 +1574,15 @@ impl Decoder {
             None
         };
         let _fg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::Finalize);
-        if let Some(mut reference) = reference {
-            reference.frame_num = frame_num;
-            reference.poc = poc;
+        if let Some(reference) = reference {
+            reference.frame_num.store(frame_num, std::sync::atomic::Ordering::Release);
+            reference.poc.store(poc, std::sync::atomic::Ordering::Release);
             if std::env::var_os("RH264_DUMP_MB").is_some() {
                 eprintln!("DPB-ADD fn={frame_num} poc={poc}");
             }
             if idr_long_term {
-                reference.long_term = true;
-                reference.long_term_idx = 0;
+                reference.long_term.store(true, std::sync::atomic::Ordering::Release);
+                reference.long_term_idx.store(0, std::sync::atomic::Ordering::Release);
             }
             let reference = reference; // RefFrame from as_reference_pooled
             if self.detach_dpb {
@@ -1501,35 +1665,38 @@ impl Decoder {
     }
 
     /// Fold a finished `as_reference_pooled` snapshot into a Phase B progress Arc:
-    /// lock-free frozen planes + coloc meta (no steady-state RwLock on DPB MC).
+    /// lock-free frozen planes + coloc meta (no RwLock anywhere).
     fn fill_progress_slot(slot: &Ref, mut finished: crate::RefFrame) {
+        use std::sync::atomic::Ordering::{Release, SeqCst};
         let planes = FrozenPlanes {
             py: std::mem::take(&mut finished.py),
             pu: std::mem::take(&mut finished.pu),
             pv: std::mem::take(&mut finished.pv),
         };
+        let fn_v = finished.fn_num();
+        let poc_v = finished.pic_poc();
+        let lt_v = finished.is_long_term();
+        let lti_v = finished.lt_idx();
+        slot.frame_num.store(fn_v, Release);
+        slot.poc.store(poc_v, Release);
+        slot.long_term.store(lt_v, Release);
+        slot.long_term_idx.store(lti_v, Release);
         if let Some(live) = &slot.live {
-            let _w = live.wait.lock().unwrap();
-            {
-                let mut m = live.meta.write().unwrap();
-                m.frame_num = finished.frame_num;
-                m.poc = finished.poc;
-                m.long_term = finished.long_term;
-                m.long_term_idx = finished.long_term_idx;
-                m.mv = std::mem::take(&mut finished.mv);
-                m.ref_idx = std::mem::take(&mut finished.ref_idx);
-                m.mv1 = std::mem::take(&mut finished.mv1);
-                m.ref_idx1 = std::mem::take(&mut finished.ref_idx1);
-                m.ref_poc = std::mem::take(&mut finished.ref_poc);
-                m.w4 = finished.w4;
-                m.motion_ready = true;
-            }
+            let _ = live.frozen_motion.set(FrozenMotion {
+                mv: std::mem::take(&mut finished.mv),
+                ref_idx: std::mem::take(&mut finished.ref_idx),
+                mv1: std::mem::take(&mut finished.mv1),
+                ref_idx1: std::mem::take(&mut finished.ref_idx1),
+                ref_poc: std::mem::take(&mut finished.ref_poc),
+                w4: finished.w4,
+            });
             let _ = slot.frozen.set(planes);
-            slot.ready_motion_rows
-                .store(slot.ch / 4, std::sync::atomic::Ordering::Release);
-            slot.ready_rows
-                .store(slot.ch, std::sync::atomic::Ordering::Release);
-            live.cv.notify_all();
+            slot.ready_motion_rows.store(slot.ch / 4, SeqCst);
+            slot.ready_rows.store(slot.ch, SeqCst);
+            if live.waiters.load(SeqCst) > 0 {
+                let _w = live.wait.lock().unwrap();
+                live.cv.notify_all();
+            }
         } else {
             let _ = slot.frozen.set(planes);
             slot.mark_fully_ready();
@@ -1566,7 +1733,7 @@ impl Decoder {
     /// are unspecified (a conformant stream never references them); we use mid-grey
     /// so any accidental reference is benign. They occupy DPB slots and advance the
     /// sliding window, keeping PicNum/ref-list derivation correct.
-    fn insert_frame_num_gaps(&mut self, frame_num: u32, max_fn: u32, max_refs: usize, w: usize, h: usize) {
+    pub(crate) fn insert_frame_num_gaps(&mut self, frame_num: u32, max_fn: u32, max_refs: usize, w: usize, h: usize) {
         if max_fn == 0 {
             return;
         }
@@ -1598,16 +1765,16 @@ impl Decoder {
                     ready_motion_rows: std::sync::atomic::AtomicUsize::new(ch / 4),
                     live: None,
                     frozen: std::sync::OnceLock::new(),
-                    frame_num: expected,
-                    poc: 0,
+                    frame_num: std::sync::atomic::AtomicU32::new(expected),
+                    poc: std::sync::atomic::AtomicI32::new(0),
                     mv: Vec::new(),
                     ref_idx: Vec::new(),
                     mv1: Vec::new(),
                     ref_idx1: Vec::new(),
                     ref_poc: Vec::new(),
                     w4: 0,
-                    long_term: false,
-                    long_term_idx: 0,
+                    long_term: std::sync::atomic::AtomicBool::new(false),
+                    long_term_idx: std::sync::atomic::AtomicU32::new(0),
                 }),
             );
             self.refs.truncate(cap);
@@ -1648,7 +1815,7 @@ impl Decoder {
     /// the caller's gap-detection tracking, since `reference` is gone after the move.
     fn apply_ref_marking(
         &mut self,
-        mut reference: RefFrame,
+        reference: RefFrame,
         ops: &[Mmco],
         frame_num: u32,
         log2_max_frame_num: u32,
@@ -1657,10 +1824,11 @@ impl Decoder {
         let max = 1i64 << log2_max_frame_num;
         let curr = frame_num as i64;
         let pic_num = |rf: &RefFrame| -> i64 {
-            if (rf.frame_num as i64) > curr {
-                rf.frame_num as i64 - max
+            let f = rf.fn_num() as i64;
+            if f > curr {
+                f - max
             } else {
-                rf.frame_num as i64
+                f
             }
         };
 
@@ -1668,10 +1836,10 @@ impl Decoder {
             // Sliding window: insert the current (short-term) picture, then evict
             // the oldest short-term reference while over capacity (long-term refs
             // are retained).
-            let out_fn = reference.frame_num;
+            let out_fn = reference.fn_num();
             self.refs.insert(0, std::sync::Arc::new(reference));
             while self.refs.len() > max_refs {
-                match self.refs.iter().rposition(|r| !r.long_term) {
+                match self.refs.iter().rposition(|r| !r.is_long_term()) {
                     Some(pos) => {
                         // Park the evicted frame; its planes are reclaimed on the
                         // next picture boundary (see `reclaim_retired`).
@@ -1689,38 +1857,34 @@ impl Decoder {
             match op {
                 Mmco::Unref(diff) => {
                     let target = curr - (diff as i64 + 1);
-                    self.refs.retain(|r| r.long_term || pic_num(r) != target);
+                    self.refs.retain(|r| r.is_long_term() || pic_num(r) != target);
                 }
                 Mmco::UnrefLong(ltpn) => {
-                    self.refs.retain(|r| !(r.long_term && r.long_term_idx == ltpn));
+                    self.refs.retain(|r| !(r.is_long_term() && r.lt_idx() == ltpn));
                 }
                 Mmco::AssignLong(diff, idx) => {
                     let target = curr - (diff as i64 + 1);
-                    self.refs.retain(|r| !(r.long_term && r.long_term_idx == idx));
+                    self.refs.retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
                     for r in self.refs.iter_mut() {
-                        if !r.long_term && pic_num(r) == target {
-                            // Rare op; make_mut only copies if a slice still holds it.
-                            let r = std::sync::Arc::make_mut(r);
-                            r.long_term = true;
-                            r.long_term_idx = idx;
+                        if !r.is_long_term() && pic_num(r) == target {
+                            r.set_long_term_marks(true, idx);
                         }
                     }
                 }
                 Mmco::MaxLong(max_plus1) => {
-                    self.refs.retain(|r| !(r.long_term && r.long_term_idx + 1 > max_plus1));
+                    self.refs.retain(|r| !(r.is_long_term() && r.lt_idx() + 1 > max_plus1));
                 }
                 Mmco::Reset => {
                     self.refs.clear();
-                    reference.frame_num = 0;
+                    reference.set_frame_num_live(0);
                 }
                 Mmco::CurrentLong(idx) => {
-                    self.refs.retain(|r| !(r.long_term && r.long_term_idx == idx));
-                    reference.long_term = true;
-                    reference.long_term_idx = idx;
+                    self.refs.retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
+                    reference.set_long_term_marks(true, idx);
                 }
             }
         }
-        let out_fn = reference.frame_num;
+        let out_fn = reference.fn_num();
         self.refs.insert(0, std::sync::Arc::new(reference));
         // Safety net so a malformed marking stream can't grow the DPB unbounded.
         let cap = max_refs.max(16);
@@ -1732,9 +1896,9 @@ impl Decoder {
 
     /// Like [`Self::apply_ref_marking`] but inserts an existing `Arc` (Phase B
     /// progress slot / detached worker output).
-    fn apply_ref_marking_arc(
+    pub(crate) fn apply_ref_marking_arc(
         &mut self,
-        mut reference: Ref,
+        reference: Ref,
         ops: &[Mmco],
         frame_num: u32,
         log2_max_frame_num: u32,
@@ -1782,13 +1946,7 @@ impl Decoder {
                         .retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
                     for r in self.refs.iter_mut() {
                         if !r.is_long_term() && pic_num(r) == target {
-                            if r.live.is_some() {
-                                r.set_long_term_marks(true, idx);
-                            } else {
-                                let r = std::sync::Arc::make_mut(r);
-                                r.long_term = true;
-                                r.long_term_idx = idx;
-                            }
+                            r.set_long_term_marks(true, idx);
                         }
                     }
                 }
@@ -1799,18 +1957,11 @@ impl Decoder {
                 Mmco::Reset => {
                     self.refs.clear();
                     reference.set_frame_num_live(0);
-                    if let Some(r) = std::sync::Arc::get_mut(&mut reference) {
-                        r.frame_num = 0;
-                    }
                 }
                 Mmco::CurrentLong(idx) => {
                     self.refs
                         .retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
                     reference.set_long_term_marks(true, idx);
-                    if let Some(r) = std::sync::Arc::get_mut(&mut reference) {
-                        r.long_term = true;
-                        r.long_term_idx = idx;
-                    }
                 }
             }
         }
@@ -1880,7 +2031,7 @@ pub fn split_access_units(stream: &[u8]) -> Vec<&[u8]> {
 
 /// Parses a `pred_weight_table()` (spec §7.3.3.2) for the active reference lists
 /// (4:2:0 → chroma weights always present). List 1 is parsed only for B slices.
-fn parse_pred_weight_table(
+pub(crate) fn parse_pred_weight_table(
     r: &mut BitReader,
     num_l0: usize,
     num_l1: usize,
@@ -1996,7 +2147,7 @@ fn resolve_scaling(sps: &Sps, pps: &Pps) -> ([[i32; 16]; 6], [[i32; 64]; 2]) {
 
 /// Parses a `ref_pic_list_modification` command list (spec §7.3.3.1) into
 /// `(modification_of_pic_nums_idc, value)` pairs, stopping at idc 3.
-fn parse_ref_pic_list_modification(
+pub(crate) fn parse_ref_pic_list_modification(
     r: &mut BitReader,
     out: &mut Vec<(u32, u32)>,
 ) -> Result<(), DecodeError> {
@@ -2201,16 +2352,16 @@ mod tests {
             ready_motion_rows: std::sync::atomic::AtomicUsize::new(0),
             live: None,
             frozen: std::sync::OnceLock::new(),
-            frame_num: fnum,
-            poc,
+            frame_num: std::sync::atomic::AtomicU32::new(fnum),
+            poc: std::sync::atomic::AtomicI32::new(poc),
             mv: Vec::new(),
             ref_idx: Vec::new(),
             mv1: Vec::new(),
             ref_idx1: Vec::new(),
             ref_poc: Vec::new(),
             w4: 0,
-            long_term: false,
-            long_term_idx: 0,
+            long_term: std::sync::atomic::AtomicBool::new(false),
+            long_term_idx: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -2220,9 +2371,9 @@ mod tests {
         let dpb = vec![ref_at(8, 4), ref_at(6, 3), ref_at(2, 1), ref_at(0, 0)];
         let (l0, l1) = build_ref_list_b(&dpb, 4, 5, 16, 4, 4, &[], &[]).unwrap();
         // List0: nearer past first (desc), then nearer future (asc).
-        assert_eq!(l0.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![2, 0, 6, 8]);
+        assert_eq!(l0.iter().map(|r| r.pic_poc()).collect::<Vec<_>>(), vec![2, 0, 6, 8]);
         // List1: nearer future first (asc), then nearer past (desc).
-        assert_eq!(l1.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![6, 8, 2, 0]);
+        assert_eq!(l1.iter().map(|r| r.pic_poc()).collect::<Vec<_>>(), vec![6, 8, 2, 0]);
     }
 
     #[test]
@@ -2231,8 +2382,8 @@ mod tests {
         // List1's first two entries are swapped (spec §8.2.4.2.3).
         let dpb = vec![ref_at(4, 2), ref_at(2, 1), ref_at(0, 0)];
         let (l0, l1) = build_ref_list_b(&dpb, 6, 3, 16, 3, 3, &[], &[]).unwrap();
-        assert_eq!(l0.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![4, 2, 0]);
-        assert_eq!(l1.iter().map(|r| r.poc).collect::<Vec<_>>(), vec![2, 4, 0]);
+        assert_eq!(l0.iter().map(|r| r.pic_poc()).collect::<Vec<_>>(), vec![4, 2, 0]);
+        assert_eq!(l1.iter().map(|r| r.pic_poc()).collect::<Vec<_>>(), vec![2, 4, 0]);
     }
 
     #[test]
@@ -2241,7 +2392,7 @@ mod tests {
         d.prev_ref_frame_num = 2;
         // frame_num jumps 2 -> 5: placeholders for the skipped 3 and 4.
         d.insert_frame_num_gaps(5, 16, 8, 16, 16);
-        let fns: Vec<u32> = d.refs.iter().map(|r| r.frame_num).collect();
+        let fns: Vec<u32> = d.refs.iter().map(|r| r.fn_num()).collect();
         assert_eq!(fns, vec![4, 3], "most-recent placeholder at the front");
         assert_eq!(d.prev_ref_frame_num, 4);
         assert!(d.refs.iter().all(|r| r.py.iter().all(|&p| p == 128)), "grey fill");
@@ -2253,7 +2404,7 @@ mod tests {
         let mut d = Decoder::new();
         d.prev_ref_frame_num = 14;
         d.insert_frame_num_gaps(1, 16, 8, 16, 16);
-        assert_eq!(d.refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(), vec![0, 15]);
+        assert_eq!(d.refs.iter().map(|r| r.fn_num()).collect::<Vec<_>>(), vec![0, 15]);
         // No gap (consecutive) inserts nothing.
         let mut d = Decoder::new();
         d.prev_ref_frame_num = 3;

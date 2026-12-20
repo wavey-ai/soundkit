@@ -24,7 +24,6 @@ use crate::include::common::bitdepth::bpc_fn;
 use crate::include::common::bitdepth::{
     AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC,
 };
-use crate::include::common::intops::iclip;
 use crate::include::dav1d::picture::{
     FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
 };
@@ -450,7 +449,7 @@ fn wiener_rust<BD: BitDepth>(
                     + (t[i + 1].to::<i32>() + t[i + 5].to::<i32>()) * fh1
                     + (t[i + 2].to::<i32>() + t[i + 4].to::<i32>()) * fh2
                     + t[i + 3].to::<i32>() * fh3;
-                o[i] = (sum >> 3).clamp(0, clip_limit_max) as u16;
+                o[i] = (sum >> 3).max(0).min(clip_limit_max) as u16;
             }
         } else if h_sym {
             for i in 0..w {
@@ -459,7 +458,7 @@ fn wiener_rust<BD: BitDepth>(
                     + (t[i + 1].to::<i32>() + t[i + 5].to::<i32>()) * fh1
                     + (t[i + 2].to::<i32>() + t[i + 4].to::<i32>()) * fh2
                     + t[i + 3].to::<i32>() * fh3;
-                o[i] = (sum >> round_bits_h).clamp(0, clip_limit_max) as u16;
+                o[i] = (sum >> round_bits_h).max(0).min(clip_limit_max) as u16;
             }
         } else {
             for i in 0..w {
@@ -471,7 +470,7 @@ fn wiener_rust<BD: BitDepth>(
                     + t[i + 4].to::<i32>() * fh4
                     + t[i + 5].to::<i32>() * fh5
                     + t[i + 6].to::<i32>() * fh6;
-                o[i] = (sum >> round_bits_h).clamp(0, clip_limit_max) as u16;
+                o[i] = (sum >> round_bits_h).max(0).min(clip_limit_max) as u16;
             }
         }
     }
@@ -522,7 +521,7 @@ fn wiener_rust<BD: BitDepth>(
                     + (h1[i] as c_int + h5[i] as c_int) * fv1
                     + (h2[i] as c_int + h4[i] as c_int) * fv2
                     + h3[i] as c_int * fv3;
-                dst_row[i] = (sum >> 11).clamp(0, 255).as_();
+                dst_row[i] = (sum >> 11).max(0).min(255).as_();
             }
         } else if v_sym {
             for i in 0..w {
@@ -531,7 +530,7 @@ fn wiener_rust<BD: BitDepth>(
                     + (h1[i] as c_int + h5[i] as c_int) * fv1
                     + (h2[i] as c_int + h4[i] as c_int) * fv2
                     + h3[i] as c_int * fv3;
-                dst_row[i] = (sum >> round_bits_v).clamp(0, max_px).as_();
+                dst_row[i] = (sum >> round_bits_v).max(0).min(max_px).as_();
             }
         } else {
             for i in 0..w {
@@ -543,7 +542,7 @@ fn wiener_rust<BD: BitDepth>(
                     + h4[i] as c_int * fv4
                     + h5[i] as c_int * fv5
                     + h6[i] as c_int * fv6;
-                dst_row[i] = (sum >> round_bits_v).clamp(0, max_px).as_();
+                dst_row[i] = (sum >> round_bits_v).max(0).min(max_px).as_();
             }
         }
     }
@@ -582,33 +581,19 @@ fn boxsum3<BD: BitDepth>(
     w: usize,
     h: usize,
 ) {
-    // We skip the first row, as it is never used
-    let src = &src[REST_UNIT_STRIDE..];
-
-    // We skip the first and last columns, as they are never used
-    for x in 1..w - 1 {
-        let mut sum_v = &mut sum[x..];
-        let mut sumsq_v = &mut sumsq[x..];
-        let mut s = &src[x..];
-        let mut a: c_int = s[0].as_();
-        let mut a2 = a * a;
-        let mut b: c_int = s[REST_UNIT_STRIDE].as_();
-        let mut b2 = b * b;
-
-        // We skip the first 2 rows, as they are skipped in the next loop and
-        // we don't need the last 2 row as it is skipped in the next loop
-        for _ in 2..h - 2 {
-            s = &s[REST_UNIT_STRIDE..];
-            let c: c_int = s[REST_UNIT_STRIDE].as_();
-            let c2 = c * c;
-            sum_v = &mut sum_v[REST_UNIT_STRIDE..];
-            sumsq_v = &mut sumsq_v[REST_UNIT_STRIDE..];
-            sum_v[0] = (a + b + c).as_();
-            sumsq_v[0] = a2 + b2 + c2;
-            a = b;
-            a2 = b2;
-            b = c;
-            b2 = c2;
+    // Row-major vertical 3-tap sum + sum-of-squares for contiguous SIMD vectorization.
+    for y in 1..h - 3 {
+        let r0 = &src[y * REST_UNIT_STRIDE..][..w];
+        let r1 = &src[(y + 1) * REST_UNIT_STRIDE..][..w];
+        let r2 = &src[(y + 2) * REST_UNIT_STRIDE..][..w];
+        let sout = &mut sum[y * REST_UNIT_STRIDE..][..w];
+        let sqout = &mut sumsq[y * REST_UNIT_STRIDE..][..w];
+        for x in 1..w - 1 {
+            let a = r0[x].as_::<c_int>();
+            let b = r1[x].as_::<c_int>();
+            let c = r2[x].as_::<c_int>();
+            sout[x] = (a + b + c).as_();
+            sqout[x] = a * a + b * b + c * c;
         }
     }
 
@@ -674,39 +659,23 @@ fn boxsum5<BD: BitDepth>(
     w: usize,
     h: usize,
 ) {
-    for x in 0..w {
-        let mut sum_v = &mut sum[x..];
-        let mut sumsq_v = &mut sumsq[x..];
-        let s = &src[x..];
-        let mut a: c_int = (s[0]).as_();
-        let mut a2 = a * a;
-        let mut b: c_int = (s[1 * REST_UNIT_STRIDE]).as_();
-        let mut b2 = b * b;
-        let mut c: c_int = (s[2 * REST_UNIT_STRIDE]).as_();
-        let mut c2 = c * c;
-        let mut d: c_int = (s[3 * REST_UNIT_STRIDE]).as_();
-        let mut d2 = d * d;
-
-        let mut s = &src[3 * REST_UNIT_STRIDE + x..];
-
-        // We skip the first 2 rows, as they are skipped in the next loop and
-        // we don't need the last 2 row as it is skipped in the next loop
-        for _ in 2..h - 2 {
-            s = &s[REST_UNIT_STRIDE..];
-            let e: c_int = s[0].as_();
-            let e2 = e * e;
-            sum_v = &mut sum_v[REST_UNIT_STRIDE..];
-            sumsq_v = &mut sumsq_v[REST_UNIT_STRIDE..];
-            sum_v[0] = (a + b + c + d + e).as_();
-            sumsq_v[0] = a2 + b2 + c2 + d2 + e2;
-            a = b;
-            b = c;
-            c = d;
-            d = e;
-            a2 = b2;
-            b2 = c2;
-            c2 = d2;
-            d2 = e2;
+    // Row-major vertical 5-tap sum + sum-of-squares for contiguous SIMD vectorization.
+    for y in 1..h - 3 {
+        let r0 = &src[(y - 1) * REST_UNIT_STRIDE..][..w];
+        let r1 = &src[y * REST_UNIT_STRIDE..][..w];
+        let r2 = &src[(y + 1) * REST_UNIT_STRIDE..][..w];
+        let r3 = &src[(y + 2) * REST_UNIT_STRIDE..][..w];
+        let r4 = &src[(y + 3) * REST_UNIT_STRIDE..][..w];
+        let sout = &mut sum[y * REST_UNIT_STRIDE..][..w];
+        let sqout = &mut sumsq[y * REST_UNIT_STRIDE..][..w];
+        for x in 0..w {
+            let a = r0[x].as_::<c_int>();
+            let b = r1[x].as_::<c_int>();
+            let c = r2[x].as_::<c_int>();
+            let d = r3[x].as_::<c_int>();
+            let e = r4[x].as_::<c_int>();
+            sout[x] = (a + b + c + d + e).as_();
+            sqout[x] = a * a + b * b + c * c + d * d + e * e;
         }
     }
 
@@ -920,12 +889,18 @@ fn sgr_5x5_rust<BD: BitDepth>(
     selfguided_filter(&mut dst, &mut tmp, w, h, 25, sgr.s0, bd);
 
     let w0 = sgr.w0 as c_int;
+    let max_px = bd.bitdepth_max().as_::<c_int>();
+    let p_stride = p.pixel_stride::<BD>();
     for j in 0..h {
-        let p = p + (j as isize * p.pixel_stride::<BD>());
-        let p = &mut *p.slice_mut::<BD>(w);
+        let prow = &mut *(p + (j as isize * p_stride)).slice_mut::<BD>(w);
+        let prow = &mut prow[..w];
+        let drow = &dst[j * 384..][..w];
         for i in 0..w {
-            let v = w0 * dst[j * 384 + i].as_::<c_int>();
-            p[i] = bd.iclip_pixel(p[i].as_::<c_int>() + (v + (1 << 10) >> 11));
+            let v = w0 * drow[i].as_::<c_int>();
+            prow[i] = (prow[i].as_::<c_int>() + ((v + (1 << 10)) >> 11))
+                .max(0)
+                .min(max_px)
+                .as_();
         }
     }
 }
@@ -981,12 +956,18 @@ fn sgr_3x3_rust<BD: BitDepth>(
     selfguided_filter(&mut dst, &mut tmp, w, h, 9, sgr.s1, bd);
 
     let w1 = sgr.w1 as c_int;
+    let max_px = bd.bitdepth_max().as_::<c_int>();
+    let p_stride = p.pixel_stride::<BD>();
     for j in 0..h {
-        let p = p + (j as isize * p.pixel_stride::<BD>());
-        let p = &mut *p.slice_mut::<BD>(w);
+        let prow = &mut *(p + (j as isize * p_stride)).slice_mut::<BD>(w);
+        let prow = &mut prow[..w];
+        let drow = &dst[j * 384..][..w];
         for i in 0..w {
-            let v = w1 * dst[j * 384 + i].as_::<c_int>();
-            p[i] = bd.iclip_pixel(p[i].as_::<c_int>() + (v + (1 << 10) >> 11));
+            let v = w1 * drow[i].as_::<c_int>();
+            prow[i] = (prow[i].as_::<c_int>() + ((v + (1 << 10)) >> 11))
+                .max(0)
+                .min(max_px)
+                .as_();
         }
     }
 }
@@ -1045,12 +1026,19 @@ fn sgr_mix_rust<BD: BitDepth>(
 
     let w0 = sgr.w0 as c_int;
     let w1 = sgr.w1 as c_int;
+    let max_px = bd.bitdepth_max().as_::<c_int>();
+    let p_stride = p.pixel_stride::<BD>();
     for j in 0..h {
-        let p = p + (j as isize * p.pixel_stride::<BD>());
-        let p = &mut *p.slice_mut::<BD>(w);
+        let prow = &mut *(p + (j as isize * p_stride)).slice_mut::<BD>(w);
+        let prow = &mut prow[..w];
+        let d0 = &dst0[j * 384..][..w];
+        let d1 = &dst1[j * 384..][..w];
         for i in 0..w {
-            let v = w0 * dst0[j * 384 + i].as_::<c_int>() + w1 * dst1[j * 384 + i].as_::<c_int>();
-            p[i] = bd.iclip_pixel(p[i].as_::<c_int>() + (v + (1 << 10) >> 11));
+            let v = w0 * d0[i].as_::<c_int>() + w1 * d1[i].as_::<c_int>();
+            prow[i] = (prow[i].as_::<c_int>() + ((v + (1 << 10)) >> 11))
+                .max(0)
+                .min(max_px)
+                .as_();
         }
     }
 }

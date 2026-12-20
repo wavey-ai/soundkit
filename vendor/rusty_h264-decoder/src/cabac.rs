@@ -55,6 +55,7 @@ const fn build_fused() -> [u32; 4 * 128] {
         let mut s = 0;
         while s < 128 {
             let lps = RANGE_LPS[s >> 1][q] as u32;
+            let n_lps = lps.leading_zeros() - 23;
             let tm = {
                 let mps = s as u8 & 1;
                 ((STATE_TRANS[s >> 1][1] << 1) | mps) as u32
@@ -64,7 +65,7 @@ const fn build_fused() -> [u32; 4 * 128] {
                 let new_mps = if s >> 1 == 0 { 1 - mps } else { mps };
                 ((STATE_TRANS[s >> 1][0] << 1) | new_mps) as u32
             };
-            t[q * 128 + s] = lps | (tm << 8) | (tl << 16);
+            t[q * 128 + s] = lps | (tm << 8) | (tl << 16) | (n_lps << 24);
             s += 1;
         }
         q += 1;
@@ -111,8 +112,9 @@ pub struct Cabac<'a> {
     /// Valid buffered bits below the offset field.
     cnt: i32,
     range: u32,
-    /// 460 context models, each packed as `state * 2 + mps`.
-    ctx: [u8; 460],
+    /// 460 context models (padded to 512 so `& 511` drops bounds checks),
+    /// each packed as `state * 2 + mps`.
+    ctx: [u8; 512],
     /// Bring-up symbol trace (Brick 0.3): when `RH_CABAC_TRACE=1`, print the
     /// spec-canonical entering `(codIRange, codIOffset)` before each bin, in the
     /// SAME `"<n> <D|B|T> r=<range> o=<offset>"` format as the instrumented openh264
@@ -148,8 +150,8 @@ impl<'a> Cabac<'a> {
     pub fn new(data: &'a [u8], start_byte: usize, qp: i32, init_idc: u32, is_i: bool) -> Self {
         let model = if is_i { 0 } else { ((init_idc + 1) as usize).min(3) };
         let q = qp.clamp(0, 51);
-        let mut ctx = [0u8; 460];
-        for (i, c) in ctx.iter_mut().enumerate() {
+        let mut ctx = [0u8; 512];
+        for (i, c) in ctx[..460].iter_mut().enumerate() {
             let (m, n) = CTX_INIT[i][model];
             let pre = (((m as i32 * q) >> 4) + n as i32).clamp(1, 126);
             // Packed as state*2 + mps; same (state, mps) pair as the spec form.
@@ -251,45 +253,39 @@ impl<'a> Cabac<'a> {
         #[cfg(feature = "profile")]
         bin_census::DECISIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tr("D");
-        // BRANCHLESS bin decode (H-35, ffmpeg's `get_cabac_inline` shape). The
-        // LPS/MPS test is inherently ~coin-flip on a well-adapted context, so a
-        // branch here mispredicts constantly; instead derive an all-ones/zero
-        // MASK and select with arithmetic. `& 127` is free insurance that also
-        // proves every table index in range, dropping the bounds checks.
-        let s = (self.ctx[ctx_idx] & 127) as usize;
+        let cslot = &mut self.ctx[ctx_idx & 511];
+        let s = (*cslot & 127) as usize;
         let q = ((self.range >> 6) & 3) as usize;
-        // ONE early load yields the LPS range AND both context transitions —
-        // see `build_fused` for why the transitions must not be a second,
-        // mask-addressed (late) load.
+        // ONE early load yields: lps (bits 0..8), trans_mps (8..16),
+        // trans_lps (16..24), and n_lps = clz(lps)-23 (24..32).
         let e = FUSED[q * 128 + s];
         let lps = e & 0xFF;
-        // PRECONDITION of the mask arithmetic below: `range >= 256` on entry, so
-        // `range - lps` (lps <= 240) stays positive and the i32 sign test is a
-        // true "offset >= range" test. Renormalization guarantees it after every
-        // bin, and `new()` starts at 510 — the literal `if` form did not need
-        // this, so it is asserted rather than assumed.
         debug_assert!(self.range >= 256, "renorm invariant broken: range={}", self.range);
-        self.range -= lps;
-        // mask = !0 when `offset >= range` (the LPS path), else 0 — the same
-        // sign trick in 64 bits against the SCALED range. Values stay below
-        // 2^51, so the i64 arithmetic cannot overflow, and the buffered bits
-        // cannot flip the comparison (see the `low` invariants).
-        let scaled = (self.range as u64) << OFF;
-        let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        let mask = mask64 as u32;
-        // LPS: offset -= range; range = lps.  MPS: both unchanged.
-        self.low -= scaled & mask64;
-        self.range = self.range.wrapping_add(lps.wrapping_sub(self.range) & mask);
-        // Both transitions arrived with the lps load; pick by mask with a
-        // shift (mask & 8 = 8 exactly on the LPS path).
-        self.ctx[ctx_idx] = ((e >> (8 + (mask & 8))) & 0xFF) as u8;
-        // MPS -> s&1; LPS -> (s&1)^1.
-        let bin = (s as u32 ^ mask) & 1;
+        let mps_range = self.range - lps;
+        // Spec §9.3.3.2.1 invariant: mps_range is always in 128..=508, so MPS
+        // renorm shift is strictly 0 or 1 (`(mps_range >> 8) ^ 1`). Both
+        // renormalized ranges are ready BEFORE the `low >= scaled` compare,
+        // removing `clz` and post-compare shift from the cross-bin `range` chain.
+        let n_mps = (mps_range >> 8) ^ 1;
+        let mps_range_norm = mps_range << n_mps;
+        let n_lps = e >> 24;
+        let lps_range_norm = lps << n_lps;
+        let scaled = (mps_range as u64) << OFF;
+        let is_lps = self.low >= scaled;
+        let next_low = if is_lps { self.low - scaled } else { self.low };
+        let n = if is_lps { n_lps } else { n_mps };
+        self.range = if is_lps { lps_range_norm } else { mps_range_norm };
+        *cslot = if is_lps { (e >> 16) as u8 } else { (e >> 8) as u8 };
+        let bin = (s as u32 & 1) ^ (is_lps as u32);
         #[cfg(feature = "profile")]
-        if self.range < 256 {
+        if n != 0 {
             bin_census::RENORMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.renorm();
+        self.low = next_low << n;
+        self.cnt -= n as i32;
+        if self.cnt < REFILL_AT {
+            self.refill();
+        }
         bin
     }
 
@@ -300,15 +296,15 @@ impl<'a> Cabac<'a> {
         #[cfg(feature = "profile")]
         bin_census::BYPASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tr("B");
-        self.low <<= 1;
+        let low = self.low << 1;
         let scaled = (self.range as u64) << OFF;
-        let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-        self.low -= scaled & mask64;
+        let is_one = low >= scaled;
+        self.low = if is_one { low - scaled } else { low };
         self.cnt -= 1;
         if self.cnt < REFILL_AT {
             self.refill();
         }
-        (mask64 & 1) as u32
+        is_one as u32
     }
 
     /// Decodes `n` equiprobable bypass bits MSB-first into a `u32` (for EGk suffixes).
@@ -320,10 +316,10 @@ impl<'a> Cabac<'a> {
             #[cfg(feature = "profile")]
             bin_census::BYPASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.tr("B");
-            self.low <<= 1;
-            let mask64 = ((scaled as i64 - self.low as i64 - 1) >> 63) as u64;
-            self.low -= scaled & mask64;
-            out = (out << 1) | (mask64 as u32 & 1);
+            let low = self.low << 1;
+            let is_one = low >= scaled;
+            self.low = if is_one { low - scaled } else { low };
+            out = (out << 1) | (is_one as u32);
             self.cnt -= 1;
             if self.cnt < REFILL_AT {
                 self.refill();

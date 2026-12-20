@@ -312,42 +312,132 @@ fn put(w: &mut BitWriter, len: u8, bits: u8) {
 /// `peek_bits(width)` + index decodes any codeword in O(1) — replacing the old
 /// bit-at-a-time scan over every candidate. `entry[peeked]` packs
 /// `(symbol << 5) | length`; `length == 0` marks "no codeword" (corrupt input).
+/// A compact 1- or 2-level VLC lookup table (9-bit L1-resident primary table,
+/// rare >9-bit subtables). Shrinks the CAVLC tables from ~180 KB (thrashing L1D)
+/// to ~9 KB while staying O(1) per symbol.
+/// Primary entry: bit 15 == 0 -> `(symbol << 5) | len` (`len == 0` = invalid);
+///                bit 15 == 1 -> `sub_meta` index in bits 0..15.
+const VLC_PRIMARY_BITS: u32 = 9;
+
 struct Vlc {
-    width: u32,
-    entry: Vec<u16>,
+    primary_bits: u32,
+    primary: Vec<u16>,
+    sub_meta: Vec<(usize, u32)>,
+    sub: Vec<u16>,
 }
 
 impl Vlc {
-    /// Builds the lookup from a `(len, code)` table. For each codeword of length
-    /// `l` and value `v`, every `width`-bit peek whose top `l` bits equal `v`
-    /// (the contiguous range `[v<<(width-l), (v+1)<<(width-l))`) maps to it. Codes
-    /// are prefix-free, so the ranges never overlap.
     fn build(lens: &[u8], bits: &[u8]) -> Vlc {
-        let width = lens.iter().copied().max().unwrap_or(0) as u32;
-        let mut entry = vec![0u16; 1usize << width];
+        let max_len = lens.iter().copied().max().unwrap_or(0) as u32;
+        if max_len <= VLC_PRIMARY_BITS {
+            let mut primary = vec![0u16; 1usize << max_len];
+            for (i, (&l, &v)) in lens.iter().zip(bits.iter()).enumerate() {
+                if l == 0 {
+                    continue;
+                }
+                let shift = max_len - l as u32;
+                let base = (v as usize) << shift;
+                let span = 1usize << shift;
+                let packed = ((i as u16) << 5) | l as u16;
+                primary[base..base + span].fill(packed);
+            }
+            return Vlc {
+                primary_bits: max_len,
+                primary,
+                sub_meta: Vec::new(),
+                sub: Vec::new(),
+            };
+        }
+
+        let pb = VLC_PRIMARY_BITS;
+        let mut primary = vec![0u16; 1usize << pb];
+        let mut max_sub_len = vec![0u32; 1usize << pb];
         for (i, (&l, &v)) in lens.iter().zip(bits.iter()).enumerate() {
             if l == 0 {
                 continue;
             }
-            let base = (v as usize) << (width - l as u32);
-            let span = 1usize << (width - l as u32);
-            let packed = ((i as u16) << 5) | l as u16;
-            for e in &mut entry[base..base + span] {
-                *e = packed;
+            let lu = l as u32;
+            if lu <= pb {
+                let shift = pb - lu;
+                let base = (v as usize) << shift;
+                let span = 1usize << shift;
+                let packed = ((i as u16) << 5) | l as u16;
+                primary[base..base + span].fill(packed);
+            } else {
+                let rem = lu - pb;
+                let pfx = if rem >= 32 { 0 } else { (v as usize) >> rem };
+                if rem > max_sub_len[pfx] {
+                    max_sub_len[pfx] = rem;
+                }
             }
         }
-        Vlc { width, entry }
+
+        let mut sub_meta = Vec::new();
+        let mut sub = Vec::new();
+        for pfx in 0..(1usize << pb) {
+            let sw = max_sub_len[pfx];
+            if sw == 0 {
+                continue;
+            }
+            let idx = sub_meta.len();
+            let off = sub.len();
+            sub.resize(off + (1usize << sw), 0u16);
+            sub_meta.push((off, sw));
+            primary[pfx] = 0x8000 | (idx as u16);
+        }
+
+        for (i, (&l, &v)) in lens.iter().zip(bits.iter()).enumerate() {
+            let lu = l as u32;
+            if lu <= pb {
+                continue;
+            }
+            let rem = lu - pb;
+            let pfx = if rem >= 32 { 0 } else { (v as usize) >> rem };
+            let idx = (primary[pfx] & 0x7FFF) as usize;
+            let (off, sw) = sub_meta[idx];
+            let suffix = (v as usize) & ((1usize << rem) - 1);
+            let shift = sw - rem;
+            let base = off + (suffix << shift);
+            let span = 1usize << shift;
+            let packed = ((i as u16) << 5) | l as u16;
+            sub[base..base + span].fill(packed);
+        }
+
+        Vlc {
+            primary_bits: pb,
+            primary,
+            sub_meta,
+            sub,
+        }
     }
 
-    #[inline]
-    fn read(&self, r: &mut BitReader) -> Result<usize, OutOfData> {
-        let packed = self.entry[r.peek_bits(self.width) as usize];
-        let len = (packed & 0x1F) as u32;
+    #[cold]
+    #[inline(never)]
+    fn read_sub(&self, r: &mut BitReader, packed: u16) -> Result<usize, OutOfData> {
+        let (off, sw) = self.sub_meta[(packed & 0x7FFF) as usize];
+        let full = r.peek_bits(self.primary_bits + sw) as usize;
+        let sp = self.sub[off + (full & ((1usize << sw) - 1))];
+        let len = (sp & 0x1F) as u32;
         if len == 0 {
-            return Err(OutOfData); // peeked bits matched no codeword → corrupt
+            return Err(OutOfData);
         }
         r.skip_bits(len)?;
-        Ok((packed >> 5) as usize)
+        Ok((sp >> 5) as usize)
+    }
+
+    #[inline(always)]
+    fn read(&self, r: &mut BitReader) -> Result<usize, OutOfData> {
+        let packed = self.primary[r.peek_bits(self.primary_bits) as usize];
+        if (packed & 0x8000) == 0 {
+            let len = (packed & 0x1F) as u32;
+            if len == 0 {
+                return Err(OutOfData);
+            }
+            r.skip_bits(len)?;
+            Ok((packed >> 5) as usize)
+        } else {
+            self.read_sub(r, packed)
+        }
     }
 }
 
@@ -620,25 +710,44 @@ pub fn decode_residual_block(
     drop(_tg);
     let _lg = crate::prof::scope(crate::prof::Stage::CavLvl);
     let mut levels_hi_lo = [0i32; 16];
-    for level in levels_hi_lo.iter_mut().take(trailing_ones) {
-        *level = if r.read_bit()? { -1 } else { 1 };
+    if trailing_ones > 0 {
+        let signs = r.peek_bits(trailing_ones as u32);
+        r.skip_bits(trailing_ones as u32)?;
+        for k in 0..trailing_ones {
+            let bit = (signs >> (trailing_ones - 1 - k)) & 1;
+            levels_hi_lo[k] = if bit != 0 { -1 } else { 1 };
+        }
     }
     let mut suffix_length = if total_coeff > 10 && trailing_ones < 3 { 1 } else { 0 };
     // `k` indexes the level array and gates the first-non-T1-level offset.
     #[allow(clippy::needless_range_loop)]
     for k in trailing_ones..total_coeff {
-        let level_prefix = read_level_prefix(r)?;
-        let level_suffix_size = if level_prefix == 14 && suffix_length == 0 {
-            4
-        } else if level_prefix >= 15 {
-            level_prefix - 3
+        let window = r.peek_bits(24);
+        let lz = window.leading_zeros() - 8;
+        let (level_prefix, level_suffix) = if lz < 14 && lz + 1 + suffix_length <= 24 {
+            let total_bits = lz + 1 + suffix_length;
+            r.skip_bits(total_bits)?;
+            let sfx = if suffix_length > 0 {
+                (window >> (24 - total_bits)) & ((1u32 << suffix_length) - 1)
+            } else {
+                0
+            };
+            (lz, sfx)
         } else {
-            suffix_length
-        };
-        let level_suffix = if level_suffix_size > 0 {
-            r.read_bits(level_suffix_size)?
-        } else {
-            0
+            let lp = read_level_prefix(r)?;
+            let level_suffix_size = if lp == 14 && suffix_length == 0 {
+                4
+            } else if lp >= 15 {
+                lp - 3
+            } else {
+                suffix_length
+            };
+            let ls = if level_suffix_size > 0 {
+                r.read_bits(level_suffix_size)?
+            } else {
+                0
+            };
+            (lp, ls)
         };
         let mut level_code = (level_prefix.min(15) << suffix_length) as i32 + level_suffix as i32;
         if level_prefix >= 15 && suffix_length == 0 {

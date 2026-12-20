@@ -269,7 +269,14 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
 
                         let mut variance = 0;
                         let dir = if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                            f.dsp.cdef.dir.call::<BD>(bptrs[0], &mut variance, bd)
+                            #[cfg(not(feature = "asm"))]
+                            {
+                                crate::cdef::cdef_find_dir_rust::<BD>(bptrs[0], &mut variance, bd)
+                            }
+                            #[cfg(feature = "asm")]
+                            {
+                                f.dsp.cdef.dir.call::<BD>(bptrs[0], &mut variance, bd)
+                            }
                         } else {
                             0
                         };
@@ -339,6 +346,20 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
                         if y_pri_lvl != 0 {
                             let adj_y_pri_lvl = adjust_strength(y_pri_lvl, variance);
                             if adj_y_pri_lvl != 0 || y_sec_lvl != 0 {
+                                #[cfg(not(feature = "asm"))]
+                                crate::cdef::cdef_filter_block_rust::<BD, 8, 8>(
+                                    bptrs[0],
+                                    &lr_bak[bit as usize][0],
+                                    top,
+                                    bot,
+                                    adj_y_pri_lvl,
+                                    y_sec_lvl as c_int,
+                                    dir,
+                                    damping as c_int,
+                                    edges,
+                                    bd,
+                                );
+                                #[cfg(feature = "asm")]
                                 f.dsp.cdef.fb[0].call::<BD>(
                                     bptrs[0],
                                     &lr_bak[bit as usize][0],
@@ -353,6 +374,20 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
                                 );
                             }
                         } else if y_sec_lvl != 0 {
+                            #[cfg(not(feature = "asm"))]
+                            crate::cdef::cdef_filter_block_rust::<BD, 8, 8>(
+                                bptrs[0],
+                                &lr_bak[bit as usize][0],
+                                top,
+                                bot,
+                                0,
+                                y_sec_lvl as c_int,
+                                0,
+                                damping as c_int,
+                                edges,
+                                bd,
+                            );
+                            #[cfg(feature = "asm")]
                             f.dsp.cdef.fb[0].call::<BD>(
                                 bptrs[0],
                                 &lr_bak[bit as usize][0],
@@ -439,6 +474,46 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
                                     (top, WithOffset::pic(bottom))
                                 });
 
+                                #[cfg(not(feature = "asm"))]
+                                match uv_idx {
+                                    0 => crate::cdef::cdef_filter_block_rust::<BD, 8, 8>(
+                                        bptrs[pl],
+                                        &lr_bak[bit as usize][pl],
+                                        top,
+                                        bot,
+                                        uv_pri_lvl.into(),
+                                        uv_sec_lvl as c_int,
+                                        uvdir,
+                                        (damping - 1) as c_int,
+                                        edges,
+                                        bd,
+                                    ),
+                                    1 => crate::cdef::cdef_filter_block_rust::<BD, 4, 8>(
+                                        bptrs[pl],
+                                        &lr_bak[bit as usize][pl],
+                                        top,
+                                        bot,
+                                        uv_pri_lvl.into(),
+                                        uv_sec_lvl as c_int,
+                                        uvdir,
+                                        (damping - 1) as c_int,
+                                        edges,
+                                        bd,
+                                    ),
+                                    _ => crate::cdef::cdef_filter_block_rust::<BD, 4, 4>(
+                                        bptrs[pl],
+                                        &lr_bak[bit as usize][pl],
+                                        top,
+                                        bot,
+                                        uv_pri_lvl.into(),
+                                        uv_sec_lvl as c_int,
+                                        uvdir,
+                                        (damping - 1) as c_int,
+                                        edges,
+                                        bd,
+                                    ),
+                                }
+                                #[cfg(feature = "asm")]
                                 f.dsp.cdef.fb[uv_idx as usize].call::<BD>(
                                     bptrs[pl],
                                     &lr_bak[bit as usize][pl],
