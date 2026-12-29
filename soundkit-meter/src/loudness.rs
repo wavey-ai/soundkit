@@ -247,11 +247,10 @@ impl Front {
         }
     }
 
-    /// Sends the end of the signal through the low-pass.
+    /// Sends the end of the signal through the low-pass. This is the last thing
+    /// that is done with a front.
     fn flush(&mut self, kept: &mut Kept) {
-        let taken = self.taken;
         self.take(self.low_pass.len() / 2, |_, _| 0.0, kept);
-        self.taken = taken;
     }
 
     fn end_step(&mut self, kept: &mut Kept) {

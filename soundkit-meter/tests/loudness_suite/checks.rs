@@ -621,13 +621,22 @@ fn refused(s: &Subject) -> Result<String, String> {
             hold!(found == expected, "{value} in single precision: {found:?}");
         }
     }
+    // Over 48 kHz a part of the signal still sits in the low-pass, and counts.
+    let mut high = (s.meter)(&LoudnessConfig::mono(96_000)).map_err(|e| e.to_string())?;
+    high.push(&[0.1; 1000]).map_err(|e| e.to_string())?;
+    let found = high.push(&[0.1, 0.1, f64::NAN]);
+    let expected = Err(MeterError::Sample {
+        frame: 1002,
+        channel: 0,
+    });
+    hold!(found == expected, "a bad sample at 96 kHz: {found:?}");
     // Nothing of the refused calls was taken.
     meter.push(&good).map_err(|e| e.to_string())?;
     let mut both = good.clone();
     both.extend_from_slice(&good);
     let (found, expected) = (meter.finish(), s.read(&stereo, &both)?);
     hold!(found.same_bits(&expected), "{found:?} and not {expected:?}");
-    Ok("8 configurations, 11 calls, and nothing of them taken".to_owned())
+    Ok("8 configurations, 12 calls, and nothing of them taken".to_owned())
 }
 
 fn named(s: &Subject) -> Result<String, String> {
@@ -640,6 +649,8 @@ fn named(s: &Subject) -> Result<String, String> {
         (44_100, Fitted, Counted, Fitted, None, 1e-4),
         (44_100, Bilinear, LeftOut, Bilinear, None, 0.0054),
         (8_000, Bilinear, LeftOut, Bilinear, None, 0.501),
+        // Here the deviation is largest at the upper end of the band.
+        (4_000, Fitted, LeftOut, Scaled, None, 1.353),
         (37_800, Fitted, LeftOut, Scaled, None, 0.006),
         (44_056, Fitted, LeftOut, Scaled, None, 0.0016),
         (96_000, Fitted, LeftOut, Fitted, Some(LeftOut), 1e-4),
