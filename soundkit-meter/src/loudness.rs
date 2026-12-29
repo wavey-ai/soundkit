@@ -519,3 +519,61 @@ pub fn loudness_stereo_f64(frames: &[f64], rate: u32) -> Result<Loudness, MeterE
     meter.push_interleaved_f64(frames)?;
     Ok(meter.finish())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame nearest to `step / 10` seconds, by whole numbers that cannot
+    /// overflow.
+    #[test]
+    fn a_step_ends_at_the_nearest_frame() {
+        for rate in [4_000, 8_009, 11_025, 22_051, 44_100, 48_000, 3_072_000] {
+            // Up to a step that lies 3,000 years into the signal.
+            for step in (0..100).chain([599, 1 << 20, 1 << 32, 1_000_000_000_000]) {
+                let tenths = u128::from(step) * u128::from(rate);
+                let nearest = tenths / 10 + u128::from(tenths % 10 >= 5);
+                assert_eq!(u128::from(edge(step, rate)), nearest, "{step} at {rate} Hz");
+            }
+        }
+    }
+
+    /// A meter whose clock stands far into a signal reads the same blocks. The
+    /// frame counts there no longer fit into 32 bits.
+    #[test]
+    fn a_late_start_changes_no_block() {
+        for rate in [8_000, 11_025, 96_000] {
+            let signal: Vec<f64> = (0..rate as usize * 7 / 2)
+                .map(|n| ((n * n) % 1009) as f64 / 1009.0 - 0.5)
+                .collect();
+            let start = LoudnessMeter::new(&LoudnessConfig::mono(rate)).unwrap();
+            // A whole number of seconds, so that the steps fall alike.
+            let mut late = start.clone();
+            late.front.steps = 10 * 1_000_000;
+            late.front.measured = 1_000_000 * u64::from(rate);
+            late.front.taken = late.front.measured;
+            late.front.edge = edge(late.front.steps + 1, rate);
+            assert!(late.front.measured > 1 << 32);
+            let [found, expected] = [late, start].map(|mut meter| {
+                meter.push_interleaved_f64(&signal).unwrap();
+                meter.finish()
+            });
+            assert_eq!(found.frames, expected.frames + 1_000_000 * u64::from(rate));
+            let same = Loudness {
+                frames: expected.frames,
+                ..found
+            };
+            assert_eq!(same, expected);
+            assert!(expected.range.is_some());
+        }
+    }
+
+    /// The absolute gate in the source is the number nearest to 10^-6.9309, which
+    /// is 1.172465304582296395954...e-7.
+    #[test]
+    fn the_absolute_gate_is_70_lufs() {
+        let digits = "1.172465304582296395954385e-7";
+        assert_eq!(digits.parse(), Ok(ABSOLUTE_GATE));
+        assert!((lufs(ABSOLUTE_GATE).unwrap() + 70.0).abs() < 1e-13);
+    }
+}
