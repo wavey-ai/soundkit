@@ -1,0 +1,4 @@
+# name, count of f64, SHA-256 of their bits (little-endian)
+first Standard	84	7e08321b65a93e4eb43e273b9727048d2d22b9bfeb90c8931777af94722a19eb
+first Wide	392	37e796e941125f4d44305b0badb3f888677a9e90e0a3a84b31f8ada8e3c52a1e
+second	20	6fc98df81469b1928013aafdb4f8f827fd4f3d6ef61709f4332b3ea571e8fd78
