@@ -197,9 +197,7 @@ fn above_the_band(s: &Subject) -> Result<String, String> {
     Ok(report.join("\n"))
 }
 
-// The parameters of the two analogue filters as other meters carry them. They
-// are credited to a paper of the AES of 2018 by B. De Man, which was not opened
-// for this.
+// The parameters of the two analogue filters as other meters carry them.
 const CORNER: f64 = 1681.974450955533;
 const HEAD_DB: f64 = 3.999843853973347;
 const HEAD_Q: f64 = 0.7071752369554196;
