@@ -1,0 +1,10 @@
+[package]
+name = "soundkit-pcm"
+version = "0.14.0"
+edition = "2021"
+license = "MIT"
+description = "Sample digests, bit depth, gain, channels and excerpts for SoundKit"
+repository = "https://github.com/wavey-ai/soundkit"
+
+[features]
+default = []

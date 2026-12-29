@@ -46,6 +46,12 @@ members = [
   "soundkit-stream-wasm",
   "soundkit-visuals",
   "workers/soundkit-store",
+  "soundkit-dsp",
+  "soundkit-meter",
+  "soundkit-resample",
+  "soundkit-pcm",
+  "soundkit-file",
+  "soundkit-psycho",
 ]
 exclude = ["vendor/rusty_av1d", "vendor/rusty_h264-decoder", "vendor/rusty_h264-common", "vendor/rust_h265", "vendor/rawler"]
 
