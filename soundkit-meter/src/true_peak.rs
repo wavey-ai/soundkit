@@ -153,6 +153,14 @@ struct Filters {
     second: Vec<f64>,
 }
 
+impl Filters {
+    /// The frames of silence after which no value is left that the last sample
+    /// has a part in.
+    fn ringing(&self) -> usize {
+        self.first.len() + self.second.len() / 2 - 1
+    }
+}
+
 /// One channel between two calls.
 #[derive(Clone, Debug)]
 struct Channel {
@@ -330,9 +338,8 @@ impl TruePeakMeter {
     /// both filters have come to rest, so the last samples count like all
     /// others.
     pub fn finish(mut self) -> TruePeak {
-        let ringing = self.filters.first.len() + self.filters.second.len() / 2 - 1;
         for channel in &mut self.channels {
-            let silence = core::iter::repeat_n(0.0, ringing);
+            let silence = core::iter::repeat_n(0.0, self.filters.ringing());
             channel.take(&self.filters, &mut self.work, silence);
         }
         self.snapshot()
@@ -387,9 +394,10 @@ mod tests {
                 profile,
                 ..TruePeakConfig::new(48_000, 1)
             };
-            let ringing = 2 * profile.half_length() + SECOND_HALF_LENGTH - 1;
+            let meter = TruePeakMeter::new(&config).unwrap();
+            let ringing = meter.filters.ringing();
             let heard_after = |silence: usize| {
-                let mut meter = TruePeakMeter::new(&config).unwrap();
+                let mut meter = meter.clone();
                 meter.push_interleaved_f64(&[1.0]).unwrap();
                 meter.push_interleaved_f64(&vec![0.0; silence]).unwrap();
                 meter.channels[0].between_peak = 0.0;

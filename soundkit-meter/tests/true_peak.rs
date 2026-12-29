@@ -64,6 +64,18 @@ fn the_one_call_is_the_meter() {
     );
 }
 
+/// As many channels as a WAV header can state are taken, and one more is not.
+#[test]
+fn the_largest_number_of_channels() {
+    let mut config = TruePeakConfig::new(48_000, 65_535);
+    config.profile = Profile::Standard;
+    let meter = TruePeakMeter::new(&config).unwrap();
+    assert_eq!(meter.snapshot().channels.len(), 65_535);
+    config.channels += 1;
+    let refused = TruePeakMeter::new(&config).unwrap_err();
+    assert_eq!(refused, MeterError::Channels { channels: 65_536 });
+}
+
 #[test]
 fn meters_can_be_kept_and_sent() {
     fn is_good<T: Clone + std::fmt::Debug + Send + Sync + 'static>() {}
