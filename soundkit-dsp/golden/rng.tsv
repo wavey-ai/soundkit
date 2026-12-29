@@ -1,0 +1,3 @@
+# name, count of f64, SHA-256 of their bits (little-endian)
+word	2000	f7c10f9435579b7298a4e0c1e9b47d53b0b04bb09ebd64ed277a4707427b4ab3
+uniform	1000	7b6466bd565c80a33015f9e877003729c44de438b0f3ca1fff96827cffa44c3f
