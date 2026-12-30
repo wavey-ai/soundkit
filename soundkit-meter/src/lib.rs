@@ -17,3 +17,6 @@ mod true_peak_design;
 
 pub use error::{MeterError, LARGEST_SAMPLE};
 pub use {k_weighting::*, loudness::*, position::*, range::*, true_peak::*};
+
+/// What every result names as its source.
+const VERSION: &str = concat!("soundkit-meter ", env!("CARGO_PKG_VERSION"));

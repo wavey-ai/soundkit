@@ -18,7 +18,7 @@ use soundkit_dsp::rng::uniform;
 use soundkit_dsp::signal::{ebu_3341, sine, Quantity};
 use soundkit_meter::{
     k_reference_gain, k_top_error_db, k_weighting, KDesign, LoudnessConfig, LoudnessMeter,
-    MeterError,
+    MeterError, Profile,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -215,9 +215,17 @@ fn one_call_for_a_stereo_signal() {
     let mut meter = LoudnessMeter::new(&LoudnessConfig::stereo(44_100)).unwrap();
     meter.push_interleaved_f64(&signal).unwrap();
     assert_eq!(found, meter.finish());
-    assert_eq!(found.version, env!("CARGO_PKG_VERSION"));
     let refused = soundkit_meter::loudness_stereo_f64(&signal, 0);
     assert_eq!(refused, Err(MeterError::Rate { rate: 0 }));
+}
+
+/// Whoever keeps the results of both meters can treat them alike.
+#[test]
+fn both_meters_name_the_crate_in_one_form() {
+    let loudness = soundkit_meter::loudness_stereo_f64(&[], 48_000).unwrap();
+    let peak = soundkit_meter::true_peak_f64(&[], 2, 48_000, Profile::Wide).unwrap();
+    let expected = concat!("soundkit-meter ", env!("CARGO_PKG_VERSION"));
+    assert_eq!([loudness.version, peak.version], [expected; 2]);
 }
 
 /// The stored filters are what the example finds, bit for bit.

@@ -5,6 +5,14 @@
 
 use crate::error::MeterError;
 
+/// The largest weight that [`Position::Weight`] may hold: 2^32, like the size of a
+/// sample. The standard has no weight over 1.41.
+///
+/// With both limits no sum in the meter can reach the end of what an `f64` holds.
+/// With a weight of 1e305 a block would be infinite, and a result that counts it
+/// could not be right.
+pub const LARGEST_WEIGHT: f64 = 4_294_967_296.0;
+
 /// Where a channel plays from, which decides its weight in the sum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Position {
@@ -23,6 +31,9 @@ pub enum Position {
     /// Any other place, with its weight as a factor on the power. BS.1770-6,
     /// Annex 3, gives 1.41 for a direction from 60 to 120 degrees to a side
     /// and less than 30 degrees up or down, and 1 for every other.
+    ///
+    /// A meter takes a weight from 0 to [`LARGEST_WEIGHT`] and refuses any other
+    /// with [`MeterError::Weight`].
     Weight(f64),
 }
 

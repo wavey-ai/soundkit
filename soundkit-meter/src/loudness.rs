@@ -26,7 +26,7 @@
 
 use crate::error::{MeterError, LARGEST_SAMPLE};
 use crate::k_weighting::{k_error_db, k_weighting, low_pass_24_khz, KDesign};
-use crate::position::Position;
+use crate::position::{Position, LARGEST_WEIGHT};
 use crate::range::{range_of, Range};
 use soundkit_dsp::det;
 use soundkit_dsp::iir::Sections;
@@ -136,7 +136,7 @@ pub struct Loudness {
     /// standard gives at 48 kHz, where it is largest from 10 Hz to 20 kHz or
     /// 0.454 of the rate.
     pub k_error_db: f64,
-    /// The version of this crate.
+    /// The crate that measured, with its version.
     pub version: &'static str,
 }
 
@@ -325,7 +325,7 @@ impl LoudnessMeter {
         }
         let is_no_weight = |position: &Position| {
             let weight = position.weight();
-            !weight.is_finite() || weight < 0.0
+            weight.is_nan() || weight < 0.0 || weight > LARGEST_WEIGHT
         };
         if let Some(channel) = positions.iter().position(is_no_weight) {
             return Err(MeterError::Weight { channel });
@@ -460,7 +460,7 @@ impl LoudnessMeter {
             k_design: self.k_design,
             ultrasound: self.ultrasound,
             k_error_db: self.k_error_db,
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::VERSION,
         }
     }
 }

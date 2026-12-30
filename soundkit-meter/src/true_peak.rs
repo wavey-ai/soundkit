@@ -330,7 +330,7 @@ impl TruePeakMeter {
     pub fn snapshot(&self) -> TruePeak {
         TruePeak {
             channels: self.channels.iter().map(Channel::peak).collect(),
-            version: concat!("soundkit-meter ", env!("CARGO_PKG_VERSION")),
+            version: crate::VERSION,
         }
     }
 

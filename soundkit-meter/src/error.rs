@@ -30,7 +30,8 @@ pub enum MeterError {
         /// The channel mask of the file, if it has one.
         mask: Option<u32>,
     },
-    /// The weight of a channel is negative or not a finite number.
+    /// The weight of a channel is negative, not a number, or larger than
+    /// [`LARGEST_WEIGHT`](crate::LARGEST_WEIGHT).
     Weight {
         /// The channel, counted from 0.
         channel: usize,
@@ -91,7 +92,7 @@ impl fmt::Display for MeterError {
             ),
             Self::Weight { channel } => write!(
                 f,
-                "the weight of channel {channel} is negative or not a finite number"
+                "the weight of channel {channel} is negative, not a number, or larger than 2^32"
             ),
             Self::PartialFrame { samples, channels } => write!(
                 f,

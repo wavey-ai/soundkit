@@ -8,7 +8,8 @@ repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
 default = []
-# Wrong versions of the meters, which the tests must catch.
+# Opens the gates of integrated loudness by themselves (`gates_of_powers`), so that
+# the tests can hand them powers. Nothing that measures depends on it.
 testing = []
 # Tests that start an outside program to compare with. They are also ignored.
 outside-rulers = []
