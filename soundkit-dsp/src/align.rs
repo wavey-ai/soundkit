@@ -623,11 +623,7 @@ pub fn align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Result<Al
         let place = Ord::min(usize::try_from(start).unwrap_or(0), b.len());
         let met = Ord::min(count - from, b.len() - place);
         let (stretch, own) = (&stretch[from..from + met], &b[place..place + met]);
-        let of_block = if peak.is_some() {
-            angles(stretch, own)
-        } else {
-            [0.0; 2]
-        };
+        let of_block = angles(stretch, own);
         for (sum, own) in together.iter_mut().zip(of_block) {
             *sum += own;
         }

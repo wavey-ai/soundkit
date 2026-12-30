@@ -2,12 +2,12 @@
 //! that runs slow, all planted.
 
 use super::plain_align::{self, Wrong};
-use super::subject::{Read, Subject};
+use super::subject::{BlockRead, Read, Subject};
 use super::{apart_real, larger, Check};
 use crate::common::checks::spread;
 use crate::hold;
 use soundkit_dsp::align::AlignConfig;
-use soundkit_dsp::iir::{butterworth, Band};
+use soundkit_dsp::iir::{butterworth, zero_phase, Band};
 use soundkit_dsp::{correlate, signal};
 use std::f64::consts::TAU;
 
@@ -159,7 +159,7 @@ fn quiet_excerpts(s: &Subject) -> Result<String, String> {
     config.coherence_segment = 1024;
     let (from, to) = (100_000usize, 170_000usize);
     let mut lowest = 1.0f64;
-    for down in [20.0, 40.0, 60.0, 90.0] {
+    for down in [20.0, 40.0, 60.0, 90.0, 110.0] {
         let gain = 10f64.powf(-down / 20.0);
         let mut a = signal::pink(44, 200_000);
         for x in &mut a[from..to] {
@@ -191,8 +191,25 @@ fn quiet_excerpts(s: &Subject) -> Result<String, String> {
             lowest = lowest.min(found.envelope);
         }
     }
+    // Two that overlap by their ends: the soft start of the one is the end of
+    // the other, and what does not meet is loud in both. No softer than 30 dB:
+    // the filters ring on from the loud part into the soft one.
+    let mut a = signal::pink(47, 100_000);
+    for x in &mut a[..40_000] {
+        *x *= 0.03;
+    }
+    let mut b = signal::pink(48, 90_000);
+    b.extend_from_slice(&a[..40_000]);
+    for (one, two, lag) in [(&a, &b, 90_000), (&b, &a, -90_000)] {
+        let found = read(s, one, two, RATE, &config)?;
+        hold!(
+            found.lag == lag && found.frames == 40_000,
+            "two that overlap by soft ends: {} frames and not {lag}",
+            found.lag
+        );
+    }
     Ok(format!(
-        "20 to 90 dB under the rest, envelopes from {lowest:.3}"
+        "20 to 110 dB under the rest, envelopes from {lowest:.3}"
     ))
 }
 
@@ -230,6 +247,16 @@ fn inverted_channel(s: &Subject) -> Result<String, String> {
             .all(|b| b.peak.is_some_and(|p| p.1 == Some(turned)))
     };
     hold!(every(&one, false) && every(&two, true), "a block differs");
+    // Blocks of 10 ms are too short to tell, and the whole is not.
+    let mut short = short_blocks();
+    short.block_ms = 10;
+    let found = read(s, &right, &late_right, RATE, &short)?;
+    let told = |b: &BlockRead| b.peak.is_some_and(|p| p.1.is_some());
+    hold!(
+        found.inverted == Some(true) && !found.blocks.iter().any(told),
+        "from blocks of 10 ms: {:?}",
+        found.inverted
+    );
     // An echo behind it, weaker and the right way up. The copy is still the
     // stronger of the two.
     let mut with_echo = late_right;
@@ -242,6 +269,19 @@ fn inverted_channel(s: &Subject) -> Result<String, String> {
         "with an echo: {} frames, inverted {:?}",
         three.lag,
         three.inverted
+    );
+    // One that is all but as strong and comes 40 ms later. Segments that hold
+    // both read half of the band as turned by more than an eighth.
+    let mut with_echo = late(&right, 345, -1.0);
+    for (n, x) in right.iter().enumerate().take(72_000 - 480) {
+        with_echo[345 + 480 + n] += 0.95 * x;
+    }
+    let four = read(s, &right, &with_echo, RATE, &config)?;
+    hold!(
+        four.lag == 345 && four.inverted == Some(true),
+        "with a strong echo: {} frames, inverted {:?}",
+        four.lag,
+        four.inverted
     );
     Ok("the same lag, only the turned one says so, and an echo does not hide it".to_owned())
 }
@@ -300,6 +340,27 @@ fn crossovers(s: &Subject) -> Result<String, String> {
         hold!(
             upright.lag == turned.lag && (apart - 0.5).abs() < 1e-9,
             "a corner at {hz} Hz: {apart} turns between the channels"
+        );
+    }
+    // Only the band that is asked for counts. All under 1 kHz is turned over
+    // here, and nothing above it.
+    let low = butterworth(4, Band::LowPass { hz: 1000.0 }, 48_000.0).map_err(|e| e.to_string())?;
+    let half: Vec<f64> = a
+        .iter()
+        .zip(zero_phase(&low, &a))
+        .map(|(x, low)| x - 2.0 * low)
+        .collect();
+    for (band, inverted) in [
+        ((2000.0, 4000.0), Some(false)),
+        ((250.0, 700.0), Some(true)),
+        ((250.0, 4000.0), None),
+    ] {
+        config.coherence_band_hz = band;
+        let found = read(s, &a, &late(&half, 500, 1.0), 48_000, &config)?;
+        hold!(
+            found.lag == 500 && found.inverted == inverted,
+            "turned over under 1 kHz, {band:?}: {:?}",
+            found.inverted
         );
     }
     Ok(format!("{told} answers are right, {open} stay open"))

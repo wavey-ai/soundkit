@@ -26,10 +26,15 @@ pub enum Wrong {
     RoughLagOfTheLargestProduct,
     RoughLagOfTheBestFit,
     RoughSearchInTheSilence,
+    RoughSearchDownTo70Decibels,
+    RoughSearchAgainstTheWholeOfOne,
     PolarityNeverTold,
     PolarityOfTheAngle,
     PolarityOfMostBins,
     PolarityFromTwoThirds,
+    PolarityFromLongSegments,
+    PolarityOfLongBlocksOnly,
+    PolarityFromTheLowestBin,
     PolarityOfTheFileInEveryBlock,
     PhaseTheOtherWay,
     OneLagForAllBlocks,
@@ -128,6 +133,9 @@ fn cosines(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig, wrong: Wrong) 
     while segment < rate as usize / 50 {
         segment *= 2;
     }
+    if wrong == Wrong::PolarityFromLongSegments {
+        segment *= 16;
+    }
     let hop = (segment / 2).max(1);
     let cross = spectral::cross(a, b, segment, hop);
     let (of_a, of_b) = (
@@ -138,7 +146,12 @@ fn cosines(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig, wrong: Wrong) 
     for (k, [re, im]) in cross.iter().enumerate() {
         let hz = k as f64 * f64::from(rate) / segment as f64;
         let size = (of_a[k] * of_b[k]).sqrt();
-        if hz < config.coherence_band_hz.0 || hz >= config.coherence_band_hz.1 || size == 0.0 {
+        let low = if wrong == Wrong::PolarityFromTheLowestBin {
+            0.0
+        } else {
+            config.coherence_band_hz.0
+        };
+        if hz < low || hz >= config.coherence_band_hz.1 || size == 0.0 {
             continue;
         }
         let shared = re.hypot(*im) / size;
@@ -252,17 +265,26 @@ fn rough_lag(
     let (sums_a, sums_b) = (before(&thin_a), before(&thin_b));
     let meet = |lag: i64| {
         let (from_a, from_b, frames) = common(thin_a.len(), thin_b.len(), lag);
-        let of_a = sums_a[from_a + frames] - sums_a[from_a];
+        let of_a = if wrong == Wrong::RoughSearchAgainstTheWholeOfOne {
+            sums_a[thin_a.len()]
+        } else {
+            sums_a[from_a + frames] - sums_a[from_a]
+        };
         let of_b = sums_b[from_b + frames] - sums_b[from_b];
         (frames as f64, of_a, of_b)
     };
     // No part counts as softer than 120 dB under the loudest one.
     let (mut least_a, mut least_b) = (0.0f64, 0.0f64);
     if wrong != Wrong::RoughSearchInTheSilence {
+        let share = if wrong == Wrong::RoughSearchDownTo70Decibels {
+            1e-7
+        } else {
+            1e-12
+        };
         for lag in -down..=up {
             let (_, of_a, of_b) = meet(lag);
-            least_a = least_a.max(1e-12 * of_a);
-            least_b = least_b.max(1e-12 * of_b);
+            least_a = least_a.max(share * of_a);
+            least_b = least_b.max(share * of_b);
         }
     }
     let (mut best, mut top) = (0, 0.0);
@@ -408,7 +430,7 @@ pub fn align(
     let inverted = if wrong == Wrong::PolarityOfTheAngle {
         of_the_angle
     } else {
-        if together.1 == 0.0 {
+        if together.1 == 0.0 && wrong != Wrong::PolarityOfLongBlocksOnly {
             let (of_a, of_b) = (&a[from..from + frames], &b[from_b..from_b + frames]);
             together = cosines(of_a, of_b, rate, config, wrong);
         }
