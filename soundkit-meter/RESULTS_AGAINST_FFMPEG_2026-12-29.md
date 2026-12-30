@@ -5,6 +5,10 @@ those of an installed ffmpeg, on the same signals. The signals are made in code
 and their right answers come from arithmetic; neither program is asked for them.
 The test is `tests/against_ffmpeg.rs`.
 
+The comparison was run again on 30 December 2026, after the crate had changed. Every
+row of every table came out the same, digit for digit. The table of tones that start at
+their crest is new, and the text around the figures was corrected.
+
 The other side is **ffmpeg 9.1** as Homebrew builds it for arm64 macOS. It has no
 SoX resampler in it.
 
@@ -28,10 +32,11 @@ older edition of the standard, which is no error. One win in each of the three
 lines, that for 7.1, rests on a reading of the layout (see there). The tables of
 short files, of cases 15 to 23 and of the older editions are not counted.
 
-- **Loudness at the 15 rates with stored filters**: soundkit is within 0.0006 LU
-  of the right answer. ffmpeg is up to 0.42 LU off with its defaults and up to
-  0.010 LU low at its best settings. That last gap is a tenth of the tolerance in
-  EBU Tech 3341.
+- **Loudness at the 15 rates with stored filters**, on steady tones that start at
+  zero: soundkit is within 0.0006 LU of the right answer. ffmpeg is up to 0.42 LU off
+  with its defaults and up to 0.010 LU low at its best settings. That last gap is a
+  tenth of the tolerance in EBU Tech 3341. The 0.0006 does **not** hold for a low tone
+  that starts at its crest, see "How it was scored".
 - **Loudness at other rates: soundkit loses at the six that were tried under
   20 kHz.** It has no stored filters for them and is up to 0.74 LU off at 4 kHz,
   0.24 at 7.35 kHz and 0.14 at 9.6 kHz. ffmpeg with a good conversion to 48 kHz
@@ -54,6 +59,20 @@ as different when they differ by more than **0.001 dB or LU**; else it is a tie.
 That is about as exact as the right answers are: a tone that starts at once makes
 the high-pass ring for some milliseconds. No reading where there is a right answer
 counts as an endless error.
+
+**The right answer for a tone is that of its steady part, and every tone here starts at
+zero.** One that starts at its crest makes the high-pass swing further, and that swing
+counts. The values that ffmpeg prints every 100 ms hold the same swing, so it is in the signal
+and no error of a meter. 20 Hz, less its steady loudness, in LU:
+
+| Rate, Hz | Length | Starts at | soundkit | ffmpeg, defaults | ffmpeg, 3 decimals | ffmpeg, best settings | ffmpeg's values, gated here |
+|---|---|---|---|---|---|---|---|
+| 48,000 | 40 s | zero | -0.00005 | +0.00000 | -0.01000 | -0.01000 | -0.00005 |
+| 48,000 | 40 s | its crest | +0.00118 | +0.00000 | -0.00900 | -0.00900 | +0.00118 |
+| 192,000 | 20 s | zero | -0.00010 | +0.00000 | -0.04000 | +0.00000 | -0.00010 |
+| 192,000 | 20 s | its crest | +0.00239 | +0.00000 | -0.03800 | +0.00200 | +0.00238 |
+
+This table is not scored: the steady loudness is not the right answer there.
 
 The rule stayed as it was, but **some signals were changed after first results had
 been seen**:
@@ -469,7 +488,8 @@ measured. No code and no table was taken from it.
 ## What a reader can and cannot say
 
 - "More exact than ffmpeg" holds for **loudness at the 15 stored rates**: 0.0006 LU
-  against 0.42 with its defaults and 0.010 at its best settings.
+  against 0.42 with its defaults and 0.010 at its best settings, on tones that start at
+  zero, on the EBU signals and on programmes whose levels jump.
 - It holds for **loudness range** at the five rates where that was tried, 8, 11.025,
   44.1, 48 and 96 kHz: 0.0002 LU against 0.28 and 0.25. On the EBU cases it is a tie.
 - It does **not** hold for true peak. That needs the search between the points of the
@@ -479,30 +499,9 @@ measured. No code and no table was taken from it.
   or a conversion to 48 kHz, would close that.
 - ffmpeg also reads momentary and short-term loudness. This crate does not yet.
 
-## The whole gate, for both crates
+## How the comparison was run
 
-Run on the tree that holds the loudness meter and the true-peak meter together:
-an Apple M4 with macOS 27.2.1, rustc 1.100.0, Node v26.13.1.
-
-| Check | `soundkit-dsp` | `soundkit-meter` |
-|---|---|---|
-| `cargo fmt --check` | clean | clean |
-| `cargo clippy --all-targets --all-features --no-deps -- -D warnings` | clean | clean |
-| `cargo test --all-features`, debug | 16 passed, 1 ignored | 38 passed, 32 ignored |
-| `cargo test --all-features --release` | 16 passed, 1 ignored | 38 passed, 32 ignored |
-| `cargo tree -e normal` | nothing | `soundkit-dsp` only |
-| `cargo build --target wasm32-unknown-unknown --release` | builds | builds |
-| golden files on `aarch64-apple-darwin` | the same bytes | the same bytes |
-| golden files on `x86_64-apple-darwin` | the same bytes | the same bytes |
-| golden files on `wasm32-wasip1`, in Node's own WASI | the same bytes | the same bytes |
-| `cargo doc --no-deps` with warnings as errors | clean | clean |
-
-**The x86-64 run went through Rosetta 2 on the same Mac. Rosetta stands in for a
-real x86-64 processor here; none was used.** The golden files are those of the two
-parts, not written again.
-
-Of the 32 ignored tests of `soundkit-meter`, 27 are the comparison above and were
-run, in release:
+Its 28 tests are ignored in a normal run and stand behind the feature `outside-rulers`:
 
 ```
 cargo test -p soundkit-meter --release --features outside-rulers \
@@ -510,12 +509,8 @@ cargo test -p soundkit-meter --release --features outside-rulers \
 ```
 
 They hold this crate to its own promises and print the tables. They do not fail
-where ffmpeg is better. The other five were not run again on this tree: three
-print golden files, one finds all stored filters again, and one tries every check
-on every planted fault. The planted faults themselves are in the normal run.
-
-The rule for the sources (no maths of the standard library, no fused operation) now
-goes over every file of `soundkit-meter/src`. Before, each part looked at its own.
+where ffmpeg is better. The gate of both crates, with the counts of all tests, is in
+`RESULTS_STEP_1_2026-12-30.md`.
 
 ## What was not done
 
@@ -534,7 +529,6 @@ goes over every file of `soundkit-meter/src`. Before, each part looked at its ow
 - The EBU signals for loudness ran at three rates, 44.1, 48 and 96 kHz, to keep the
   test short. The suite of this crate has them at six.
 - No timing of any kind.
-- Nobody but the author of the comparison has tried to break it.
 
 ## What rests on a second source
 

@@ -205,4 +205,5 @@ Without optimisation the run stops at the first check that catches the fault.
   whose order depends on the data, or a call that a macro hides.
 - `as_chunks` and `is_multiple_of` are used, as clippy asks, so the crate needs
   Rust 1.88 or later. That was not tried with an older compiler.
-- Nobody else has tried to break this code yet.
+- On 30 December somebody else cut `dot` at 2,048 values to see whether the suite
+  notices. It does (`every_check_passes`). No wider attack on this crate is on record.

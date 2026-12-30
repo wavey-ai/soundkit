@@ -6,7 +6,14 @@
 points of that grid, the place of the peak and the measure of what lies above
 the band are not in it yet, and no field stands for them.
 
+Brought up to date on 30 December 2026, after somebody else had tried to break the
+crate. What that found, and the gate of the whole crate as it is now, is in
+`RESULTS_STEP_1_2026-12-30.md`.
+
 ## What ran, and where
+
+The table of commands is that of commit `6b8869e`, which held this module and not
+yet the loudness meter.
 
 One machine: Apple M4, macOS 27.2.1, rustc 1.100.0 (0ef1bc386, 2026-11-09).
 Three targets:
@@ -111,6 +118,10 @@ At 8 kHz the same figures differ by at most 0.001 dB.
 - Pieces of 1, 2, 3, 47, 255, 256, 257 and 1,000 frames give the bits of one
   call, as `f64` and as `f32`, with a look at the result after each piece.
 - Five channels at once give the bits of each channel alone.
+- So do 2, 6, 9, 16, 64 and 300 channels in `Standard` and 2, 6 and 9 in `Wide`, as
+  `f64` and as `f32`. Sound in one place alone is found in every place up to 16 and in
+  the last of 64 and of 300.
+- A bad sample is refused in each of six channels, with the right frame and channel.
 - A power of two as gain scales both peaks exactly, up to 2^32. Polarity and
   whole frames of silence in front or behind change no bit.
 - Silence and no frames at all have no level: `None`. One sample of 1 is 0 dB
@@ -121,7 +132,7 @@ At 8 kHz the same figures differ by at most 0.001 dB.
 
 ## Planted faults
 
-33 faults in 37 wrong versions, every one caught by a check that knows the
+36 faults in 40 wrong versions, every one caught by a check that knows the
 right answer. A golden file does not count, and neither does the comparison of
 bits (`written_order_to_the_bit`), but for the three faults that change nothing
 else: `FusedSum`, `SumFromTheFirstSampleOnly` and `SumJoinedInAnotherOrder`.
@@ -129,7 +140,9 @@ else: `FusedSum`, `SumFromTheFirstSampleOnly` and `SumJoinedInAnotherOrder`.
 The faults are planted in a second, plain form of the meter that lives in the
 tests. With nothing planted it passes the whole suite, golden file included.
 The last three change the text of the sources. The first seven are the ones
-that the list had to hold.
+that the list had to hold. Three were planted on 30 December, because the suite of
+the day before let such mistakes through: `ChannelsAfterTheEighthLeftOut`,
+`SinglePrecisionReadsTheFirst` and `BadSampleSeenInTwoChannelsOnly`.
 
 | Fault | Caught by |
 |---|---|
@@ -137,13 +150,16 @@ that the list had to hold.
 | `NothingFlushedAtTheEnd` | ends_of_the_signal_count, grid_is_the_direct_sum, every_point_is_the_direct_sum, written_order_to_the_bit, golden_true_peak |
 | `FirstStageCutTo16` | ends_of_the_signal_count, channels_are_independent, same_bits_at_every_rate, in_band_readings_are_the_curve, grid_is_the_direct_sum, every_point_is_the_direct_sum, snapshot_counts_what_it_states, written_order_to_the_bit, golden_true_peak |
 | `SizeTakenBeforeInterpolation` | ends_of_the_signal_count, channels_are_independent, same_bits_at_every_rate, in_band_readings_are_the_curve, grid_is_the_direct_sum, every_point_is_the_direct_sum, snapshot_counts_what_it_states, written_order_to_the_bit, ebu_cases_15_to_23, golden_true_peak |
-| `PeakOfTheChannelSum`, the sum | silence_and_known_levels, channels_are_independent, ebu_cases_15_to_23, golden_true_peak |
-| `PeakOfTheChannelSum`, the mean | silence_and_known_levels, channels_are_independent, golden_true_peak |
+| `PeakOfTheChannelSum`, the sum | silence_and_known_levels, channels_are_independent, ebu_cases_15_to_23, every_channel_counts, golden_true_peak |
+| `PeakOfTheChannelSum`, the mean | silence_and_known_levels, channels_are_independent, every_channel_counts, golden_true_peak |
 | `PeakOfTheChannelSum`, the sum in the level only | silence_and_known_levels, channels_are_independent, ebu_cases_15_to_23, golden_true_peak |
 | `StartTreatedAsPeriodic` | silence_and_known_levels, ends_of_the_signal_count, scale_polarity_and_time, grid_is_the_direct_sum, every_point_is_the_direct_sum, written_order_to_the_bit, golden_true_peak |
-| `ChannelsMixedUp`, results in the wrong order | channels_are_independent, golden_true_peak |
-| `ChannelsMixedUp`, samples of the neighbour after a call | bad_input_is_refused, channels_are_independent, any_split_reads_the_same |
-| `ChannelsMixedUp`, doubled samples of the neighbour after a call | channels_are_independent, any_split_reads_the_same |
+| `ChannelsMixedUp`, results in the wrong order | channels_are_independent, every_channel_counts, golden_true_peak |
+| `ChannelsMixedUp`, samples of the neighbour after a call | bad_input_is_refused, channels_are_independent, any_split_reads_the_same, every_channel_counts |
+| `ChannelsMixedUp`, doubled samples of the neighbour after a call | channels_are_independent, any_split_reads_the_same, every_channel_counts |
+| `ChannelsAfterTheEighthLeftOut` | every_channel_counts |
+| `SinglePrecisionReadsTheFirst` | every_channel_counts, bad_samples_in_every_channel |
+| `BadSampleSeenInTwoChannelsOnly` | bad_samples_in_every_channel |
 | `FewerPointsAtHighRates` | same_bits_at_every_rate, golden_true_peak |
 | `ProfilesSwapped` | in_band_readings_are_the_curve, grid_is_the_direct_sum, every_point_is_the_direct_sum, snapshot_counts_what_it_states, written_order_to_the_bit, golden_true_peak |
 | `SamplesLeftOut` | silence_and_known_levels, in_band_readings_are_the_curve, grid_is_the_direct_sum, every_point_is_the_direct_sum, snapshot_counts_what_it_states, written_order_to_the_bit, ebu_cases_15_to_23, golden_true_peak |
@@ -155,15 +171,15 @@ that the list had to hold.
 | `ClippedAtFullScale` | silence_and_known_levels, bad_input_is_refused, scale_polarity_and_time, in_band_readings_are_the_curve, grid_is_the_direct_sum, every_point_is_the_direct_sum, golden_true_peak |
 | `PointsBeforeTheStartSkipped` | every_point_is_the_direct_sum, written_order_to_the_bit |
 | `PointsAfterTheEndSkipped` | grid_is_the_direct_sum, written_order_to_the_bit, golden_true_peak |
-| `HistoryLostBetweenCalls` | bad_input_is_refused, channels_are_independent, any_split_reads_the_same, snapshot_counts_what_it_states, golden_true_peak |
+| `HistoryLostBetweenCalls` | bad_input_is_refused, channels_are_independent, any_split_reads_the_same, snapshot_counts_what_it_states, every_channel_counts, golden_true_peak |
 | `SnapshotDisturbsTheMeter` | any_split_reads_the_same, snapshot_counts_what_it_states, golden_true_peak |
 | `LevelAsOfAPower` | silence_and_known_levels, channels_are_independent, written_order_to_the_bit, ebu_cases_15_to_23, golden_true_peak |
 | `LevelOfTheSquare` | silence_and_known_levels, written_order_to_the_bit, golden_true_peak |
 | `SilenceAsMinusInfinity` | silence_and_known_levels |
-| `LevelOfTheFirstChannelOnly` | silence_and_known_levels, golden_true_peak |
-| `NotANumberLetThrough` | bad_input_is_refused |
-| `HugeSampleLetThrough` | bad_input_is_refused |
-| `BadCallTakenInPart` | bad_input_is_refused |
+| `LevelOfTheFirstChannelOnly` | silence_and_known_levels, every_channel_counts, golden_true_peak |
+| `NotANumberLetThrough` | bad_input_is_refused, bad_samples_in_every_channel |
+| `HugeSampleLetThrough` | bad_input_is_refused, bad_samples_in_every_channel |
+| `BadCallTakenInPart` | bad_input_is_refused, bad_samples_in_every_channel |
 | `FusedSum` | written_order_to_the_bit, golden_true_peak |
 | `SumFromTheFirstSampleOnly` | ends_of_the_signal_count, scale_polarity_and_time, written_order_to_the_bit, golden_true_peak |
 | `SumJoinedInAnotherOrder` | written_order_to_the_bit, golden_true_peak |
@@ -196,10 +212,8 @@ under 48 kHz four values a sample are fewer than that. The documentation of
 - No search between the points of the grid, so no true peak as such.
 - Nothing tells the caller that a file holds content above the flat band. Such
   content is read, but not right.
-- No comparison with an outside program.
+- The comparison with an outside program is not here but in
+  `RESULTS_AGAINST_FFMPEG_2026-12-29.md`.
 - No timing of any kind.
 - No real x86-64 processor: Rosetta stands in for it. No Linux.
-- The source rule is checked on the two files of this module. A check of the
-  whole crate belongs to the crate once all its modules are there.
-- A meter with 65,535 channels is made in a test and not fed.
-- Nobody else has tried to break this code yet.
+- A meter with 65,535 channels is made in a test and not fed. 300 are fed.

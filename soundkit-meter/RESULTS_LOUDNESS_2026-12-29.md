@@ -5,7 +5,14 @@
 (December 2026) and EBU Tech 3341 and Tech 3342 (version 4, November 2023).
 True peak is another piece of work with a document of its own.
 
+Brought up to date on 30 December 2026, after somebody else had tried to break the
+crate. What that found, and the gate of the whole crate as it is now, is in
+`RESULTS_STEP_1_2026-12-30.md`.
+
 ## What ran, and where
+
+This table is that of commit `a72fba7`, which held this module and not yet the
+true-peak meter. The counts of tests are of that commit.
 
 One machine: Apple M4, macOS 27.2.1, rustc 1.100.0 (0ef1bc386, 2026-11-09).
 Three targets:
@@ -38,14 +45,15 @@ The third ignored test prints the golden files.
 
 ## The same bits on three targets
 
-67 results, each a list of `f64`, are digested over their bits. Each target
+73 results, each a list of `f64`, are digested over their bits. Six of them came on
+30 December; the lines of the other 67 are the ones of 29 December. Each target
 printed the same digests, and they are the committed ones. In a build without
 optimisation, on arm64 only, they are the same too.
 
 | File | Digests | SHA-256 of the file |
 |---|---:|---|
-| `golden/k_weighting.tsv` | 25 | `593a24952c4a0993a918d3c85cef88e145275afc82af56b8f3598c1356e8d3eb` |
-| `golden/loudness.tsv` | 29 | `9cad09226fabb7ed90329d92fcab2f592ab2a9bbc0d410fd60936b7adea237cb` |
+| `golden/k_weighting.tsv` | 28 | `8ca4f466be6fc5d683f6df977af1fbaa913d5a6dbcdd84b3ca9727194925170d` |
+| `golden/loudness.tsv` | 32 | `ae466a23d9e1cbc9fe34d82dfc54f34ad22e112abbb308621a21f1bbc17c36db` |
 | `golden/position.tsv` | 1 | `b99e2a8a8c094c269fd618ff8472cee39e878e2296fea42e78f67896fe5060a4` |
 | `golden/range.tsv` | 12 | `30ea30b5c8e0c38eb1637232cd481dff2e942ec70e541c314eea28c5d611a6ec` |
 
@@ -98,11 +106,16 @@ edition. The result names which of the two was done.
 - At 96 kHz the 301 taps are those of Table 6 within 3.9e-16.
 - **For the other rates the standard gives no filter.** The crate takes the same
   window over the same time. That is a reading of ours.
-- At 88.2, 96, 176.4, 192 and 384 kHz it is within 0.00001 dB up to 20 kHz,
-  -0.007 dB at 23 kHz, -6.02 at 24, -62 at 25, and under -111 dB from 26 kHz on.
+- At 88.2, 96, 176.4, 192, 384, 705.6 and 768 kHz and at 3.072 MHz, the highest rate,
+  it is within 0.00001 dB up to 20 kHz, -0.007 dB at 23 kHz, -6.02 at 24, -62 at 25,
+  and under -111 dB from 26 kHz on.
 - A tone of 30 kHz (at 88.2 and 96 kHz) or 40 kHz (at 192 kHz) at full scale,
   23 dB over a tone of 1 kHz, changes the reading by at most 1.3e-11 LU. With
   the low-pass left out it changes it by 26 LU.
+- It runs on each channel by itself. 997 Hz at -20 dBFS in one channel and 30 kHz at
+  -6 dBFS in the other read -23.010 LUFS at 88.2, 96 and 192 kHz whichever way round
+  they are, within 0.0003 LU. In one channel together they are right within 0.0068 LU at
+  768 kHz and 0.0060 at 3.072 MHz, where the meter states a deviation of 0.0083 dB.
 - The delay is taken out and the end of the signal is flushed: at 88.2, 96 and
   192 kHz a signal that is loud up to its last frame agrees with the second
   meter within 5.5e-14 LU.
@@ -129,9 +142,10 @@ edition. The result names which of the two was done.
   0.001 LU. Largest error: -0.000122 LU at 8 kHz, -0.000115 at 16, -0.000113 at
   22.05, -0.000101 at 44.1, -0.000104 at 48, -0.000130 at 96 and -0.000114 at
   192. Each is at 30 to 50 Hz and comes from the first blocks, in which the
-  high-pass settles. A sine that starts at its crest carries more of that:
-  +0.0008 LU at 20 Hz and 48 kHz. At 96 and 192 kHz the sine is in one channel
-  and not in two.
+  high-pass settles. **A sine that starts at its crest carries more of that**: at 20 Hz
+  +0.0008 LU in one minute at 48 kHz, +0.0012 in 40 s, and +0.0024 in 20 s at 192 kHz.
+  The high-pass really swings there: at 48 kHz the second meter reads the same, and the
+  100 ms values of ffmpeg hold it at both rates. At 96 and 192 kHz the sine is in one channel and not in two.
 - **EBU Tech 3341**, cases 1 to 6, tolerance 0.1 LU. The six rates (44.1, 48,
   88.2, 96, 176.4 and 192 kHz) give the same four decimals:
 
@@ -162,55 +176,78 @@ edition. The result names which of the two was done.
   scale in one channel reads -3.01024 LUFS.
 - Any split into calls, separate channels, and `snapshot` on the way give the
   same bits.
+- **Up to 300 channels** are fed. A tone in one place alone has the bits of mono, in
+  every place up to 16 and in the last of 64 and of 300. Three, six and nine channels
+  that differ in content and level read the same bits interleaved, as separate channels,
+  as `f32` and in pieces.
+- NaN, both infinities and sizes over 2^32 are refused in each of six channels, the LFE
+  included, with the right frame and channel, and so is a separate channel of another
+  length at each place. Nothing of a refused call is taken.
+- **A weight may be 0 to 2^32** (`LARGEST_WEIGHT`). Before there was no upper end, and
+  a weight of 1e305 gave a loudness of `None` with a gate at infinity. With the largest
+  weight on the largest samples, as a tone and as signs in turn, every figure is finite.
 
 ## Planted faults
 
-34 wrong versions of the meter, 14 of them in two places, so 48 in all. Every one
+44 wrong versions of the meter, 16 of them in two places, so 60 in all. Every one
 is caught by a check that knows the right answer. Golden files are not counted
 and are not in this table. The crate as it is and the second meter without a
 fault pass every one of these checks, so a check that catches something has
 found the fault.
 
 The list for this step held 18 faults. One of them, the gate of the range at 15 or
-25 LU, is two here. Four came with the new edition (`LowPass...`), and 11 are
-additions. A 19th on the list, the largest momentary loudness read on the 100 ms
+25 LU, is two here. Four came with the new edition (`LowPass...`), 11 are
+additions. The last 10 were planted on 30 December, because the suite of the day
+before let such mistakes through. A 19th on the list, the largest momentary loudness read on the 100 ms
 grid, belongs to a figure that this step does not have.
 
 | Fault | Place | Caught by |
 |---|---|---|
 | `HighPassLeftOut` | k_weighting | fitted_filters_have_the_response_at_48_khz, fitted_filters_above_their_band, bilinear_filters_are_the_published_formulas, scaled_filters_have_the_gain_of_the_table, the_result_names_its_filters |
-| `HighPassLeftOut` | the meter | range_through_the_meter, sines_read_their_level, channels_add_as_powers, surround_channels_have_their_weights, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, ultrasound_is_left_out, higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal |
+| `HighPassLeftOut` | the meter | range_through_the_meter, every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, sines_read_their_level, channels_add_as_powers, surround_channels_have_their_weights, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, ultrasound_is_left_out, higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
 | `BilinearWhereFittedIsClaimed` | k_weighting | fitted_filters_have_the_response_at_48_khz, fitted_filters_above_their_band, the_result_names_its_filters |
-| `BilinearWhereFittedIsClaimed` | the meter | range_through_the_meter, sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, ultrasound_is_left_out, higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal |
+| `BilinearWhereFittedIsClaimed` | the meter | range_through_the_meter, every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, ultrasound_is_left_out, higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass |
 | `ThirdSectionLeftOutAt8KHz` | k_weighting | fitted_filters_have_the_response_at_48_khz, fitted_filters_above_their_band |
-| `ThirdSectionLeftOutAt8KHz` | the meter | range_through_the_meter, sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference |
+| `ThirdSectionLeftOutAt8KHz` | the meter | range_through_the_meter, every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference |
 | `StandInNotNamed` | the meter | the_result_names_its_filters |
-| `MemoryLostBetweenCalls` | the meter | any_split_gives_the_same_bits, what_cannot_be_measured_is_refused |
+| `MemoryLostBetweenCalls` | the meter | every_way_in_gives_the_same_bits, any_split_gives_the_same_bits, what_cannot_be_measured_is_refused |
 | `LowPassLeftOutAt96KHz` | low_pass_24_khz | the_low_pass_is_table_6 |
-| `LowPassLeftOutAt96KHz` | the meter | ultrasound_is_left_out, the_low_pass_does_not_move_the_signal |
-| `LowPassDelayNotCompensated` | the meter | the_low_pass_does_not_move_the_signal |
-| `LowPassTailNotFlushed` | the meter | higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal |
+| `LowPassLeftOutAt96KHz` | the meter | every_way_in_gives_the_same_bits, ultrasound_is_left_out, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
+| `LowPassDelayNotCompensated` | the meter | every_way_in_gives_the_same_bits, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
+| `LowPassTailNotFlushed` | the meter | higher_rates_read_as_48_khz, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
 | `LowPassOf96KHzAt192KHz` | low_pass_24_khz | the_low_pass_is_table_6 |
-| `LowPassOf96KHzAt192KHz` | the meter | ultrasound_is_left_out, the_low_pass_does_not_move_the_signal |
-| `SurroundWeightOne` | the meter | surround_channels_have_their_weights |
-| `LfeCounted` | the meter | surround_channels_have_their_weights |
+| `LowPassOf96KHzAt192KHz` | the meter | ultrasound_is_left_out, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
+| `LowPassLeftOutOver384KHz` | low_pass_24_khz | the_low_pass_is_table_6 |
+| `LowPassLeftOutOver384KHz` | the meter | ultrasound_is_left_out_over_384_khz |
+| `LowPassCutTo2048Taps` | low_pass_24_khz | the_low_pass_is_table_6 |
+| `LowPassCutTo2048Taps` | the meter | ultrasound_is_left_out_over_384_khz |
+| `LowPassOnTheFirstChannelOnly` | the meter | every_way_in_gives_the_same_bits, every_channel_passes_the_low_pass |
+| `SecondChannelReadsTheFirstOver48KHz` | the meter | every_way_in_gives_the_same_bits, every_channel_passes_the_low_pass |
+| `SurroundWeightOne` | the meter | every_way_in_gives_the_same_bits, surround_channels_have_their_weights |
+| `LfeCounted` | the meter | every_way_in_gives_the_same_bits, surround_channels_have_their_weights |
 | `BackPairOf71AsSurrounds` | positions_from_mask | positions_and_weights, surround_channels_have_their_weights |
-| `MonoCountedTwice` | the meter | channels_add_as_powers, blocks_keep_their_place_at_every_rate, ultrasound_is_left_out, the_low_pass_does_not_move_the_signal |
-| `ChannelsAddedBeforeTheFilter` | the meter | channels_add_as_powers, surround_channels_have_their_weights, levels_in_steps_agree_with_the_reference |
-| `HopOf200Ms` | the meter | sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, gain_order_and_time_change_nothing_else, the_low_pass_does_not_move_the_signal |
-| `PartialLastBlockCounted` | the meter | levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals |
+| `MonoCountedTwice` | the meter | every_channel_counts, channels_add_as_powers, blocks_keep_their_place_at_every_rate, ultrasound_is_left_out, the_low_pass_does_not_move_the_signal, ultrasound_is_left_out_over_384_khz |
+| `ChannelsAddedBeforeTheFilter` | the meter | every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, channels_add_as_powers, surround_channels_have_their_weights, levels_in_steps_agree_with_the_reference, every_channel_passes_the_low_pass |
+| `ChannelsAfterTheEighthLeftOut` | the meter | every_channel_counts, every_way_in_gives_the_same_bits, every_channel_passes_the_low_pass |
+| `SeparateChannelsReadTheSecond` | the meter | every_way_in_gives_the_same_bits, bad_samples_are_found_in_every_channel |
+| `SeparateLengthsOfTwoCompared` | the meter | bad_samples_are_found_in_every_channel |
+| `SinglePrecisionReadsTheFirst` | the meter | every_way_in_gives_the_same_bits, bad_samples_are_found_in_every_channel |
+| `BadSampleSeenInTwoChannelsOnly` | the meter | bad_samples_are_found_in_every_channel |
+| `HugeWeightTaken` | the meter | weights_have_a_limit |
+| `HopOf200Ms` | the meter | every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, sines_read_their_level, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, gain_order_and_time_change_nothing_else, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass |
+| `PartialLastBlockCounted` | the meter | every_way_in_gives_the_same_bits, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals |
 | `StepsRoundedDown` | the meter | blocks_keep_their_place_at_every_rate |
-| `RunningSumInSinglePrecision` | the meter | levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, gain_order_and_time_change_nothing_else, the_low_pass_does_not_move_the_signal |
-| `ClampedAtFullScale` | the meter | over_full_scale_nothing_is_cut, ultrasound_is_left_out |
-| `OffsetLeftOut` | the meter | range_through_the_meter, sines_read_their_level, channels_add_as_powers, surround_channels_have_their_weights, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, ultrasound_is_left_out, the_low_pass_does_not_move_the_signal |
-| `PartOfARefusedCallTaken` | the meter | what_cannot_be_measured_is_refused |
+| `RunningSumInSinglePrecision` | the meter | every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, gain_order_and_time_change_nothing_else, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
+| `ClampedAtFullScale` | the meter | weights_have_a_limit, over_full_scale_nothing_is_cut, ultrasound_is_left_out |
+| `OffsetLeftOut` | the meter | range_through_the_meter, every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, sines_read_their_level, channels_add_as_powers, surround_channels_have_their_weights, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals, ultrasound_is_left_out, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
+| `PartOfARefusedCallTaken` | the meter | bad_samples_are_found_in_every_channel, what_cannot_be_measured_is_refused |
 | `RelativeGateAt8Lu` | the gates alone | gates_leave_out_a_block_that_lies_on_them |
-| `RelativeGateAt8Lu` | the meter | each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, the_low_pass_does_not_move_the_signal |
+| `RelativeGateAt8Lu` | the meter | every_channel_counts, every_way_in_gives_the_same_bits, weights_have_a_limit, each_gate_decides_where_it_should, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, the_low_pass_does_not_move_the_signal, every_channel_passes_the_low_pass, ultrasound_is_left_out_over_384_khz |
 | `AbsoluteGateLeftOut` | the gates alone | gates_leave_out_a_block_that_lies_on_them |
 | `AbsoluteGateLeftOut` | the meter | each_gate_decides_where_it_should |
 | `BlockOnTheGateKept` | the gates alone | gates_leave_out_a_block_that_lies_on_them |
 | `RangeIndexOneLow` | range_of_powers | range_of_lists_worked_by_hand, range_of_exact_staircases, range_is_that_of_the_matlab_code |
-| `RangeIndexOneLow` | the meter | range_through_the_meter, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
+| `RangeIndexOneLow` | the meter | range_through_the_meter, weights_have_a_limit, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
 | `RangeIndexOneHigh` | range_of_powers | range_of_lists_worked_by_hand, range_keeps_a_value_on_its_gate, range_of_exact_staircases, range_is_that_of_the_matlab_code |
 | `RangeIndexOneHigh` | the meter | range_through_the_meter, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
 | `RangeHalvesToEven` | range_of_powers | range_of_lists_worked_by_hand, range_is_that_of_the_matlab_code |
@@ -224,8 +261,8 @@ grid, belongs to a figure that this step does not have.
 | `RangeInterpolated` | range_of_powers | range_of_lists_worked_by_hand, range_keeps_a_value_on_its_gate, range_of_exact_staircases, range_is_that_of_the_matlab_code |
 | `RangeInterpolated` | the meter | range_through_the_meter, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
 | `RangeValueOnTheGateDropped` | range_of_powers | range_keeps_a_value_on_its_gate |
-| `RangeEverySecond` | the meter | range_through_the_meter, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
-| `RangeAfterAddedSilence` | the meter | range_through_the_meter, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals |
+| `RangeEverySecond` | the meter | range_through_the_meter, weights_have_a_limit, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate |
+| `RangeAfterAddedSilence` | the meter | range_through_the_meter, weights_have_a_limit, levels_in_steps_agree_with_the_reference, blocks_keep_their_place_at_every_rate, short_signals |
 
 **Small changes by hand.** 22 numbers, comparisons and lines of the source were
 changed one at a time, the suite was run, and the source was put back. 17 were
@@ -251,7 +288,8 @@ caught by a check with a known answer. The others:
 ## What was not done
 
 - No real x86-64 processor: Rosetta stands in for it. No Linux.
-- No comparison with an outside program.
+- The comparison with an outside program is not here but in
+  `RESULTS_AGAINST_FFMPEG_2026-12-29.md`.
 - No timing of any kind.
 - Momentary and short-term loudness, their largest values, and so cases 9 to 14
   of Tech 3341, come in the next step. Cases 7 and 8 of Tech 3341 and 5 and 6 of
@@ -266,4 +304,4 @@ caught by a check with a known answer. The others:
   (Annex 4) is not built.
 - Blocks are kept as they are. The form with a histogram and fixed memory is not
   there.
-- Nobody else has tried to break this code yet.
+- More than 300 channels were not fed.
