@@ -20,11 +20,12 @@ fn the_plain_form_passes_with_nothing_wrong() {
 
 /// Runs the suite on every wrong version. It must fail each time, by a check that knows the
 /// right answer: one that only knows that bits have changed does not count. The output names
-/// the first check that caught each fault.
+/// the first check that caught each fault. Without optimisation this takes the faults that the
+/// design lists, which stand first, and with it all of them.
 #[test]
 fn every_fault_is_caught() {
     let mut missed = Vec::new();
-    for fault in Fault::ALL {
+    for &fault in suite::some(&Fault::ALL, 15) {
         let subject = model(Some(fault));
         let caught = suite()
             .into_iter()

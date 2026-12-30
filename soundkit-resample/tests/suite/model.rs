@@ -418,7 +418,7 @@ fn filters(job: &Job, fault: Option<Fault>) -> Result<Vec<Plain>, ResampleError>
     let through_the_curve = {
         let mut rows = up;
         let mut rest = down;
-        while rest >= 2 * rows && !rest.is_multiple_of(2) || rest / 2 >= rows {
+        while rest / 2 >= rows {
             if rest.is_multiple_of(2) {
                 rest /= 2;
             } else {
