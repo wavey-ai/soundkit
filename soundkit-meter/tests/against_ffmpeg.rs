@@ -19,7 +19,8 @@
 //!   `ametadata` prints;
 //! - **best settings**: the best that the two searches in this file found. They
 //!   are [`TO_48_KHZ`] in front of `ebur128=metadata=1` for loudness, and
-//!   [`FINE`] in front of `astats` for true peak;
+//!   [`FINE`] in front of `astats` for true peak, with 512 taps. For the rows that are
+//!   hard there is one more, with [`LONG`] taps: see there;
 //! - **its values, gated here**: the momentary and the short-term loudness that
 //!   `ebur128=metadata=1` prints every 100 ms at the best settings, with the
 //!   gates and the percentiles done in this file. That is no setting. It shows
@@ -52,6 +53,10 @@ const EBUR128: &str = "ebur128=metadata=1,ametadata=mode=print:file=-";
 const POINTS: u32 = 256;
 const FINE: &str = "filter_size=512:kaiser_beta=12";
 const ASTATS: &str = "astats=measure_perchannel=none:measure_overall=Peak_level";
+/// A longer filter, for the rows that are hard. It gives no reading of a file that is shorter
+/// than half of it, so silence is put around. There is no longest filter: `filter_size` goes
+/// up to 2^31 - 1, and content near half the rate mostly reads nearer the longer it is.
+const LONG: u32 = 4_096;
 
 /// The rates that this crate has filters of its own for.
 const STORED: [u32; 15] = [
@@ -1062,13 +1067,36 @@ fn our_peak(samples: &[f64], rate: u32, profile: Profile) -> TruePeak {
     true_peak_f64(samples, 1, rate, profile).unwrap()
 }
 
+/// The best reading that a filter of this many taps can give, with silence around the file.
+fn with_a_filter_of(taps: u32, signal: &Signal, rate: u32) -> Option<f64> {
+    let silence = taps / 2 + 500;
+    let filters = format!(
+        "adelay={silence}S:all=1,apad=pad_len={silence},\
+         aresample={}:filter_size={taps}:kaiser_beta=12,{ASTATS}",
+        rate * POINTS
+    );
+    let read = run(signal, &filters);
+    assert!(read.accepted, "{}", read.log);
+    read.stats_peak()
+}
+
 /// The worst errors of the true peak, in dB: ours with both profiles and on the grid
 /// alone, the summary, the metadata, and the best settings.
 fn peaks(title: &str, rates: &[u32], signals: impl Fn(u32) -> Vec<Known>) {
+    rows_of_peaks(title, rates, signals, false);
+}
+
+/// The same for signals that are chosen against this crate, with a filter of [`LONG`] taps
+/// for ffmpeg as well.
+fn hard_peaks(title: &str, signals: impl Fn(u32) -> Vec<Known>) {
+    rows_of_peaks(title, &TWO, signals, true);
+}
+
+fn rows_of_peaks(title: &str, rates: &[u32], signals: impl Fn(u32) -> Vec<Known>, is_hard: bool) {
     let mut rows = Vec::new();
     for &rate in rates {
         let [mut wide, mut standard, mut grid] = [Worst::default(); 3];
-        let [mut defaults, mut decimals, mut best] = [Worst::default(); 3];
+        let [mut defaults, mut decimals, mut best, mut long] = [Worst::default(); 4];
         let mut stated = 0;
         let signals = signals(rate);
         for signal in &signals {
@@ -1114,17 +1142,23 @@ fn peaks(title: &str, rates: &[u32], signals: impl Fn(u32) -> Vec<Known>) {
             let read = run(&Signal::held(rate, 1, samples), &fine(rate, POINTS));
             assert!(read.accepted, "{}", read.log);
             best.add(read.stats_peak(), signal.peak_db);
+            if is_hard {
+                let read = with_a_filter_of(LONG, &Signal::held(rate, 1, samples), rate);
+                long.add(read, signal.peak_db);
+            }
         }
         let mut row = vec![thousands(rate), format!("{}, {stated}", signals.len())];
         row.extend([wide, standard, grid, defaults, decimals, best].map(|w| w.to_string()));
-        row.push(
-            [defaults, best]
-                .map(|other| verdict(wide, other))
-                .join(" / "),
-        );
+        let mut others = vec![defaults, best];
+        if is_hard {
+            row.push(long.to_string());
+            others.push(long);
+        }
+        let verdicts = others.into_iter().map(|other| verdict(wide, other));
+        row.push(verdicts.collect::<Vec<_>>().join(" / "));
         rows.push(row);
     }
-    let head = [
+    let mut head = vec![
         "Rate, Hz",
         "Signals, and how many `Wide` calls in band",
         "soundkit, `Wide`",
@@ -1133,8 +1167,13 @@ fn peaks(title: &str, rates: &[u32], signals: impl Fn(u32) -> Vec<Known>) {
         "ffmpeg, defaults",
         "ffmpeg, 3 decimals",
         "ffmpeg, best settings",
-        "soundkit against defaults / best settings",
     ];
+    if is_hard {
+        head.push("ffmpeg, 4,096 taps and silence around");
+        head.push("soundkit against defaults / best settings / 4,096 taps");
+    } else {
+        head.push("soundkit against defaults / best settings");
+    }
     table(&format!("{title}, worst error in dB"), &head, &rows);
 }
 
@@ -1225,24 +1264,23 @@ const TWO: [u32; 2] = [48_000, 96_000];
 
 /// Crests that lie half way between two of the places that the search asks for, 1/512
 /// of a sample apart, or half way between the 256 points of the best settings.
+fn half_way(_: u32) -> Vec<Known> {
+    let tones = [(1, 8), (1, 4), (1, 3), (2, 5), (9, 20), (12, 25)];
+    let crests = [1.0 / 1_024.0, 0.125 + 1.0 / 1_024.0, 1.0 / 512.0];
+    let tone = |(p, q)| crests.map(|crest| sine(p, q, 800.0 + crest));
+    known(tones.into_iter().flat_map(tone).collect())
+}
+
 #[test]
 #[ignore = "starts ffmpeg"]
 fn true_peak_half_way_between_the_places_of_the_search() {
-    let tones = [(1, 8), (1, 4), (1, 3), (2, 5), (9, 20), (12, 25)];
-    let crests = [1.0 / 1_024.0, 0.125 + 1.0 / 1_024.0, 1.0 / 512.0];
-    let signals = |_| {
-        let tone = |(p, q)| crests.map(|crest| sine(p, q, 800.0 + crest));
-        known(tones.into_iter().flat_map(tone).collect())
-    };
     let title = "Tones with crests half way between the places of the search";
-    peaks(title, &TWO, signals);
+    hard_peaks(title, half_way);
 }
 
 /// Rows in which the highest point of a grid is not next to the peak, and in which each
 /// impulse is a little higher than all before.
-#[test]
-#[ignore = "starts ffmpeg"]
-fn true_peak_of_rows_of_impulses() {
+fn rows_of_impulses(_: u32) -> Vec<Known> {
     let rising: Vec<(f64, f64)> = (0..100)
         .map(|i| {
             let late = 0.125 * f64::from(i % 2);
@@ -1250,40 +1288,84 @@ fn true_peak_of_rows_of_impulses() {
         })
         .collect();
     let three = [(200.5, 0.9), (800.0, 0.993), (1_400.125, 1.0)];
-    let signals = |_| {
-        let rows = [0.4535, 0.48].into_iter().flat_map(|edge| {
-            [
-                train("100 impulses", edge, &rising, 1_800),
-                train("three impulses", edge, &three, 1_600),
-            ]
-        });
-        known(rows.collect())
-    };
-    peaks("Rows of impulses", &TWO, signals);
+    let rows = [0.4535, 0.48].into_iter().flat_map(|edge| {
+        [
+            train("100 impulses", edge, &rising, 1_800),
+            train("three impulses", edge, &three, 1_600),
+        ]
+    });
+    known(rows.collect())
+}
+
+#[test]
+#[ignore = "starts ffmpeg"]
+fn true_peak_of_rows_of_impulses() {
+    hard_peaks("Rows of impulses", rows_of_impulses);
+}
+
+/// The right answers of these are not those of the formulas. The end of a burst up to half
+/// the rate is not nothing when it is cut, and the fades of a tone go over half the rate.
+fn by_the_samples(mut signals: Vec<Known>) -> Vec<Known> {
+    for signal in &mut signals {
+        signal.peak_db = 20.0 * truth::peak_of_the_curve(&signal.samples).log10();
+    }
+    signals
 }
 
 /// Bursts and tones above the flat band of [`Profile::Wide`]. Here this crate states no
 /// error, and reads what its first filter leaves.
+fn bursts_above(_: u32) -> Vec<Known> {
+    let bands = [(0.47, 0.4999), (0.49, 0.4999), (0.495, 0.4999)];
+    let burst = |(low, high)| CRESTS.map(|at| burst(low, high, 1_000.0 + at, 1.0, 2_000));
+    by_the_samples(known(bands.into_iter().flat_map(burst).collect()))
+}
+
+fn tones_above(_: u32) -> Vec<Known> {
+    let tones = [(493, 1_000), (62, 125), (499, 1_000)];
+    by_the_samples(known(at_every_crest(&tones)))
+}
+
 #[test]
 #[ignore = "starts ffmpeg"]
 fn true_peak_of_bursts_above_the_flat_band() {
-    let signals = |_| {
-        let bands = [(0.47, 0.4999), (0.49, 0.4999), (0.495, 0.4999)];
-        let burst = |(low, high)| CRESTS.map(|at| burst(low, high, 1_000.0 + at, 1.0, 2_000));
-        known(bands.into_iter().flat_map(burst).collect())
-    };
-    peaks(
-        "Bursts from 0.47, 0.49 and 0.495 to 0.4999 of the rate",
-        &TWO,
-        signals,
-    );
+    let title = "Bursts from 0.47, 0.49 and 0.495 to 0.4999 of the rate";
+    hard_peaks(title, bursts_above);
 }
 
 #[test]
 #[ignore = "starts ffmpeg"]
 fn true_peak_of_tones_above_the_flat_band() {
-    let signals = |_| known(at_every_crest(&[(493, 1_000), (62, 125), (499, 1_000)]));
-    peaks("Tones at 0.493, 0.496 and 0.499 of the rate", &TWO, signals);
+    hard_peaks("Tones at 0.493, 0.496 and 0.499 of the rate", tones_above);
+}
+
+/// Every right answer in the tables of true peak is the largest size of the curve through
+/// the samples that both programs are given. A formula stands for a signal without an end,
+/// or one that fades over half the rate, and that is another curve.
+#[test]
+fn the_right_peaks_are_those_of_the_samples() {
+    let mut worst = 0.0f64;
+    for signals in [
+        tones_that_are_heard,
+        tones_of_the_band,
+        sounds_of_the_band,
+        half_way,
+        rows_of_impulses,
+        bursts_above,
+        tones_above,
+    ] {
+        for signal in &signals(44_100) {
+            // Without optimisation the short ones only.
+            if cfg!(debug_assertions) && signal.samples.len() > 700 {
+                continue;
+            }
+            let right = 20.0 * truth::peak_of_the_curve(&signal.samples).log10();
+            let gap = signal.peak_db - right;
+            let name = &signal.name;
+            assert!(gap.abs() < 0.0002, "{name}: {gap:+.5} dB from the curve");
+            worst = worst.max(gap.abs());
+        }
+    }
+    println!("within {worst:.6} dB of the curve through the samples");
 }
 
 /// Samples as they come, with silence of 1,000 frames around them. The right answer is
@@ -1301,48 +1383,50 @@ fn through_the_samples(name: &str, samples: &[f64]) -> Known {
 
 /// What a clipper leaves, and the pattern whose curve has no upper end: up and down in
 /// turn, turned round once.
+fn clipped(_: u32) -> Vec<Known> {
+    let noise = |seed: u64| {
+        let samples: Vec<f64> = (0..400)
+            .map(|n| (3.0 * rng::uniform(80 + seed, 0, n) - 1.5).clamp(-1.0, 1.0))
+            .collect();
+        through_the_samples("clipped noise", &samples)
+    };
+    (0..12).map(noise).collect()
+}
+
+fn patterns(_: u32) -> Vec<Known> {
+    let pattern = |frames: usize| {
+        let turned = |n: usize| (n + usize::from(n >= frames / 2)).is_multiple_of(2);
+        let sign = |n: usize| if turned(n) { 1.0 } else { -1.0 };
+        let samples: Vec<f64> = (0..frames).map(sign).collect();
+        through_the_samples("up and down", &samples)
+    };
+    [16, 64, 256, 1_024].map(pattern).into()
+}
+
+fn squares(_: u32) -> Vec<Known> {
+    let square = |half: usize| {
+        let sign = |n: usize| {
+            if (n / half).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            }
+        };
+        let samples: Vec<f64> = (0..960).map(sign).collect();
+        through_the_samples("a square wave", &samples)
+    };
+    [3, 5, 24, 120].map(square).into()
+}
+
 #[test]
 #[ignore = "starts ffmpeg"]
 fn true_peak_of_clipped_noise_and_of_full_scale_patterns() {
-    let clipped = |_| {
-        let noise = |seed: u64| {
-            let samples: Vec<f64> = (0..400)
-                .map(|n| (3.0 * rng::uniform(80 + seed, 0, n) - 1.5).clamp(-1.0, 1.0))
-                .collect();
-            through_the_samples("clipped noise", &samples)
-        };
-        (0..12).map(noise).collect()
-    };
-    peaks("White noise, a third of it clipped", &TWO, clipped);
-    let patterns = |_| {
-        let pattern = |frames: usize| {
-            let turned = |n: usize| (n + usize::from(n >= frames / 2)).is_multiple_of(2);
-            let sign = |n: usize| if turned(n) { 1.0 } else { -1.0 };
-            let samples: Vec<f64> = (0..frames).map(sign).collect();
-            through_the_samples("up and down", &samples)
-        };
-        [16, 64, 256, 1_024].map(pattern).into()
-    };
-    peaks(
+    hard_peaks("White noise, a third of it clipped", clipped);
+    hard_peaks(
         "Full scale up and down in turn, turned round once",
-        &TWO,
         patterns,
     );
-    let steps = |_| {
-        let square = |half: usize| {
-            let sign = |n: usize| {
-                if (n / half).is_multiple_of(2) {
-                    1.0
-                } else {
-                    -1.0
-                }
-            };
-            let samples: Vec<f64> = (0..960).map(sign).collect();
-            through_the_samples("a square wave", &samples)
-        };
-        [3, 5, 24, 120].map(square).into()
-    };
-    peaks("Square waves of full scale", &TWO, steps);
+    hard_peaks("Square waves of full scale", squares);
 }
 
 /// EBU Tech 3341, cases 15 to 23, by the tolerance of the document.
@@ -1444,7 +1528,12 @@ fn true_peak_of_short_files_and_at_their_ends() {
             name.to_owned(),
             show(&[right], 4),
             show(&[ours], 4),
-            if peak.in_band == Some(true) { "yes" } else { "no" }.to_owned(),
+            if peak.in_band == Some(true) {
+                "yes"
+            } else {
+                "no"
+            }
+            .to_owned(),
             show(&read[..1], 1),
             show(&read[1..2], 4),
             show(&read[2..], 4),
@@ -1703,4 +1792,38 @@ fn the_search_for_the_best_settings_for_true_peak() {
         "Worst error, dB",
     ];
     table("Seven signals up to 0.49 of the rate, 48 kHz", &head, &rows);
+
+    // A longer filter needs silence around the signal, and content up to half the rate shows
+    // what it is good for. This crate stands beside it.
+    let hard = [bursts_above, tones_above, clipped, patterns, squares];
+    let mut hard: Vec<Known> = hard.map(|make| make(48_000).swap_remove(3)).into();
+    let mut head = vec!["Taps".to_owned(), "the seven above".to_owned()];
+    head.extend(hard.iter().map(|signal| signal.name.clone()));
+    let mut families = vec![signals];
+    families.extend(hard.drain(..).map(|signal| vec![signal]));
+    let row = |name: String, read: &dyn Fn(&Known) -> Option<f64>| {
+        let mut row = vec![name];
+        for family in &families {
+            let mut worst = Worst::default();
+            for signal in family {
+                worst.add(read(signal), signal.peak_db);
+            }
+            row.push(worst.to_string());
+        }
+        row
+    };
+    let mut rows = Vec::new();
+    for taps in [128, 512, 1_024, 4_096, 16_384] {
+        rows.push(row(thousands(taps), &|signal| {
+            with_a_filter_of(taps, &Signal::held(48_000, 1, &signal.samples), 48_000)
+        }));
+    }
+    for profile in [Profile::Standard, Profile::Wide] {
+        rows.push(row(format!("soundkit, `{profile:?}`"), &|signal| {
+            our_peak(&signal.samples, 48_000, profile).dbtp()
+        }));
+    }
+    let head: Vec<&str> = head.iter().map(String::as_str).collect();
+    let title = "The same by the length of the filter, 256 values a sample, silence around";
+    table(title, &head, &rows);
 }
