@@ -41,7 +41,7 @@ impl Curve {
             // and the curve is zero outside of what is stored.
             let mut row = [0.0; WINDOW];
             for (n, tap) in row.iter_mut().enumerate() {
-                let at = (middle + (n + 1) * PLACES + 1).checked_sub(middle + place);
+                let at = ((n + 1) * PLACES + 1).checked_sub(place);
                 *tap = at.and_then(|at| stored.get(at)).map_or(0.0, |&tap| tap);
             }
             scale_to_one(&mut row);
@@ -75,8 +75,9 @@ impl Curve {
         &self.taps
     }
 
-    /// The stored places as one row of taps with the sum 1, 512 for each sample. What
-    /// the cubic between them changes is under -190 dB up to one turn a sample.
+    /// The stored places as one row of taps with the sum 1, 512 for each sample. The
+    /// cubic between them is not in it. By its error term, `3 / 128 (2 pi f / 512)^4`, it
+    /// changes the gain by -209 dB at half a turn a sample and by -185 dB at one.
     pub(crate) fn prototype(&self) -> Vec<f64> {
         // Places -16 + 1/512 up to 16 - 1/512: the two ends are zero.
         (1..WINDOW * PLACES)

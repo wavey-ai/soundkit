@@ -67,8 +67,8 @@ impl Quality {
     }
 
     /// The length of a filter that is flat to `PASS` and closed at half of the lower
-    /// rate, in samples of the lower rate. Two fewer still hold at every ratio tried;
-    /// these are whole rows of the dot product.
+    /// rate, in samples of the lower rate. Both are whole rows of the dot product, and
+    /// hold 3 dB at every ratio that the tests try.
     pub(crate) fn span(self) -> u64 {
         match self {
             Self::Strict150 | Self::HalfBand150 => 224,
