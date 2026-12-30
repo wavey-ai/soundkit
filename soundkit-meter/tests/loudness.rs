@@ -19,7 +19,7 @@ use soundkit_dsp::rng::uniform;
 use soundkit_dsp::signal::{ebu_3341, sine, Quantity};
 use soundkit_meter::{
     k_reference_gain, k_top_error_db, k_weighting, KDesign, LoudnessConfig, LoudnessMeter,
-    MeterError, Profile,
+    MeterError, Profile, Range, Store,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -215,7 +215,7 @@ static ALLOCATOR: Counting = Counting;
 /// Ten hours at 8 kHz, made minute by minute and never stored whole: noise whose
 /// level jumps over 70 dB about every 3.3 s, off the 100 ms grid, against the
 /// reference; and the memory of the meter, which grows by 160 bytes a second and
-/// by nothing else.
+/// by nothing else. Beside it runs one with bins, whose memory stops growing.
 #[test]
 fn ten_hours() {
     const MINUTE: usize = 60 * 8_000;
@@ -223,6 +223,10 @@ fn ten_hours() {
     let config = LoudnessConfig::mono(8_000);
     let mut meter = LoudnessMeter::new(&config).unwrap();
     let mut model = Model::new(&config, Rules::right()).unwrap();
+    let mut with_bins = config.clone();
+    with_bins.store = Store::Histogram;
+    let mut with_bins = LoudnessMeter::new(&with_bins).unwrap();
+    let mut bytes_with_bins = Vec::new();
     let levels: Vec<f64> = (0..minutes as u64 * 19)
         .map(|k| size(-70.0 * uniform(11, 0, k)))
         .collect();
@@ -241,6 +245,9 @@ fn ten_hours() {
         } else {
             assert_eq!(grown, 160 * 60, "bytes in minute {minute}");
         }
+        let before = HELD.get();
+        with_bins.push_interleaved_f64(&signal).unwrap();
+        bytes_with_bins.push(HELD.get() - before);
         model.push(&signal).unwrap();
     }
     assert!(first < 50_000, "{first} bytes in the first minute");
@@ -254,6 +261,20 @@ fn ten_hours() {
         found.integrated.unwrap(),
         found.range.unwrap().lu
     );
+    let binned = with_bins.finish();
+    let gap = |a: Option<f64>, b: Option<f64>| (a.unwrap() - b.unwrap()).abs();
+    let integrated = gap(binned.integrated_lufs, found.integrated);
+    let range = |of: fn(Range) -> f64| gap(binned.range.map(of), found.range.map(of));
+    let ends = f64::max(range(|r| r.low_lufs), range(|r| r.high_lufs));
+    assert!(integrated < 1e-3 && ends < 1.07e-3, "{integrated}, {ends}");
+    let all: i64 = bytes_with_bins.iter().sum();
+    println!(
+        "with bins: {integrated:.1e} LU off, the ends of the range {ends:.1e}; {all} bytes in all"
+    );
+    if FULL {
+        assert!(bytes_with_bins[60..].iter().all(|grown| *grown == 0));
+        assert!(all < 3_600_000, "{all} bytes");
+    }
 }
 
 /// The errors that a configuration alone can bring about, and the one call for a

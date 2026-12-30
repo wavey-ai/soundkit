@@ -57,10 +57,15 @@ pub(crate) fn range_of(short_term: impl Iterator<Item = f64>) -> Option<Range> {
     })
 }
 
-/// The percentile of sorted values by the index rule above. Counted from 0 the
-/// index is `(n - 1) p / 100` with halves up, in whole numbers.
+/// The percentile of sorted values by the index rule above.
 fn percentile(sorted: &[f64], percent: u64) -> Option<f64> {
-    let last = (sorted.len() as u64).checked_sub(1)?;
-    let index = (2 * last * percent + 100) / 200;
+    let index = percentile_place(sorted.len() as u64, percent)?;
     sorted.get(index as usize).copied()
+}
+
+/// The index of a percentile of `count` sorted values, `None` when there are none.
+/// Counted from 0 it is `(count - 1) p / 100` with halves up, in whole numbers.
+pub(crate) fn percentile_place(count: u64, percent: u64) -> Option<u64> {
+    let last = count.checked_sub(1)?;
+    Some((2 * last * percent + 100) / 200)
 }

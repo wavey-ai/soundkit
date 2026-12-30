@@ -1,8 +1,9 @@
-//! Integrated loudness, and the meter that also reads loudness range.
+//! Integrated, momentary and short-term loudness, and the meter that also reads
+//! loudness range.
 //!
 //! Read for this file: ITU-R BS.1770-6 (December 2026), Annex 1 and its
-//! Attachment 2; EBU Tech 3341, version 4 (November 2023), sections 2.2, 2.3
-//! and 2.10.
+//! Attachment 2; EBU Tech 3341, version 4 (November 2023), sections 2.2, 2.3,
+//! 2.6, 2.9 and 2.10.
 //!
 //! # Method
 //!
@@ -17,6 +18,13 @@
 //! whole numbers. So at a rate where 100 ms is not a whole number of frames the
 //! blocks stay in their places over any length.
 //!
+//! **Momentary** loudness is that of the last 400 ms, **short-term** loudness that
+//! of the last 3 s, both without a gate. Their maxima are those over the windows that
+//! end at **any** frame, not only at every 100 ms: a grid of 100 ms reads 0.58 LU
+//! too little of a burst of 400 ms that starts half way between two of its points.
+//! The series that [`LoudnessMeter::take_series`] gives has a value for every 100 ms.
+//! No maximum is lower than a value there.
+//!
 //! What stands at the end of the signal and does not fill a block is not
 //! measured, as both documents ask. Tech 3342 adds in a remark that a file
 //! "should be followed by at least 1.5 s of silence" before its loudness range
@@ -25,9 +33,11 @@
 //! 0.6 LU.
 
 use crate::error::{MeterError, LARGEST_SAMPLE};
+use crate::histogram::Bins;
 use crate::k_weighting::{k_error_db, k_weighting, low_pass_24_khz, KDesign};
 use crate::position::{Position, LARGEST_WEIGHT};
 use crate::range::{range_of, Range};
+use crate::sliding::Sliding;
 use soundkit_dsp::det;
 use soundkit_dsp::iir::Sections;
 use soundkit_dsp::kernel::dot;
@@ -54,6 +64,17 @@ pub enum Store {
     /// Every value as it is: 160 bytes for each second of the signal.
     #[default]
     Exact,
+    /// How many values fell into each of many bins, and their sum. This is for
+    /// signals without an end: it takes 128 KiB for each 3 LU that the signal
+    /// reaches over -70 LUFS and never more, 3.4 MiB up to +11 LUFS. That is less
+    /// than [`Store::Exact`] takes from about six hours on.
+    ///
+    /// The bins are at most 0.00106 LU wide. Integrated loudness is still the mean of
+    /// the powers themselves; only blocks that lie within a bin of the relative gate
+    /// can fall on its other side. The two ends of loudness range are right within
+    /// the width of a bin. Momentary and short-term loudness and their maxima are
+    /// the same as with `Exact`.
+    Histogram,
 }
 
 /// What a [`LoudnessMeter`] is made for.
@@ -125,8 +146,15 @@ pub struct Loudness {
     pub blocks_over_absolute: u64,
     /// How many of those are over the relative gate too.
     pub blocks_over_relative: u64,
+    /// The largest momentary loudness: of any 400 ms, wherever they start. It has no
+    /// gate. `None` under 400 ms and for silence.
+    pub max_momentary_lufs: Option<f64>,
+    /// The largest short-term loudness: of any 3 s. `None` under 3 s and for silence.
+    pub max_short_term_lufs: Option<f64>,
     /// Loudness range. `None` under 3 s, or when nothing is over its gates.
     pub range: Option<Range>,
+    /// How the blocks were kept.
+    pub store: Store,
     /// The K-weighting filters that were used.
     pub k_design: KDesign,
     /// What was done with sound over 24 kHz. `None` up to a rate of 48 kHz,
@@ -140,14 +168,51 @@ pub struct Loudness {
     pub version: &'static str,
 }
 
+/// Momentary and short-term loudness every 100 ms, with nothing left out: a value
+/// that the signal does not have, because it is too short or silent there, is
+/// `None`.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Series {
+    /// The number of the first value. Value number `k` belongs to the 400 ms or 3 s
+    /// that **end** `(k + 1) / 10` seconds into the signal.
+    pub first_index: u64,
+    /// The momentary loudness in LUFS, the first at `first_index`.
+    pub momentary_lufs: Vec<Option<f64>>,
+    /// The short-term loudness in LUFS at the same times.
+    pub short_term_lufs: Vec<Option<f64>>,
+}
+
 /// Measures the loudness and the loudness range of a signal that comes in
 /// pieces. Any split into pieces gives the same bits.
 ///
-/// The memory is that of the filters and 160 bytes for each second.
+/// The memory is that of the filters, 8 bytes for each frame of 3.4 s, which is
+/// 1.3 MB at 48 kHz, and what [`Store`] says.
+///
+/// ```
+/// use soundkit_meter::{LoudnessConfig, LoudnessMeter};
+///
+/// let mut meter = LoudnessMeter::new(&LoudnessConfig::mono(48_000))?;
+/// // One second of a square wave of 1 kHz.
+/// for _ in 0..1_000 {
+///     let mut wave = [0.1f32; 48];
+///     wave[24..].fill(-0.1);
+///     meter.push_interleaved_f32(&wave)?;
+/// }
+/// assert!(meter.momentary().is_some());
+/// assert!(meter.short_term().is_none(), "there are no 3 s yet");
+/// let series = meter.take_series();
+/// assert_eq!(series.momentary_lufs.len(), 10);
+/// // The first 400 ms are full after the fourth step.
+/// assert!(series.momentary_lufs[2].is_none() && series.momentary_lufs[3].is_some());
+/// # Ok::<(), soundkit_meter::MeterError>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct LoudnessMeter {
     front: Front,
     kept: Kept,
+    /// The number of the first step that no series has told of yet.
+    untold: u64,
     k_design: KDesign,
     ultrasound: Option<Ultrasound>,
     k_error_db: f64,
@@ -156,10 +221,61 @@ pub struct LoudnessMeter {
 /// The powers of the blocks, in the order of time.
 #[derive(Clone, Debug, Default)]
 struct Kept {
-    /// Over 400 ms, every 100 ms.
-    blocks: Vec<f64>,
-    /// Over 3 s, every 100 ms.
-    short_term: Vec<f64>,
+    /// Over 400 ms, every 100 ms. With bins only the last minute.
+    blocks: VecDeque<f64>,
+    /// Over 3 s, every 100 ms. With bins only the last minute.
+    short_term: VecDeque<f64>,
+    /// How many blocks of 400 ms there were.
+    count: u64,
+    bins: Option<Binned>,
+}
+
+/// The powers of all blocks over the absolute gate, each kind by its own rule.
+#[derive(Clone, Debug, Default)]
+struct Binned {
+    blocks: Bins,
+    short_term: Bins,
+}
+
+impl Binned {
+    fn add_block(&mut self, power: f64) {
+        if power > ABSOLUTE_GATE {
+            self.blocks.add(power);
+        }
+    }
+
+    fn add_short_term(&mut self, power: f64) {
+        if power >= ABSOLUTE_GATE {
+            self.short_term.add(power);
+        }
+    }
+}
+
+impl Kept {
+    fn add_block(&mut self, power: f64) {
+        self.count += 1;
+        if let Some(bins) = &mut self.bins {
+            bins.add_block(power);
+        }
+        Self::keep(&mut self.blocks, power, self.bins.is_some());
+    }
+
+    fn add_short_term(&mut self, power: f64) {
+        if let Some(bins) = &mut self.bins {
+            bins.add_short_term(power);
+        }
+        Self::keep(&mut self.short_term, power, self.bins.is_some());
+    }
+
+    fn keep(list: &mut VecDeque<f64>, power: f64, is_short: bool) {
+        if is_short && list.len() == MINUTE {
+            list.pop_front();
+        }
+        if list.len() == list.capacity() {
+            list.reserve_exact(MINUTE);
+        }
+        list.push_back(power);
+    }
 }
 
 /// The part of the meter from the samples to the powers.
@@ -181,6 +297,15 @@ struct Front {
     edge: u64,
     /// The weighted sums of squares of the last 30 steps.
     recent: VecDeque<f64>,
+    /// The weighted squares of the piece that is worked on, one for each frame.
+    powers: Vec<f64>,
+    /// The means over the last 400 ms and 3 s, after every frame.
+    momentary: Sliding,
+    short_term: Sliding,
+    /// The largest of the blocks that begin and end with a step. At some rates these
+    /// can be a frame longer or shorter.
+    largest_block: f64,
+    largest_short_term: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -230,13 +355,17 @@ impl Front {
             // pieces.
             let to_edge = (self.edge - self.measured).saturating_add(self.early as u64);
             let count = Ord::min(Ord::min(PIECE, frames - from) as u64, to_edge) as usize;
+            let early = Ord::min(self.early, count);
+            self.powers.clear();
+            self.powers.resize(count - early, 0.0);
             for (index, channel) in self.channels.iter_mut().enumerate() {
                 if channel.weight > 0.0 {
                     let samples = (from..from + count).map(|frame| sample(index, frame));
-                    channel.take(samples, &self.low_pass, self.early);
+                    channel.take(samples, &self.low_pass, early, &mut self.powers);
                 }
             }
-            let early = Ord::min(self.early, count);
+            self.momentary.take(&self.powers);
+            self.short_term.take(&self.powers);
             self.early -= early;
             self.measured += (count - early) as u64;
             self.taken += count as u64;
@@ -250,7 +379,9 @@ impl Front {
     /// Sends the end of the signal through the low-pass. This is the last thing
     /// that is done with a front.
     fn flush(&mut self, kept: &mut Kept) {
+        let taken = self.taken;
         self.take(self.low_pass.len() / 2, |_, _| 0.0, kept);
+        self.taken = taken;
     }
 
     fn end_step(&mut self, kept: &mut Kept) {
@@ -265,37 +396,47 @@ impl Front {
         self.recent.push_back(sum);
         self.steps += 1;
         self.edge = edge(self.steps + 1, self.rate);
-        for (length, list) in [
-            (BLOCK, &mut kept.blocks),
-            (SHORT_TERM, &mut kept.short_term),
-        ] {
-            if self.recent.len() < length {
-                continue;
-            }
-            let mut sum = 0.0;
-            for step in self.recent.range(self.recent.len() - length..) {
-                sum += step;
-            }
-            let first = edge(self.steps - length as u64, self.rate);
-            if list.len() == list.capacity() {
-                list.reserve_exact(MINUTE);
-            }
-            list.push(sum / (self.measured - first) as f64);
+        if let Some(power) = self.mean_of_steps(BLOCK) {
+            self.largest_block = det::larger(self.largest_block, power);
+            kept.add_block(power);
         }
+        if let Some(power) = self.mean_of_steps(SHORT_TERM) {
+            self.largest_short_term = det::larger(self.largest_short_term, power);
+            kept.add_short_term(power);
+        }
+    }
+
+    /// The mean power of the last steps, `None` when there are not as many.
+    fn mean_of_steps(&self, length: usize) -> Option<f64> {
+        let from = self.recent.len().checked_sub(length)?;
+        let mut sum = 0.0;
+        for step in self.recent.range(from..) {
+            sum += step;
+        }
+        let first = edge(self.steps - length as u64, self.rate);
+        Some(sum / (self.measured - first) as f64)
     }
 }
 
 impl Channel {
-    /// Filters samples and adds their squares to the step. The first `early`
-    /// outputs of the low-pass are left out.
-    fn take(&mut self, samples: impl Iterator<Item = f64>, low_pass: &[f64], early: usize) {
+    /// Filters samples and adds their squares to the step, and by the weight of the
+    /// channel to `powers`. The first `early` outputs of the low-pass are left out.
+    fn take(
+        &mut self,
+        samples: impl Iterator<Item = f64>,
+        low_pass: &[f64],
+        early: usize,
+        powers: &mut [f64],
+    ) {
         let past = self.work.len();
         self.work.extend(samples);
         let new = self.work.len() - past;
         let mut squares = |signal: &mut [f64]| {
             self.filters.process(signal);
-            for value in signal {
-                self.sum += *value * *value;
+            for (value, power) in signal.iter().zip(&mut *powers) {
+                let square = *value * *value;
+                self.sum += square;
+                *power += self.weight * square;
             }
         };
         if low_pass.is_empty() {
@@ -306,7 +447,7 @@ impl Channel {
         // The taps are the same from both ends, so they are not turned round.
         // The past is as long as the filter less one, and full of zeros at the
         // start: every output is a sum over all taps.
-        let mut output: Vec<f64> = (Ord::min(early, new)..new)
+        let mut output: Vec<f64> = (early..new)
             .map(|n| dot(low_pass, &self.work[n..n + low_pass.len()]))
             .collect();
         squares(&mut output);
@@ -347,11 +488,16 @@ impl LoudnessMeter {
             filters: Sections::new(&filters),
             sum: 0.0,
         };
+        let window = |steps: usize| Sliding::new(edge(steps as u64, rate) as usize);
         Ok(Self {
             k_design,
             ultrasound,
             k_error_db: k_error_db(&filters, &low_pass, rate),
-            kept: Kept::default(),
+            kept: Kept {
+                bins: (config.store == Store::Histogram).then(Binned::default),
+                ..Kept::default()
+            },
+            untold: 0,
             front: Front {
                 rate,
                 channels: positions.iter().map(channel).collect(),
@@ -362,6 +508,11 @@ impl LoudnessMeter {
                 steps: 0,
                 edge: edge(1, rate),
                 recent: VecDeque::with_capacity(SHORT_TERM),
+                powers: Vec::with_capacity(PIECE),
+                momentary: window(BLOCK),
+                short_term: window(SHORT_TERM),
+                largest_block: 0.0,
+                largest_short_term: 0.0,
             },
         })
     }
@@ -431,32 +582,112 @@ impl LoudnessMeter {
         Ok(())
     }
 
+    /// The momentary loudness in LUFS: of the last 400 ms. `None` before there are as
+    /// many, and for silence.
+    ///
+    /// At rates over 48 kHz the low-pass holds back the last 1.6 ms of what was
+    /// pushed, here and in [`LoudnessMeter::short_term`].
+    pub fn momentary(&self) -> Option<f64> {
+        lufs(self.front.momentary.now())
+    }
+
+    /// The short-term loudness in LUFS: of the last 3 s. `None` before there are as
+    /// many, and for silence.
+    pub fn short_term(&self) -> Option<f64> {
+        lufs(self.front.short_term.now())
+    }
+
+    /// The momentary and the short-term loudness for every 100 ms that have ended
+    /// since the last call. It never gives a value twice.
+    ///
+    /// With [`Store::Histogram`] the meter keeps the last minute only. After a longer
+    /// break the series begins later, and `first_index` tells it.
+    pub fn take_series(&mut self) -> Series {
+        let steps = self.front.steps;
+        let mut first_index = self.untold;
+        if self.kept.bins.is_some() {
+            first_index = Ord::max(first_index, steps.saturating_sub(MINUTE as u64));
+        }
+        self.untold = steps;
+        // The lists have no entry for the first steps, so they are counted from their
+        // ends.
+        let told = |list: &VecDeque<f64>| {
+            (first_index..steps)
+                .map(|step| {
+                    let place = list.len().checked_sub((steps - step) as usize)?;
+                    list.get(place).copied().and_then(lufs)
+                })
+                .collect()
+        };
+        Series {
+            first_index,
+            momentary_lufs: told(&self.kept.blocks),
+            short_term_lufs: told(&self.kept.short_term),
+        }
+    }
+
     /// What [`LoudnessMeter::finish`] would give if the signal ended here. The
     /// meter can go on after it. It looks at every block so far.
     pub fn snapshot(&self) -> Loudness {
         let mut rest = Kept::default();
-        self.front.clone().flush(&mut rest);
-        self.loudness(&rest)
+        if self.front.low_pass.is_empty() {
+            return self.loudness(&self.front, &rest);
+        }
+        let mut front = self.front.clone();
+        front.flush(&mut rest);
+        self.loudness(&front, &rest)
     }
 
     /// The end of the signal, and what it measures.
     pub fn finish(self) -> Loudness {
-        self.snapshot()
+        self.finish_with_series().0
     }
 
-    /// The result over the blocks that are kept and `rest` after them.
-    fn loudness(&self, rest: &Kept) -> Loudness {
-        let blocks = self.kept.blocks.iter().chain(&rest.blocks).copied();
-        let short_term = self.kept.short_term.iter().chain(&rest.short_term);
-        let gated = Gated::of(blocks);
+    /// The end of the signal, what it measures, and the last part of the series. At
+    /// rates over 48 kHz the last 100 ms can come out of the low-pass only here.
+    pub fn finish_with_series(mut self) -> (Loudness, Series) {
+        self.front.flush(&mut self.kept);
+        let loudness = self.loudness(&self.front, &Kept::default());
+        (loudness, self.take_series())
+    }
+
+    /// The result over the blocks that are kept and `rest` after them, with the
+    /// maxima of `front`.
+    fn loudness(&self, front: &Front, rest: &Kept) -> Loudness {
+        let (gated, range) = match &self.kept.bins {
+            Some(bins) => {
+                let mut bins = bins.clone();
+                for power in &rest.blocks {
+                    bins.add_block(*power);
+                }
+                for power in &rest.short_term {
+                    bins.add_short_term(*power);
+                }
+                (Gated::of_bins(&bins.blocks), bins.short_term.range())
+            }
+            None => {
+                let blocks = self.kept.blocks.iter().chain(&rest.blocks);
+                let short_term = self.kept.short_term.iter().chain(&rest.short_term);
+                (Gated::of(blocks.copied()), range_of(short_term.copied()))
+            }
+        };
+        let largest =
+            |sliding: &Sliding, on_steps: f64| lufs(det::larger(sliding.largest(), on_steps));
         Loudness {
             frames: self.front.taken,
             integrated_lufs: lufs(gated.power),
             relative_gate_lufs: lufs(gated.over_absolute_power).map(|lufs| lufs - 10.0),
-            blocks: (self.kept.blocks.len() + rest.blocks.len()) as u64,
+            blocks: self.kept.count + rest.count,
             blocks_over_absolute: gated.over_absolute,
             blocks_over_relative: gated.over_relative,
-            range: range_of(short_term.copied()),
+            max_momentary_lufs: largest(&front.momentary, front.largest_block),
+            max_short_term_lufs: largest(&front.short_term, front.largest_short_term),
+            range,
+            store: if self.kept.bins.is_some() {
+                Store::Histogram
+            } else {
+                Store::Exact
+            },
             k_design: self.k_design,
             ultrasound: self.ultrasound,
             k_error_db: self.k_error_db,
@@ -481,7 +712,7 @@ struct Gated {
 
 impl Gated {
     fn of(blocks: impl Iterator<Item = f64> + Clone) -> Self {
-        let mean_over = |gate: f64| {
+        Self::by(|gate: f64| {
             let (mut count, mut sum) = (0u64, 0.0);
             for power in blocks.clone().filter(|power| *power > gate) {
                 count += 1;
@@ -489,7 +720,16 @@ impl Gated {
             }
             let mean = if count == 0 { 0.0 } else { sum / count as f64 };
             (count, mean)
-        };
+        })
+    }
+
+    /// The bins hold nothing but blocks over -70 LUFS.
+    fn of_bins(bins: &Bins) -> Self {
+        Self::by(|gate: f64| bins.mean_of(|power| power > gate || gate == ABSOLUTE_GATE))
+    }
+
+    /// `mean_over` gives the number of the blocks over a gate and their mean power.
+    fn by(mean_over: impl Fn(f64) -> (u64, f64)) -> Self {
         let (over_absolute, over_absolute_power) = mean_over(ABSOLUTE_GATE);
         let gate = det::larger(ABSOLUTE_GATE, over_absolute_power / 10.0);
         let (over_relative, power) = mean_over(gate);

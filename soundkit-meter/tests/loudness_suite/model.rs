@@ -277,6 +277,9 @@ pub struct Model {
     /// That sum at the end of each step, with its frame.
     marks: Vec<(u64, (f64, f64))>,
     next_mark: u64,
+    /// That sum after every frame, from the one before the first on, for who asks
+    /// for it.
+    pub sums: Option<Vec<(f64, f64)>>,
     /// For the running sum in single precision.
     squares: VecDeque<f32>,
     running: f32,
@@ -292,7 +295,7 @@ fn add((high, low): (f64, f64), x: f64) -> (f64, f64) {
     (total, low - (total - sum))
 }
 
-fn less(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub fn less(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (high, low) = add(add(a, -b.0), -b.1);
     high + low
 }
@@ -352,6 +355,7 @@ impl Model {
             sum: (0.0, 0.0),
             marks: vec![(0, (0.0, 0.0))],
             next_mark: 0,
+            sums: None,
             squares: VecDeque::new(),
             running: 0.0,
             running_blocks: Vec::new(),
@@ -361,7 +365,7 @@ impl Model {
     }
 
     /// The frame nearest to `step / 10` seconds.
-    fn mark(&self, step: u64) -> u64 {
+    pub fn mark(&self, step: u64) -> u64 {
         let tenths = step * u64::from(self.rate);
         if self.rules.steps_rounded_down {
             return step * (u64::from(self.rate) / 10);
@@ -423,6 +427,9 @@ impl Model {
         }
         self.measured += 1;
         self.sum = add(self.sum, square);
+        if let Some(sums) = &mut self.sums {
+            sums.push(self.sum);
+        }
         if self.rules.running_f32 {
             self.running += square as f32;
             self.squares.push_back(square as f32);
@@ -440,6 +447,13 @@ impl Model {
         }
     }
 
+    /// The silence that brings the end of the signal out of the low-pass.
+    pub fn flush(&mut self) {
+        for _ in 0..self.taps.len() / 2 {
+            self.frame(&vec![0.0; self.channels]);
+        }
+    }
+
     /// The mean power over the last `length` steps before each mark.
     fn means(&self, length: usize) -> Vec<f64> {
         self.marks
@@ -454,9 +468,7 @@ impl Model {
             self.rules.low_pass,
             LowPass::NotFlushed | LowPass::NotMovedBack
         ) {
-            for _ in 0..self.taps.len() / 2 {
-                end.frame(&vec![0.0; self.channels]);
-            }
+            end.flush();
         }
         let mut blocks = if self.rules.running_f32 {
             end.running_blocks.clone()

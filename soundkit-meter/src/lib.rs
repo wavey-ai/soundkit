@@ -8,12 +8,14 @@
 #![warn(missing_docs)]
 
 mod error;
+mod histogram;
 pub mod k_weighting;
 pub mod loudness;
 pub mod position;
 pub mod range;
 mod residual;
 mod search;
+mod sliding;
 pub mod true_peak;
 mod true_peak_design;
 
