@@ -3,8 +3,14 @@ name = "soundkit-psycho"
 version = "0.14.0"
 edition = "2021"
 license = "MIT"
-description = "Hearing scales, masking and equal-loudness contours for SoundKit"
+description = "Hearing scales, masking, equal-loudness contours and models of listening for SoundKit"
 repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
 default = []
+
+[dependencies]
+soundkit-dsp = { path = "../soundkit-dsp", version = "0.14.0" }
+
+[dev-dependencies]
+soundkit-dsp = { path = "../soundkit-dsp", features = ["testing"] }
