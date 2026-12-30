@@ -33,6 +33,11 @@ enum Way {
     /// `aresample=RATE` and these options.
     Swr(String),
     Soxr(String),
+    /// The same with silence before and behind the signal, put there and cut off again by
+    /// `ffmpeg`'s own `adelay`, `apad` and `atrim`. Its converter mirrors a file at both ends, and
+    /// gives nothing for one that is shorter than its filter; the other one is wrong in the first
+    /// frames. This is how to keep them from that.
+    InSilence(Box<Way>),
 }
 
 impl Way {
@@ -44,6 +49,10 @@ impl Way {
         Self::Soxr(options.to_owned())
     }
 
+    fn in_silence(self) -> Self {
+        Self::InSilence(Box::new(self))
+    }
+
     fn name(&self) -> String {
         match self {
             Self::Ours(quality) => format!("soundkit-resample, `{quality:?}`"),
@@ -51,6 +60,7 @@ impl Way {
             Self::Swr(options) => format!("ffmpeg, `{options}`"),
             Self::Soxr(options) if options.is_empty() => "SoX, defaults".into(),
             Self::Soxr(options) => format!("SoX, `{options}`"),
+            Self::InSilence(way) => format!("{}, silence around", way.name()),
         }
     }
 
@@ -66,23 +76,44 @@ impl Way {
                 let cutoff: f64 = option(options, "cutoff").unwrap_or(0.9);
                 (30.0 / (1.0 - cutoff)) as usize + 400
             }
+            Self::InSilence(way) => way.reach(),
         }
     }
 
     fn convert(&self, from: u32, to: u32, input: &[f64]) -> Vec<f64> {
+        if let Self::Ours(quality) = self {
+            return resample_f64(input, 1, from, to, *quality).unwrap();
+        }
+        let (program, filter) = self.filter(from, to, input.len() as u64);
+        run(&program, from, &filter, input)
+    }
+
+    /// The program and its filter for so many frames.
+    fn filter(&self, from: u32, to: u32, frames: u64) -> (String, String) {
         let (program, options) = match self {
-            Self::Ours(quality) => return resample_f64(input, 1, from, to, *quality).unwrap(),
+            Self::Ours(_) => unreachable!("no program is started for it"),
             Self::Swr(options) => ("ffmpeg".to_owned(), cutoff_for(options, from, to)),
             Self::Soxr(options) => (with_soxr(), format!("resampler=soxr:{options}")),
+            Self::InSilence(way) => {
+                let (program, inner) = way.filter(from, to, frames);
+                let common = divisor(u64::from(from), u64::from(to));
+                let (up, down) = (u64::from(to) / common, u64::from(from) / common);
+                // Three times what the filter reaches, and so much that the frames move by a
+                // whole number.
+                let reach = 3 * way.reach() as u64 * u64::from(from.max(to)) / u64::from(to);
+                let silence = reach.next_multiple_of(down);
+                let first = silence / down * up;
+                let end = first + (frames * up).div_ceil(down);
+                let filter = format!(
+                    "adelay={silence}S:all=1,apad=pad_len={silence},{inner},\
+                     atrim=start_sample={first}:end_sample={end}"
+                );
+                return (program, filter);
+            }
         };
         let options = options.trim_end_matches(':');
         let colon = if options.is_empty() { "" } else { ":" };
-        run(
-            &program,
-            from,
-            &format!("aresample={to}{colon}{options}"),
-            input,
-        )
+        (program, format!("aresample={to}{colon}{options}"))
     }
 }
 
@@ -606,7 +637,13 @@ fn side_by_side(rivals: &[Way]) {
 #[ignore = "starts ffmpeg"]
 fn tables_beside_ffmpeg() {
     println!("{}", version("ffmpeg"));
-    side_by_side(&[Way::swr(""), Way::swr(BEST_SWR), Way::swr(WIDE_SWR)]);
+    side_by_side(&[
+        Way::swr(""),
+        Way::swr(BEST_SWR),
+        Way::swr(BEST_SWR).in_silence(),
+        Way::swr(WIDE_SWR),
+        Way::swr(WIDE_SWR).in_silence(),
+    ]);
 }
 
 #[test]
@@ -617,7 +654,38 @@ fn tables_beside_sox() {
         Way::soxr(""),
         Way::soxr("precision=28"),
         Way::soxr(BEST_SOXR_28),
+        Way::soxr(BEST_SOXR_28).in_silence(),
         Way::soxr(BEST_SOXR),
+        Way::soxr(BEST_SOXR).in_silence(),
         Way::soxr(WIDE_SOXR),
+        Way::soxr(WIDE_SOXR).in_silence(),
     ]);
+}
+
+/// The SoX resampler, as `ffmpeg` calls it, takes what lies outside of a file for silence, but
+/// not in the first frames that it gives. So silence helps it there, and nowhere else: that
+/// it changes nothing further on also shows that it is cut off in the right place.
+#[test]
+#[ignore = "starts an ffmpeg with the SoX resampler"]
+fn silence_helps_sox_at_the_start_and_nowhere_else() {
+    // Of the first frames, how many can be wrong; and what the rounding of 20 bits may do.
+    const START: usize = 300;
+    const ROUNDING: f64 = 2e-6;
+    for options in ["", BEST_SOXR_28, BEST_SOXR, WIDE_SOXR] {
+        let way = Way::soxr(options);
+        for (from, to) in [(44_100, 48_000), (96_000, 44_100)] {
+            let input = sine(1_000, 1, from, 1.0, 0.25, 2_000);
+            let right = sinc_sum(&input, from, to);
+            let alone = way.convert(from, to, &input);
+            let around = way.clone().in_silence().convert(from, to, &input);
+            assert_eq!((alone.len(), around.len()), (right.len(), right.len()));
+            let further_on = suite::measure::apart(&alone[START..], &around[START..]);
+            let name = format!("{} from {from} to {to}", way.name());
+            assert!(further_on < ROUNDING, "{name}: {further_on:.1e} further on");
+            let off = |found: &[f64]| suite::measure::apart(&found[..START], &right[..START]);
+            let (alone, around) = (off(&alone), off(&around));
+            println!("{name}: {alone:.4} off at the start, and {around:.4} with silence");
+            assert!(around < alone, "{name}: silence does not help");
+        }
+    }
 }
