@@ -63,6 +63,8 @@ fn the_design_is_what_the_documents_say() {
     assert_eq!(design.stop_band_hz, 22_050.0);
     assert_eq!(design.products_per_output, 224.0);
     assert_eq!(design.table_bytes, 8 * 160 * 224);
+    // Two rows of samples, and 256 frames of the higher rate.
+    assert_eq!(design.channel_bytes, 8 * (2 * 224 + 256 * 147 / 160));
     assert_eq!(design.stages.len(), 1);
     assert!((design.stages[0].rate_change - 48.0 / 44.1).abs() < 1e-15);
     let design = of(Job::new(44_100, 48_000).with(Quality::Strict180));
@@ -101,10 +103,39 @@ fn the_design_is_what_the_documents_say() {
     let design = of(Job::new(48_000, 48_000));
     assert!(design.stages.is_empty() && design.rejection_db.is_none());
     assert_eq!((design.products_per_output, design.table_bytes), (0.0, 0));
+    assert_eq!(design.channel_bytes, 0);
     assert_eq!(
         (design.pass_band_hz, design.stop_band_hz),
         (24_000.0, 24_000.0)
     );
+}
+
+/// 9 MB of input would become 2.3 GB of output, which 32 bits cannot address in one piece: the
+/// call says so, and nothing of it is taken.
+#[test]
+#[cfg(target_pointer_width = "32")]
+fn frames_without_room_are_refused() {
+    use soundkit_resample::{resample_f64, ResampleError};
+    let input = vec![0.0; 1_100_000];
+    let found = resample_f64(&input, 1, 1, 256, Quality::Strict150);
+    let expected = ResampleError::Memory {
+        frames: 256 * 1_100_000,
+    };
+    assert_eq!(found, Err(expected));
+    let mut converter = built(&suite::subject::Job::new(1, 256));
+    let mut output = vec![0.5];
+    let found = converter.push_interleaved_f64(&input, &mut output);
+    assert!(
+        matches!(found, Err(ResampleError::Memory { frames }) if frames > 256 * 1_099_000),
+        "{found:?}"
+    );
+    assert_eq!(output, [0.5]);
+    // The converter goes on as if nothing had been asked.
+    converter
+        .push_interleaved_f64(&input[..10], &mut output)
+        .unwrap();
+    converter.finish_f64(&mut output).unwrap();
+    assert_eq!(output.len(), 1 + 256 * 10);
 }
 
 fn built(job: &suite::subject::Job) -> Resampler {
@@ -184,14 +215,16 @@ fn every_pair_keeps_its_word() {
     }
 }
 
-/// The sources use nothing that gives other bits on another machine.
+/// The sources use nothing that gives other bits on another machine. `try_reserve` is not on
+/// the list of all crates: it makes room for the output and computes nothing.
 #[test]
 #[cfg_attr(
     target_os = "wasi",
     ignore = "reads the source folder, which a sandbox may hide"
 )]
 fn the_crate_keeps_the_source_rule() {
-    let found = soundkit_dsp::source_rules::check_crate(env!("CARGO_MANIFEST_DIR"), &[]).unwrap();
+    let folder = env!("CARGO_MANIFEST_DIR");
+    let found = soundkit_dsp::source_rules::check_crate(folder, &["try_reserve"]).unwrap();
     let text: Vec<String> = found
         .iter()
         .map(|(file, breach)| format!("{file}: {breach}"))

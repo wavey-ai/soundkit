@@ -6,9 +6,6 @@ use crate::polyphase::{HalfBand, Rows};
 use crate::time::{Clock, Place};
 use soundkit_dsp::det;
 
-/// Samples that no later output reads are thrown away in portions of this size or more.
-const PORTION: usize = 1_024;
-
 #[derive(Clone, Debug)]
 enum Table {
     Rows(Rows),
@@ -31,10 +28,12 @@ pub(crate) struct Filter {
     pub(crate) rate_change: f64,
     /// Where it is closed, in turns a tap.
     stop: f64,
+    /// The most inputs that it is given in one call.
+    most_inputs: usize,
 }
 
 impl Filter {
-    pub(crate) fn new(step: Step) -> Self {
+    pub(crate) fn new(step: Step, most_inputs: usize) -> Self {
         match step {
             Step::Rows { up, down, shape } => {
                 let rows = Rows::new(up as usize, shape);
@@ -46,6 +45,7 @@ impl Filter {
                     taps_rate: up as f64,
                     rate_change: up as f64 / down as f64,
                     stop: shape.stop,
+                    most_inputs,
                 }
             }
             Step::HalfBandUp { shape } => {
@@ -57,6 +57,7 @@ impl Filter {
                     taps_rate: 2.0,
                     rate_change: 2.0,
                     stop: shape.stop,
+                    most_inputs,
                 }
             }
             Step::HalfBandDown { shape } => {
@@ -68,6 +69,7 @@ impl Filter {
                     taps_rate: 1.0,
                     rate_change: 0.5,
                     stop: shape.stop,
+                    most_inputs,
                 }
             }
             Step::Curve { step, per } => Self {
@@ -77,6 +79,7 @@ impl Filter {
                 taps_rate: any_ratio::PLACES as f64,
                 rate_change: per as f64 / step as f64,
                 stop: any_ratio::STOP / any_ratio::PLACES as f64,
+                most_inputs,
             },
         }
     }
@@ -89,6 +92,17 @@ impl Filter {
     /// The first output that reads this input.
     pub(crate) fn first_output(&self, input: i64) -> i64 {
         self.clock.first_output(input)
+    }
+
+    /// The most outputs that one call completes.
+    pub(crate) fn most_outputs(&self) -> usize {
+        self.clock.most_outputs(self.most_inputs)
+    }
+
+    /// The samples that a channel has room for: those that the next output reads, as many
+    /// that none reads any more, and the inputs of a call.
+    pub(crate) fn room(&self) -> usize {
+        2 * self.window + self.most_inputs
     }
 
     fn value(&self, window: &[f64], part: u64, work: &mut Vec<f64>) -> f64 {
@@ -142,16 +156,19 @@ impl Filter {
     /// its whole stop band, a longer one over the first 80 parts: its lobes fall from the
     /// edge on. The tests read all of them.
     pub(crate) fn rejection_db(&self) -> f64 {
-        let taps = self.prototype();
-        let part = 1.0 / taps.len() as f64;
-        let far = if taps.len() > 2_000 { 512 } else { usize::MAX };
-        let edge = largest_gain(&taps, self.stop, part / 256.0, 512);
-        let first = largest_gain(&taps, self.stop + 2.0 * part, part / 32.0, 448);
-        let first = det::larger(edge, first);
-        let rest = largest_gain(&taps, self.stop + 16.0 * part, part / 8.0, far);
-        let largest = det::larger(first, rest);
-        det::db_from_power(largest * largest).map_or(f64::INFINITY, |db| -db)
+        rejection_db(&self.prototype(), self.stop)
     }
+}
+
+fn rejection_db(taps: &[f64], stop: f64) -> f64 {
+    let part = 1.0 / taps.len() as f64;
+    let far = if taps.len() > 2_000 { 512 } else { usize::MAX };
+    let edge = largest_gain(taps, stop, part / 256.0, 512);
+    let first = largest_gain(taps, stop + 2.0 * part, part / 32.0, 448);
+    let first = det::larger(edge, first);
+    let rest = largest_gain(taps, stop + 16.0 * part, part / 8.0, far);
+    let largest = det::larger(first, rest);
+    det::db_from_power(largest * largest).map_or(f64::INFINITY, |db| -db)
 }
 
 /// The largest size of the gain in at most `most` steps from `from` on, and at the tops
@@ -230,6 +247,11 @@ impl Line {
         output: &mut Vec<f64>,
         work: &mut Vec<f64>,
     ) {
+        let room = filter.room();
+        if self.kept.capacity() < room {
+            // All of it once, and not twice as much bit by bit.
+            self.kept.reserve_exact(room - self.kept.len());
+        }
         self.kept.extend_from_slice(input);
         let end = self.first + self.kept.len() as i64;
         while self.place.newest < end {
@@ -242,7 +264,8 @@ impl Line {
         }
         let oldest = self.place.newest + 1 - filter.window as i64;
         let spare = Ord::min((oldest - self.first) as usize, self.kept.len());
-        if spare >= PORTION {
+        // Never more samples are moved to the front than are thrown away.
+        if spare >= filter.window {
             self.kept.drain(..spare);
             self.first += spare as i64;
         }
@@ -250,9 +273,44 @@ impl Line {
 }
 
 #[cfg(test)]
+impl Line {
+    /// The samples kept, and the room there is for them.
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self.kept.len(), self.kept.capacity())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::design::{double, halve, Quality};
+    use soundkit_dsp::fir::low_pass;
+
+    /// A filter whose largest lobe lies far from its edge: the stated rejection is that lobe.
+    /// None of the filters of a converter is like that, so only this shows that all of the
+    /// stop band is read.
+    #[test]
+    fn a_lobe_far_from_the_edge_counts() {
+        // Closed at 0.3 turns by far more than 150 dB.
+        let clean = low_pass(201, 0.2, 18.0);
+        assert!(rejection_db(&clean, 0.3) > 160.0);
+        // A bump at one frequency: the same window turned there, 120 dB down.
+        let window = low_pass(201, 1e-9, 18.0);
+        for turns in [0.33, 0.37, 0.4, 0.45] {
+            let bumped: Vec<f64> = clean
+                .iter()
+                .zip(&window)
+                .enumerate()
+                .map(|(n, (tap, shape))| {
+                    let (_, cosine) = det::sin_cos_turns(turns * (n as f64 - 100.0));
+                    // Half of a cosine stands at each of two frequencies.
+                    tap + 2e-6 * shape * cosine
+                })
+                .collect();
+            let found = rejection_db(&bumped, 0.3);
+            assert!((found - 120.0).abs() < 0.01, "at {turns} turns: {found} dB");
+        }
+    }
 
     /// The filters that double or halve a rate are met at every rate from the lowest to 256
     /// times that. The tables behind a filter with many phases start at any ratio, so the
@@ -270,7 +328,7 @@ mod tests {
                             continue;
                         }
                         let rate = (1.0 + f64::from(n) / f64::from(steps)) * f64::from(1 << octave);
-                        let rejection = Filter::new(step(rate, quality)).rejection_db();
+                        let rejection = Filter::new(step(rate, quality), 256).rejection_db();
                         let spare = rejection - quality.stated_db();
                         assert!(spare >= 3.0, "{quality:?} {way} at {rate}: {rejection} dB");
                         least = least.min(spare);

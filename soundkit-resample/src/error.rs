@@ -60,6 +60,11 @@ pub enum ResampleError {
         /// The channel, counted from 0.
         channel: usize,
     },
+    /// There is no memory for the frames that a call would append.
+    Memory {
+        /// The number of frames.
+        frames: u64,
+    },
     /// The signal has ended with `finish`, and only
     /// [`Resampler::reset`](crate::Resampler::reset) starts another.
     Finished,
@@ -97,6 +102,9 @@ impl fmt::Display for ResampleError {
                 "the sample in frame {frame}, channel {channel} is not a number \
                  or is larger than 2^32"
             ),
+            Self::Memory { frames } => {
+                write!(f, "there is no memory for {frames} frames of output")
+            }
             Self::Finished => write!(f, "the signal has ended; reset starts another one"),
         }
     }

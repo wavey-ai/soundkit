@@ -104,6 +104,11 @@ impl Clock {
         (i128::div_euclid(time, step) + i128::from(i128::rem_euclid(time, step) != 0)) as i64
     }
 
+    /// The most outputs that so many inputs in a row can complete: this many, or one less.
+    pub(crate) fn most_outputs(&self, inputs: usize) -> usize {
+        (inputs as u128 * u128::from(self.per)).div_ceil(self.step) as usize
+    }
+
     /// The place of the output behind this one, without a product.
     pub(crate) fn next(&self, place: Place) -> Place {
         let per = u128::from(self.per);
@@ -190,6 +195,11 @@ mod tests {
                     let exact = output as i128 * step as i128 + ahead as i128;
                     let back = place.newest as i128 * per as i128 + place.part as i128;
                     assert_eq!(back, exact);
+                    // No more outputs become complete with 100 inputs than is said.
+                    let next = clock.first_output(place.newest + 100);
+                    let made = next - clock.first_output(place.newest);
+                    let most = clock.most_outputs(100) as i64;
+                    assert!(made == most || made == most - 1);
                     // The first output that reads an input reads it, and the one before
                     // does not.
                     let first = clock.first_output(place.newest);

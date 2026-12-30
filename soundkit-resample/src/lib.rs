@@ -73,8 +73,8 @@ use stage::{Filter, Line};
 use std::sync::Arc;
 use time::Ratio;
 
-/// The frames that are worked on at a time. It bounds the work space and has no influence
-/// on any result.
+/// The frames that are worked on at a time, counted at the higher of the two rates. It bounds
+/// the work space and what a channel keeps, and has no influence on any result.
 const BLOCK: usize = 256;
 
 /// What a [`Resampler`] is made for.
@@ -113,6 +113,8 @@ struct Chain {
     filters: Vec<Filter>,
     /// For each filter the numbers of the first input and the first output.
     starts: Vec<(i64, i64)>,
+    /// The input frames that are worked on at a time.
+    block: usize,
     /// Hertz of the input rate, or the input side of a bare ratio.
     from: f64,
     /// Hertz of the lower of the two rates.
@@ -120,8 +122,16 @@ struct Chain {
 }
 
 impl Chain {
-    fn new(steps: &[Step], from: f64, to: f64) -> Self {
-        let filters: Vec<Filter> = steps.iter().map(|&step| Filter::new(step)).collect();
+    fn new(steps: &[Step], ratio: Ratio, from: f64, to: f64) -> Self {
+        let block = u128::from(ratio.down) * BLOCK as u128 / u128::from(ratio.up);
+        let block = Ord::clamp(block, 1, BLOCK as u128) as usize;
+        let mut inputs = block;
+        let mut filters = Vec::with_capacity(steps.len());
+        for &step in steps {
+            let filter = Filter::new(step, inputs);
+            inputs = filter.most_outputs();
+            filters.push(filter);
+        }
         // A filter rings before its first input. The next one hears that, but only from the
         // first value on that some output of it reads, and the last starts with frame 0.
         let mut wanted = vec![0; filters.len()];
@@ -142,9 +152,26 @@ impl Chain {
         Self {
             filters,
             starts,
+            block,
             from,
             lower: soundkit_dsp::det::smaller(from, to),
         }
+    }
+
+    /// How many frames have come out when this many have gone in: the number of the first
+    /// output that reads a frame behind them.
+    fn frames_out(&self, frames_in: u64) -> u64 {
+        let mut input = frames_in as i64;
+        for (filter, &(_, first)) in self.filters.iter().zip(&self.starts) {
+            input = Ord::max(first, filter.first_output(input));
+        }
+        input as u64
+    }
+
+    /// The samples that every channel keeps, in bytes.
+    fn channel_bytes(&self) -> usize {
+        let rooms = self.filters.iter().map(Filter::room);
+        core::mem::size_of::<f64>() * rooms.sum::<usize>()
     }
 
     /// Every channel starts like this.
@@ -182,6 +209,15 @@ impl Channel {
     }
 }
 
+/// Makes room for frames before any of them is worked out.
+fn reserve<T>(output: &mut Vec<T>, frames: u64, channels: usize) -> Result<(), ResampleError> {
+    usize::try_from(frames)
+        .ok()
+        .and_then(|frames| frames.checked_mul(channels))
+        .and_then(|samples| output.try_reserve(samples).ok())
+        .ok_or(ResampleError::Memory { frames })
+}
+
 /// Converts a signal from one rate to another, block by block.
 ///
 /// Push any number of frames at a time and call one of the `finish` methods at the end. The
@@ -193,7 +229,14 @@ impl Channel {
 /// 44.1 to 48 kHz. `finish` gives the rest. After that only [`reset`](Self::reset) starts
 /// another signal.
 ///
-/// The tables are built by `new` and can take some megabytes. A clone shares them.
+/// # Memory
+///
+/// The tables are built by `new` and take up to 3 MB. A clone shares them. On top of that every
+/// channel keeps the samples that later frames need: [`Design::channel_bytes`] of
+/// [`design`](Self::design), which is 6 kB from 44.1 to 48 kHz and up to 29 kB at ratios near
+/// 256, whatever is pushed at a time. **For the 65,535 channels that a file header can state this
+/// is 0.4 to 1.9 GB**, and up to half of it is taken by `new`. So look at the number of channels
+/// before you make a converter for a file that you do not know.
 #[derive(Clone, Debug)]
 pub struct Resampler {
     chain: Arc<Chain>,
@@ -245,7 +288,7 @@ impl Resampler {
         }
         let ratio = Ratio::new(up, down);
         let steps = chain(ratio, quality)?;
-        let chain = Chain::new(&steps, down as f64, up as f64);
+        let chain = Chain::new(&steps, ratio, down as f64, up as f64);
         Ok(Self {
             channels: vec![chain.at_rest(); channels],
             chain: Arc::new(chain),
@@ -269,8 +312,8 @@ impl Resampler {
     /// # Errors
     ///
     /// Samples that are not a whole number of frames, a sample that is not a number or
-    /// larger than [`LARGEST_SAMPLE`], and a signal that has been finished. Nothing of
-    /// such a call is taken and nothing is appended.
+    /// larger than [`LARGEST_SAMPLE`], a signal that has been finished, and more frames than
+    /// there is memory for. Nothing of such a call is taken and nothing is appended.
     pub fn push_interleaved_f64(
         &mut self,
         input: &[f64],
@@ -292,7 +335,7 @@ impl Resampler {
     ///
     /// # Errors
     ///
-    /// Only when the signal has been finished before.
+    /// When the signal has been finished before, and when there is no memory for the frames.
     pub fn finish_f64(&mut self, output: &mut Vec<f64>) -> Result<(), ResampleError> {
         self.finish(output, |value| value)
     }
@@ -335,13 +378,16 @@ impl Resampler {
                 });
             }
         }
-        for block in input.chunks(BLOCK * channels) {
+        // How many frames this call completes is known before one of them is worked out.
+        let taken = self.taken + (input.len() / channels) as u64;
+        reserve(output, self.chain.frames_out(taken) - self.given, channels)?;
+        for block in input.chunks(self.chain.block * channels) {
             self.convert(output, round, u64::MAX, |channel, work| {
                 let samples = block.iter().skip(channel).step_by(channels);
                 work.extend(samples.map(|&sample| sample.into()));
             });
         }
-        self.taken += (input.len() / channels) as u64;
+        self.taken = taken;
         Ok(())
     }
 
@@ -355,9 +401,11 @@ impl Resampler {
         }
         // Behind the signal the filters hear silence until every frame is there.
         let all = self.output_frames(self.taken);
+        let block = self.chain.block;
+        reserve(output, all.saturating_sub(self.given), self.channels.len())?;
         while self.given < all {
             let missing = all - self.given;
-            self.convert(output, round, missing, |_, work| work.resize(BLOCK, 0.0));
+            self.convert(output, round, missing, |_, work| work.resize(block, 0.0));
         }
         self.is_finished = true;
         Ok(())
@@ -432,6 +480,7 @@ impl Resampler {
             rejection_db: least,
             products_per_output: products,
             table_bytes: stages.iter().map(|stage| stage.table_bytes).sum::<usize>(),
+            channel_bytes: self.chain.channel_bytes(),
             stages,
         }
     }
@@ -474,7 +523,7 @@ impl Resampler {
             input = output;
         }
         later.channels.fill(Channel { lines });
-        later.given = input as u64;
+        later.given = self.chain.frames_out(frames);
         later
     }
 }
@@ -498,6 +547,9 @@ pub struct Design {
     pub products_per_output: f64,
     /// The size of all tables.
     pub table_bytes: usize,
+    /// The samples that every channel keeps for later frames, in bytes. A converter takes
+    /// this once for each of its channels, on top of the tables.
+    pub channel_bytes: usize,
 }
 
 /// One filter of a [`Design`].
@@ -530,7 +582,171 @@ pub fn resample_f64(
     };
     let mut resampler = Resampler::new(&config)?;
     let mut output = Vec::new();
+    let frames = resampler.output_frames((input.len() / channels) as u64);
+    reserve(&mut output, frames, channels)?;
     resampler.push_interleaved_f64(input, &mut output)?;
     resampler.finish_f64(&mut output)?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kind of chain, and the largest ratios.
+    fn converters() -> Vec<Resampler> {
+        use Quality::*;
+        let mut all = Vec::new();
+        for (up, down, quality) in [
+            (48_000, 44_100, Strict150),
+            (44_100, 48_000, Strict180),
+            (1, 1, Strict150),
+            (1, 256, Strict150),
+            (1, 256, Strict180),
+            (256, 1, Strict180),
+            (256, 1, HalfBand150),
+            (1, 256, HalfBand150),
+            (44_101, 48_000, Strict150),
+            (48_000, 44_101, Strict150),
+            (384_000, 11_025, Strict180),
+            (44_101, 192_000, Strict150),
+            (255, 1, Strict180),
+            (1, 255, Strict180),
+            (256 * 1_283, 1_285, Strict150),
+            (1_285, 256 * 1_283, Strict150),
+            (u64::MAX, u64::MAX - 1, Strict150),
+        ] {
+            let ratio = format!("{up} to {down}");
+            let made = Resampler::with_ratio(up, down, 2, quality, LengthRule::Ceil);
+            all.push(made.unwrap_or_else(|why| panic!("{ratio}: {why}")));
+        }
+        all
+    }
+
+    /// What `design` says of the memory of a channel holds after pushes of every size, and the
+    /// work space does not grow with a call.
+    #[test]
+    fn a_channel_keeps_no_more_than_is_stated() {
+        for resampler in converters() {
+            let stated = resampler.design().channel_bytes;
+            let frames = if cfg!(debug_assertions) {
+                3_000
+            } else {
+                20_000
+            };
+            // One long call, and calls of one frame and of a few.
+            for push in [frames, 1, 7, 300] {
+                let mut resampler = resampler.clone();
+                let mut output = Vec::new();
+                let calls = Ord::min(frames / push, 2_000);
+                for call in 0..=calls {
+                    if call < calls {
+                        let input = vec![0.5f32; 2 * push];
+                        resampler.push_interleaved_f32(&input, &mut output).unwrap();
+                    } else {
+                        resampler.finish_f32(&mut output).unwrap();
+                    }
+                    output.clear();
+                    for channel in &resampler.channels {
+                        let mut bytes = 0;
+                        for (line, filter) in channel.lines.iter().zip(&resampler.chain.filters) {
+                            let (kept, room) = line.held();
+                            assert!(kept <= filter.room() && room <= filter.room());
+                            bytes += 8 * room;
+                        }
+                        assert!(
+                            bytes <= stated,
+                            "{bytes} bytes a channel, and {stated} are stated"
+                        );
+                    }
+                    let work = &resampler.work;
+                    for room in [&work.input, &work.output, &work.gathered].map(Vec::capacity) {
+                        assert!(room <= 8 * BLOCK, "{room} samples of work space");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The figures in the documents of [`Resampler`].
+    #[test]
+    fn a_channel_takes_up_to_29_kilobytes() {
+        use Quality::*;
+        let bytes = |up, down, quality| {
+            let made = Resampler::with_ratio(up, down, 1, quality, LengthRule::Ceil);
+            let chain = made.unwrap().chain;
+            let tables = chain.filters.iter().map(|filter| filter.taps().len());
+            (chain.channel_bytes(), 8 * tables.sum::<usize>())
+        };
+        assert_eq!(bytes(48_000, 44_100, Strict150).0, 8 * (2 * 224 + 235));
+        assert_eq!(bytes(1, 1, Strict150).0, 0);
+        let mut all = vec![
+            // The largest table, with doublings behind it.
+            bytes(384_000, 11_025, Strict180),
+            // Seven halvings, the last of them to hardly more than the output rate, so that it is
+            // as long as the last filter; and that with the curve between them.
+            bytes(1_279, 128 * 1_280, Strict180),
+            bytes(10_007, 128 * 10_007 + 1, Strict150),
+            bytes(10_007, 64 * 10_007 + 1, Strict150),
+        ];
+        let step = if cfg!(debug_assertions) { 85 } else { 17 };
+        for n in (1..=256).rev().step_by(step) {
+            for quality in [Strict150, Strict180] {
+                all.extend([bytes(n, 1, quality), bytes(1, n, quality)]);
+            }
+            // Through the curve.
+            all.push(bytes(1_283 * n, 1_285, Strict150));
+            all.push(bytes(1_285, 1_283 * n, Strict150));
+        }
+        let channel = all.iter().map(|found| found.0).max().unwrap();
+        let tables = all.iter().map(|found| found.1).max().unwrap();
+        println!("{channel} bytes a channel and {tables} bytes of tables at most");
+        assert!((28_000..=29_000).contains(&channel), "{channel}");
+        assert!((2_700_000..=3_000_000).contains(&tables), "{tables}");
+    }
+
+    /// How many frames a call gives is known before, also for calls without a frame and for
+    /// ratios whose sides take 64 bits.
+    #[test]
+    fn every_call_gives_the_frames_that_were_reckoned() {
+        for resampler in converters() {
+            let mut resampler = resampler;
+            let mut output = Vec::new();
+            let mut taken = 0;
+            for frames in [0, 1, 0, 2, 255, 256, 257, 0, 1_000, 3] {
+                taken += frames as u64;
+                let input = vec![0.5; 2 * frames];
+                resampler.push_interleaved_f64(&input, &mut output).unwrap();
+                let reckoned = resampler.chain.frames_out(taken);
+                assert_eq!(output.len() as u64, 2 * reckoned);
+                assert!(reckoned <= resampler.output_frames(taken));
+            }
+            resampler.finish_f64(&mut output).unwrap();
+            assert_eq!(output.len() as u64, 2 * resampler.output_frames(taken));
+        }
+    }
+
+    #[test]
+    fn frames_without_memory_are_an_error() {
+        let mut output = vec![0.25];
+        for (frames, channels) in [(u64::MAX, 1), (1 << 60, 1), (1 << 40, 65_535)] {
+            let found = reserve(&mut output, frames, channels);
+            assert_eq!(found, Err(ResampleError::Memory { frames }));
+        }
+        assert_eq!(output, [0.25]);
+        assert_eq!(reserve(&mut output, 1_000, 2), Ok(()));
+        assert!(output.capacity() > 2_000);
+    }
+
+    #[test]
+    fn a_clone_shares_the_tables() {
+        for resampler in converters() {
+            let mut clone = resampler.clone();
+            clone
+                .push_interleaved_f64(&[0.5; 8], &mut Vec::new())
+                .unwrap();
+            clone.reset();
+            assert!(Arc::ptr_eq(&resampler.chain, &clone.chain));
+        }
+    }
 }
