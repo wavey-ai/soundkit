@@ -22,8 +22,9 @@ pub type Check = (&'static str, fn(&Subject) -> Result<String, String>);
 pub fn suite() -> Vec<Check> {
     let mut all = checks_filters::CHECKS.to_vec();
     all.extend_from_slice(checks_range::CHECKS);
-    all.extend_from_slice(checks::CHECKS);
     all.extend_from_slice(checks_channels::CHECKS);
+    all.extend_from_slice(checks::CHECKS);
+    all.extend_from_slice(checks_channels::OVER_48_KHZ);
     all.extend_from_slice(golden::CHECKS);
     all
 }

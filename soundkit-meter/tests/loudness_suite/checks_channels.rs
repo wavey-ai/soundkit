@@ -11,6 +11,8 @@ use soundkit_dsp::rng::uniform;
 use soundkit_dsp::signal::white;
 use soundkit_meter::{LoudnessConfig, MeterError, Position, LARGEST_SAMPLE, LARGEST_WEIGHT};
 
+/// Those that take little work. They run early, so that a wrong version is caught
+/// before the long checks.
 pub const CHECKS: &[Check] = &[
     ("every_channel_counts", every_channel),
     ("every_way_in_gives_the_same_bits", ways_in),
@@ -19,6 +21,10 @@ pub const CHECKS: &[Check] = &[
         bad_in_every_channel,
     ),
     ("weights_have_a_limit", weights),
+];
+
+/// Those with a low-pass of hundreds or thousands of taps.
+pub const OVER_48_KHZ: &[Check] = &[
     ("every_channel_passes_the_low_pass", over_48_khz),
     ("ultrasound_is_left_out_over_384_khz", over_384_khz),
 ];
