@@ -18,6 +18,7 @@ pub const CHECKS: &[Check] = &[
     ("align_is_not_fooled_by_a_crossover", crossovers),
     ("align_stays_on_the_delay_of_a_turned_copy", turned_copies),
     ("align_follows_a_slow_clock", slow_clock),
+    ("align_reads_the_coherence_of_its_band", band_of_coherence),
     ("align_reads_each_block_on_its_own", blocks_apart),
     (
         "align_reads_the_middle_of_a_long_signal",
@@ -455,6 +456,39 @@ impl Waves {
 /// `m` the second has at `lag + m + m / 25,000`. Over the whole signal that is
 /// 3.8 frames, less than the six of one period at 4 kHz, so every frequency of
 /// the fine search pulls the lag of the whole to its middle.
+/// Two that share all under 1 kHz and nothing over it. The coherence is that
+/// of the band that is asked for: 1 on the one side, and on the other what two
+/// strangers come to.
+fn band_of_coherence(s: &Subject) -> Result<String, String> {
+    let (a, other) = (signal::pink(49, 192_000), signal::pink(50, 192_000));
+    let low = butterworth(4, Band::LowPass { hz: 1000.0 }, 48_000.0).map_err(|e| e.to_string())?;
+    let (shared, strange) = (zero_phase(&low, &a), zero_phase(&low, &other));
+    let b: Vec<f64> = (0..a.len())
+        .map(|n| shared[n] + other[n] - strange[n])
+        .collect();
+    let mut config = short_blocks();
+    config.coherence_segment = 1024;
+    // The lag is looked for where the two share something: what is strange over
+    // 1 kHz would move the peak by a few frames.
+    config.fine_band_hz = (100.0, 500.0);
+    let mut shown = Vec::new();
+    for (band, least, most) in [
+        ((100.0, 500.0), 0.99, 1.0 + 1e-12),
+        ((2000.0, 6000.0), 0.0, 0.05),
+    ] {
+        config.coherence_band_hz = band;
+        let found = read(s, &a, &late(&b, 700, 1.0), 48_000, &config)?;
+        hold!(found.lag == 700, "{} frames and not 700", found.lag);
+        hold!(
+            found.coherence >= least && found.coherence <= most,
+            "{band:?}: a coherence of {}",
+            found.coherence
+        );
+        shown.push(format!("{:.4}", found.coherence));
+    }
+    Ok(format!("the coherences are {}", shown.join(" and ")))
+}
+
 fn slow_clock(s: &Subject) -> Result<String, String> {
     let waves = Waves::new(1, 300, 100.0 / 24_000.0, 5000.0 / 24_000.0);
     let frames = 96_000;
