@@ -51,6 +51,62 @@ fn the_design_states_what_is_measured() {
     }
 }
 
+/// Everything else in a `Design`, worked by hand from the documents.
+#[test]
+fn the_design_is_what_the_documents_say() {
+    use suite::subject::Job;
+    let of = |job: Job| built(&job).design();
+    // One filter: 224 or 272 samples of the lower rate, a row for each of 160 phases.
+    let design = of(Job::new(44_100, 48_000));
+    assert_eq!(design.stated_rejection_db, 150.0);
+    assert!((design.pass_band_hz - 0.4535 * 44_100.0).abs() < 1e-9);
+    assert_eq!(design.stop_band_hz, 22_050.0);
+    assert_eq!(design.products_per_output, 224.0);
+    assert_eq!(design.table_bytes, 8 * 160 * 224);
+    assert_eq!(design.stages.len(), 1);
+    assert!((design.stages[0].rate_change - 48.0 / 44.1).abs() < 1e-15);
+    let design = of(Job::new(44_100, 48_000).with(Quality::Strict180));
+    assert_eq!(design.stated_rejection_db, 180.0);
+    assert_eq!(design.products_per_output, 272.0);
+    // Down, the row is longer by the ratio.
+    let design = of(Job::new(48_000, 32_000));
+    assert_eq!(design.stop_band_hz, 16_000.0);
+    assert_eq!(design.products_per_output, 336.0);
+    // Two halvings: the first gives two outputs for each one of the second. A half-band
+    // filter multiplies its odd taps, and halves once.
+    let design = of(Job::new(96_000, 24_000).with(Quality::HalfBand150));
+    assert_eq!(design.stated_rejection_db, 150.0);
+    assert!((design.stop_band_hz - 0.5465 * 24_000.0).abs() < 1e-9);
+    let [first, second] = design.stages[..] else {
+        panic!("{design:?}")
+    };
+    assert_eq!((first.share, second.share), (2.0, 1.0));
+    assert_eq!((first.rate_change, second.rate_change), (0.5, 0.5));
+    // 251 taps: 126 at odd distances.
+    assert_eq!(second.products, 127.0);
+    assert_eq!(second.table_bytes, 8 * 126);
+    assert_eq!(
+        design.products_per_output,
+        2.0 * first.products + second.products
+    );
+    assert_eq!(design.table_bytes, first.table_bytes + second.table_bytes);
+    let least = first.rejection_db.min(second.rejection_db);
+    assert_eq!(design.rejection_db, Some(least));
+    assert!(first.rejection_db != second.rejection_db);
+    // Two doublings: the first gives half as many. Every second output is an input.
+    let design = of(Job::new(24_000, 96_000).with(Quality::HalfBand150));
+    assert_eq!(design.stages[0].share, 0.5);
+    assert_eq!(design.stages[0].products, 63.0);
+    // Nothing to do.
+    let design = of(Job::new(48_000, 48_000));
+    assert!(design.stages.is_empty() && design.rejection_db.is_none());
+    assert_eq!((design.products_per_output, design.table_bytes), (0.0, 0));
+    assert_eq!(
+        (design.pass_band_hz, design.stop_band_hz),
+        (24_000.0, 24_000.0)
+    );
+}
+
 fn built(job: &suite::subject::Job) -> Resampler {
     Resampler::with_ratio(job.up, job.down, 1, job.quality, job.length).unwrap()
 }
@@ -80,6 +136,13 @@ fn every_pair_keeps_its_word() {
             }
         }
     }
+    // Too many phases for a table: the curve, up, down, and behind a halving.
+    pairs.extend([
+        (1_283, 1_289),
+        (1_289, 1_283),
+        (2_579, 1_283),
+        (1_283, 2_579),
+    ]);
     let subject = Subject::real();
     for quality in [Quality::Strict150, Quality::Strict180, Quality::HalfBand150] {
         let mut worst = [(f64::MIN, String::new()), (f64::MIN, String::new())];
@@ -87,7 +150,13 @@ fn every_pair_keeps_its_word() {
         for &(from, to) in &pairs {
             let job = Job::new(from, to).with(quality);
             if from == to || subject.converter(&job).is_err() {
-                assert!(from == to || quality == Quality::HalfBand150, "{job}");
+                let through_the_curve = [1_283, 1_289, 2_579].contains(&from);
+                assert!(
+                    from == to
+                        || quality == Quality::HalfBand150
+                        || quality == Quality::Strict180 && through_the_curve,
+                    "{job}"
+                );
                 continue;
             }
             let taps = prototype(&subject, &job).unwrap();
