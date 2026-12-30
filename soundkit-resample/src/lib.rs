@@ -1,2 +1,535 @@
 //! Sample rate conversion.
+//!
+//! ```
+//! use soundkit_resample::{resample_f64, Quality, ResampleConfig, Resampler};
+//!
+//! let second = vec![0.25; 44_100];
+//! let converted = resample_f64(&second, 1, 44_100, 48_000, Quality::Strict150)?;
+//! assert_eq!(converted.len(), 48_000);
+//!
+//! // Block by block, with the same bits.
+//! let mut resampler = Resampler::new(&ResampleConfig::new(44_100, 48_000, 1))?;
+//! let mut output = Vec::new();
+//! for block in second.chunks(1_000) {
+//!     resampler.push_interleaved_f64(block, &mut output)?;
+//! }
+//! resampler.finish_f64(&mut output)?;
+//! assert_eq!(output, converted);
+//! # Ok::<(), soundkit_resample::ResampleError>(())
+//! ```
+//!
+//! # What comes out
+//!
+//! Output frame `k` is the input at the time `k * from / to`, counted in input frames.
+//! The delay of the filters is taken away inside. Frames before the first and after the
+//! last count as zero. How many frames come out is a stated rule, [`LengthRule`], and
+//! [`Resampler::output_frames`] gives the number before any sound is pushed.
+//!
+//! Nothing else happens to the sound: no gain, no dither, and no limit at full scale. A
+//! peak over full scale comes out over full scale. A constant stays that constant.
+//!
+//! # The band
+//!
+//! Every [`Quality`] is flat within 0.000001 dB up to 0.907 of half the lower of the two
+//! rates: 20 kHz at 44.1 kHz, 43.5 kHz at 96 kHz. From half the lower rate on everything is
+//! rejected, by 150 or 180 dB. In between the gain falls and never rises. What
+//! lies in between is not lost on purpose; it is the room that a filter needs, and a longer
+//! one would keep more of it.
+//!
+//! The filters have linear phase: every frequency has the same delay, and that is zero
+//! once the delay is taken away. They ring before a sharp edge as much as after it.
+//!
+//! # Ratios
+//!
+//! Any rate to any other, up to a factor of 256. Where the ratio allows, each output
+//! has its own row of taps and is exact. For the rest there is a curve that is read at the
+//! exact time of each output. [`Resampler::design`] says which filters are at work and what
+//! they measure.
+//!
+//! # Numbers
+//!
+//! Everything is computed in `f64` by the rules of [`soundkit_dsp`], so one input gives the
+//! same bits on every machine, however it is cut into calls. Input and output may be `f32`;
+//! the output is then rounded once, at the end.
+
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod any_ratio;
+mod design;
+mod error;
+mod polyphase;
+mod stage;
+mod time;
+
+pub use design::Quality;
+pub use error::{ResampleError, LARGEST_RATIO, LARGEST_SAMPLE};
+pub use time::LengthRule;
+
+use design::{chain, Step, PASS};
+use error::MOST_CHANNELS;
+use stage::{Filter, Line};
+use std::sync::Arc;
+use time::Ratio;
+
+/// The frames that are worked on at a time. It bounds the work space and has no influence
+/// on any result.
+const BLOCK: usize = 256;
+
+/// What a [`Resampler`] is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResampleConfig {
+    /// Frames a second that go in.
+    pub from: u32,
+    /// Frames a second that come out.
+    pub to: u32,
+    /// The number of channels, from 1 to 65,535.
+    pub channels: usize,
+    /// How much is rejected.
+    pub quality: Quality,
+    /// How many frames come out.
+    pub length: LengthRule,
+}
+
+impl ResampleConfig {
+    /// A converter between these rates with [`Quality::Strict150`] and
+    /// [`LengthRule::Ceil`].
+    pub fn new(from: u32, to: u32, channels: usize) -> Self {
+        Self {
+            from,
+            to,
+            channels,
+            quality: Quality::default(),
+            length: LengthRule::default(),
+        }
+    }
+}
+
+/// The filters of a converter, which all its copies share.
+#[derive(Debug)]
+struct Chain {
+    filters: Vec<Filter>,
+    /// For each filter the numbers of the first input and the first output.
+    starts: Vec<(i64, i64)>,
+    /// Hertz of the input rate, or the input side of a bare ratio.
+    from: f64,
+    /// Hertz of the lower of the two rates.
+    lower: f64,
+}
+
+impl Chain {
+    fn new(steps: &[Step], from: f64, to: f64) -> Self {
+        let filters: Vec<Filter> = steps.iter().map(|&step| Filter::new(step)).collect();
+        // A filter rings before its first input. The next one hears that, but only from the
+        // first value on that some output of it reads, and the last starts with frame 0.
+        let mut wanted = vec![0; filters.len()];
+        for n in (1..filters.len()).rev() {
+            wanted[n - 1] = filters[n].oldest_input(wanted[n]);
+        }
+        let mut starts = Vec::with_capacity(filters.len());
+        let mut input = 0;
+        for (n, (filter, &wanted)) in filters.iter().zip(&wanted).enumerate() {
+            let output = if n + 1 == filters.len() {
+                0
+            } else {
+                Ord::max(wanted, filter.first_output(input))
+            };
+            starts.push((input, output));
+            input = output;
+        }
+        Self {
+            filters,
+            starts,
+            from,
+            lower: soundkit_dsp::det::smaller(from, to),
+        }
+    }
+
+    /// Every channel starts like this.
+    fn at_rest(&self) -> Channel {
+        let start = |(filter, &(input, output))| Line::new(filter, output, input);
+        Channel {
+            lines: self.filters.iter().zip(&self.starts).map(start).collect(),
+        }
+    }
+}
+
+/// One channel between two calls.
+#[derive(Clone, Debug)]
+struct Channel {
+    lines: Vec<Line>,
+}
+
+/// The room in which a block is worked on. It holds nothing between two calls.
+#[derive(Clone, Debug, Default)]
+struct Work {
+    input: Vec<f64>,
+    output: Vec<f64>,
+    gathered: Vec<f64>,
+}
+
+impl Channel {
+    /// Sends `work.input` through all filters and leaves the result in `work.output`.
+    fn take(&mut self, chain: &Chain, work: &mut Work) {
+        for (filter, line) in chain.filters.iter().zip(&mut self.lines) {
+            work.output.clear();
+            line.take(filter, &work.input, &mut work.output, &mut work.gathered);
+            core::mem::swap(&mut work.input, &mut work.output);
+        }
+        core::mem::swap(&mut work.input, &mut work.output);
+    }
+}
+
+/// Converts a signal from one rate to another, block by block.
+///
+/// Push any number of frames at a time and call one of the `finish` methods at the end. The
+/// outputs of all calls together are the converted signal, and they are the same bits
+/// however the signal was cut. **Every call appends to its output buffer** and never clears
+/// it.
+///
+/// The outputs come later than their inputs, by half the length of the filters: 2.5 ms from
+/// 44.1 to 48 kHz. `finish` gives the rest. After that only [`reset`](Self::reset) starts
+/// another signal.
+///
+/// The tables are built by `new` and can take some megabytes. A clone shares them.
+#[derive(Clone, Debug)]
+pub struct Resampler {
+    chain: Arc<Chain>,
+    channels: Vec<Channel>,
+    ratio: Ratio,
+    quality: Quality,
+    length: LengthRule,
+    /// The frames taken and given so far.
+    taken: u64,
+    given: u64,
+    is_finished: bool,
+    work: Work,
+}
+
+impl Resampler {
+    /// Builds the filters for two rates.
+    pub fn new(config: &ResampleConfig) -> Result<Self, ResampleError> {
+        Self::with_ratio(
+            u64::from(config.to),
+            u64::from(config.from),
+            config.channels,
+            config.quality,
+            config.length,
+        )
+    }
+
+    /// Builds the filters for a bare ratio: `up` frames come out for `down` that go in.
+    ///
+    /// Wherever this converter speaks of hertz, the input has `down` frames a second then
+    /// and the output `up`.
+    ///
+    /// # Errors
+    ///
+    /// A zero on either side; a ratio over [`LARGEST_RATIO`]; [`Quality::HalfBand150`] for a
+    /// ratio that is not a power of two; and [`Quality::Strict180`] for one that needs more
+    /// than 1,280 phases. No quality is ever taken for another.
+    pub fn with_ratio(
+        up: u64,
+        down: u64,
+        channels: usize,
+        quality: Quality,
+        length: LengthRule,
+    ) -> Result<Self, ResampleError> {
+        if channels == 0 || channels > MOST_CHANNELS {
+            return Err(ResampleError::Channels { channels });
+        }
+        if up == 0 || down == 0 {
+            return Err(ResampleError::Ratio { up, down });
+        }
+        let ratio = Ratio::new(up, down);
+        let steps = chain(ratio, quality)?;
+        let chain = Chain::new(&steps, down as f64, up as f64);
+        Ok(Self {
+            channels: vec![chain.at_rest(); channels],
+            chain: Arc::new(chain),
+            ratio,
+            quality,
+            length,
+            taken: 0,
+            given: 0,
+            is_finished: false,
+            work: Work::default(),
+        })
+    }
+
+    /// How many frames come out in all for this many that go in.
+    pub fn output_frames(&self, input_frames: u64) -> u64 {
+        self.length.frames(input_frames, self.ratio)
+    }
+
+    /// Takes whole frames and appends the frames that they complete.
+    ///
+    /// # Errors
+    ///
+    /// Samples that are not a whole number of frames, a sample that is not a number or
+    /// larger than [`LARGEST_SAMPLE`], and a signal that has been finished. Nothing of
+    /// such a call is taken and nothing is appended.
+    pub fn push_interleaved_f64(
+        &mut self,
+        input: &[f64],
+        output: &mut Vec<f64>,
+    ) -> Result<(), ResampleError> {
+        self.push(input, output, |value| value)
+    }
+
+    /// The same for `f32`. Everything between is `f64`, and each output is rounded once.
+    pub fn push_interleaved_f32(
+        &mut self,
+        input: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<(), ResampleError> {
+        self.push(input, output, |value| value as f32)
+    }
+
+    /// Ends the signal and appends the frames that are still missing.
+    ///
+    /// # Errors
+    ///
+    /// Only when the signal has been finished before.
+    pub fn finish_f64(&mut self, output: &mut Vec<f64>) -> Result<(), ResampleError> {
+        self.finish(output, |value| value)
+    }
+
+    /// The same for `f32`.
+    pub fn finish_f32(&mut self, output: &mut Vec<f32>) -> Result<(), ResampleError> {
+        self.finish(output, |value| value as f32)
+    }
+
+    /// Forgets the signal so far. The next push starts another one, with the same filters.
+    pub fn reset(&mut self) {
+        self.channels.fill(self.chain.at_rest());
+        self.taken = 0;
+        self.given = 0;
+        self.is_finished = false;
+    }
+
+    fn push<In: Copy + Into<f64>, Out: Copy + Default>(
+        &mut self,
+        input: &[In],
+        output: &mut Vec<Out>,
+        round: impl Fn(f64) -> Out + Copy,
+    ) -> Result<(), ResampleError> {
+        let channels = self.channels.len();
+        if self.is_finished {
+            return Err(ResampleError::Finished);
+        }
+        if !input.len().is_multiple_of(channels) {
+            return Err(ResampleError::PartialFrame {
+                samples: input.len(),
+                channels,
+            });
+        }
+        for (place, &sample) in input.iter().enumerate() {
+            let size = sample.into().abs();
+            if size.is_nan() || size > LARGEST_SAMPLE {
+                return Err(ResampleError::Sample {
+                    frame: self.taken + (place / channels) as u64,
+                    channel: place % channels,
+                });
+            }
+        }
+        for block in input.chunks(BLOCK * channels) {
+            self.convert(output, round, u64::MAX, |channel, work| {
+                let samples = block.iter().skip(channel).step_by(channels);
+                work.extend(samples.map(|&sample| sample.into()));
+            });
+        }
+        self.taken += (input.len() / channels) as u64;
+        Ok(())
+    }
+
+    fn finish<Out: Copy + Default>(
+        &mut self,
+        output: &mut Vec<Out>,
+        round: impl Fn(f64) -> Out + Copy,
+    ) -> Result<(), ResampleError> {
+        if self.is_finished {
+            return Err(ResampleError::Finished);
+        }
+        // Behind the signal the filters hear silence until every frame is there.
+        let all = self.output_frames(self.taken);
+        while self.given < all {
+            let missing = all - self.given;
+            self.convert(output, round, missing, |_, work| work.resize(BLOCK, 0.0));
+        }
+        self.is_finished = true;
+        Ok(())
+    }
+
+    /// Converts one block of every channel and appends at most `most` frames.
+    fn convert<Out: Copy + Default>(
+        &mut self,
+        output: &mut Vec<Out>,
+        round: impl Fn(f64) -> Out,
+        most: u64,
+        fill: impl Fn(usize, &mut Vec<f64>),
+    ) {
+        let channels = self.channels.len();
+        let start = output.len();
+        let mut frames = 0;
+        for (place, channel) in self.channels.iter_mut().enumerate() {
+            self.work.input.clear();
+            fill(place, &mut self.work.input);
+            channel.take(&self.chain, &mut self.work);
+            let made = &self.work.output;
+            // Every channel completes the same frames.
+            if place == 0 {
+                frames = Ord::min(made.len() as u64, most) as usize;
+                output.resize(start + frames * channels, Out::default());
+            }
+            let slots = output[start..].iter_mut().skip(place).step_by(channels);
+            for (slot, &value) in slots.zip(made) {
+                *slot = round(value);
+            }
+        }
+        self.given += frames as u64;
+    }
+
+    /// Which filters are at work, and what they measure.
+    ///
+    /// The rejection is read from the taps as they are, which takes some time for the
+    /// long tables. Ask once.
+    pub fn design(&self) -> Design {
+        let mut stages = Vec::with_capacity(self.chain.filters.len());
+        // How often a filter gives an output for each frame that comes out at the end.
+        let mut share = 1.0;
+        for filter in self.chain.filters.iter().rev() {
+            stages.push(StageDesign {
+                rate_change: filter.rate_change,
+                products: filter.products(),
+                share,
+                rejection_db: filter.rejection_db(),
+                table_bytes: core::mem::size_of_val(filter.taps()),
+            });
+            share /= filter.rate_change;
+        }
+        stages.reverse();
+        let mut products = 0.0;
+        let mut least: Option<f64> = None;
+        for stage in &stages {
+            products += stage.products * stage.share;
+            least = Some(least.map_or(stage.rejection_db, |least| {
+                soundkit_dsp::det::smaller(least, stage.rejection_db)
+            }));
+        }
+        // With equal rates nothing is filtered.
+        let (pass, stop) = if stages.is_empty() {
+            (0.5, 0.5)
+        } else {
+            (PASS, self.quality.closed_from())
+        };
+        Design {
+            pass_band_hz: pass * self.chain.lower,
+            stop_band_hz: stop * self.chain.lower,
+            stated_rejection_db: self.quality.stated_db(),
+            rejection_db: least,
+            products_per_output: products,
+            table_bytes: stages.iter().map(|stage| stage.table_bytes).sum::<usize>(),
+            stages,
+        }
+    }
+
+    /// The gain of all filters together at one frequency, 1 for a tone that is left alone.
+    ///
+    /// Up to half the output rate this is the gain of a tone of the input. For the
+    /// frequencies over half the lower rate it is that of what must not be there: an
+    /// image at `hz` in the output, or a tone at `hz` in the input that folds back. The
+    /// phase is always zero.
+    pub fn gain_at(&self, hz: f64) -> f64 {
+        let mut turns = hz / self.chain.from;
+        let mut gain = 1.0;
+        for filter in &self.chain.filters {
+            gain *= filter.gain(turns);
+            turns /= filter.rate_change;
+        }
+        gain
+    }
+
+    /// The taps of every filter, for the golden files. Only with the feature `testing`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn tables(&self) -> Vec<Vec<f64>> {
+        let filters = self.chain.filters.iter();
+        filters.map(|filter| filter.taps().to_vec()).collect()
+    }
+
+    /// The converter as if it had taken this many frames of silence and nobody had kept what
+    /// came out. Only the counters move. Only with the feature `testing`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn after_silence(&self, frames: u64) -> Self {
+        let mut later = self.clone();
+        later.reset();
+        later.taken = frames;
+        let mut input = frames as i64;
+        let mut lines = Vec::new();
+        for (filter, &(_, first)) in self.chain.filters.iter().zip(&self.chain.starts) {
+            let output = Ord::max(first, filter.first_output(input));
+            lines.push(Line::new(filter, output, input));
+            input = output;
+        }
+        later.channels.fill(Channel { lines });
+        later.given = input as u64;
+        later
+    }
+}
+
+/// What a [`Resampler`] is made of, see [`Resampler::design`].
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Design {
+    /// The filters in the order in which the signal passes them. None when the rates are
+    /// the same.
+    pub stages: Vec<StageDesign>,
+    /// The gain is 1 within 0.000001 dB up to here.
+    pub pass_band_hz: f64,
+    /// From here on everything is rejected.
+    pub stop_band_hz: f64,
+    /// The rejection that the quality promises, in dB.
+    pub stated_rejection_db: f64,
+    /// The least rejection of any filter as it is built, in dB. `None` when there is none.
+    pub rejection_db: Option<f64>,
+    /// The multiplications for each output frame of one channel.
+    pub products_per_output: f64,
+    /// The size of all tables.
+    pub table_bytes: usize,
+}
+
+/// One filter of a [`Design`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StageDesign {
+    /// Its output rate over its input rate.
+    pub rate_change: f64,
+    /// The multiplications for each of its outputs, the mean over its phases.
+    pub products: f64,
+    /// How many outputs it gives for each output of the whole converter.
+    pub share: f64,
+    /// How far down its largest side lobe lies, in dB.
+    pub rejection_db: f64,
+    /// The size of its table.
+    pub table_bytes: usize,
+}
+
+/// Converts a whole signal of interleaved frames in one call, with [`LengthRule::Ceil`].
+pub fn resample_f64(
+    input: &[f64],
+    channels: usize,
+    from: u32,
+    to: u32,
+    quality: Quality,
+) -> Result<Vec<f64>, ResampleError> {
+    let config = ResampleConfig {
+        quality,
+        ..ResampleConfig::new(from, to, channels)
+    };
+    let mut resampler = Resampler::new(&config)?;
+    let mut output = Vec::new();
+    resampler.push_interleaved_f64(input, &mut output)?;
+    resampler.finish_f64(&mut output)?;
+    Ok(output)
+}

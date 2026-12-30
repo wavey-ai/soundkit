@@ -8,3 +8,19 @@ repository = "https://github.com/wavey-ai/soundkit"
 
 [features]
 default = []
+# Hands the filter tables to the tests and starts a converter behind a long
+# silence. Nothing that converts depends on it.
+testing = []
+# Tests that start an outside program to compare with. They are also ignored.
+outside-rulers = []
+
+[dependencies]
+soundkit-dsp = { path = "../soundkit-dsp", version = "0.14.0" }
+
+[dev-dependencies]
+soundkit-dsp = { path = "../soundkit-dsp", features = ["testing"] }
+soundkit-meter = { path = "../soundkit-meter" }
+soundkit-resample = { path = ".", features = ["testing"] }
+# The converter that soundkit uses today, at the version it uses: a rival in
+# one test.
+rubato = "0.14.1"
