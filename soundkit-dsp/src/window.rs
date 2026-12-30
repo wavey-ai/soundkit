@@ -1,4 +1,4 @@
-//! The Kaiser window and the two formulas that choose it.
+//! Windows: Kaiser with the two formulas that choose it, and Hann.
 //!
 //! J. F. Kaiser, "Nonrecursive digital filter design using the I0-sinh window
 //! function", 1974. The formulas are the ones every signal processing text
@@ -60,4 +60,41 @@ pub fn kaiser_len(rejection_db: f64, transition: f64) -> usize {
         0.9222
     };
     ((width / transition).ceil() as usize).saturating_add(1)
+}
+
+/// The Hann window for spectra: `sin^2(pi n / len)`. It is one period of a
+/// raised cosine, so the value that would close the period is not there.
+///
+/// One value is 1, no value is an empty vector.
+pub fn hann_periodic(len: usize) -> Vec<f64> {
+    if len < 2 {
+        return vec![1.0; len];
+    }
+    let mut window = hann(len);
+    window.truncate(len);
+    window
+}
+
+/// The Hann window for taps: `sin^2(pi n / (len - 1))`, with a zero at both
+/// ends. The second half mirrors the first bit for bit.
+///
+/// One value is 1, no value is an empty vector.
+pub fn hann_symmetric(len: usize) -> Vec<f64> {
+    if len < 2 {
+        return vec![1.0; len];
+    }
+    hann(len - 1)
+}
+
+/// The raised cosine over `steps` steps, with both of its ends.
+fn hann(steps: usize) -> Vec<f64> {
+    let mut window = vec![0.0; steps + 1];
+    for n in 0..steps / 2 + 1 {
+        let turns = det::divide(det::pair(n as f64, 0.0), det::pair(2.0 * steps as f64, 0.0));
+        let (sine, _) = det::sin_cos_of_pair(turns);
+        let value = sine.hi * sine.hi;
+        window[n] = value;
+        window[steps - n] = value;
+    }
+    window
 }

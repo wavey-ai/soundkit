@@ -336,7 +336,9 @@ const METHODS: &[&str] = &[
     "take_if", "then", "then_some", "then_with", "transpose", "try_into", "unwrap_or",
     "unwrap_or_default", "unwrap_or_else", "write_fmt", "write_str",
     // The types of this crate, for the crates that use them.
-    "biquads", "frames", "gain_at", "process", "read", "reset", "samples",
+    "at", "biquads", "forward", "frames", "gain_at", "inverse", "peak", "process", "read",
+    "real_forward", "real_inverse", "real_pair_forward", "real_pair_inverse", "real_pair_power",
+    "reset", "samples", "size",
 ];
 
 /// Names that are not the same on every run, or that leave Rust.
