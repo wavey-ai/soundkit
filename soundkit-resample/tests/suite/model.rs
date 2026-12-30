@@ -6,7 +6,7 @@
 use super::subject::{Converter, Job, Subject};
 use soundkit_dsp::fir::{gain_at, low_pass};
 use soundkit_dsp::{det, window};
-use soundkit_resample::{LengthRule, Quality, ResampleError, LARGEST_SAMPLE};
+use soundkit_resample::{LengthRule, Quality, ResampleConfig, ResampleError, LARGEST_SAMPLE};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -67,10 +67,20 @@ pub enum Fault {
     PushBehindTheEnd,
     ResetKeepsTheHistory,
     RatioWithoutALimit,
+    // What an attack got past the first form of the suite.
+    OneCallTakesOneChannel,
+    OneCallForgetsTheQuality,
+    RatesForgetTheQuality,
+    RatesForgetTheLength,
+    RoundedByDefault,
+    LongCallCutShort,
+    CurveTimeIn64Bits,
+    PhasesOver700TooMany,
+    FirstHalvingsOfALargeRatioTooShort,
 }
 
 impl Fault {
-    pub const ALL: [Fault; 51] = {
+    pub const ALL: [Fault; 60] = {
         use Fault::*;
         [
             DelayNotRemoved,
@@ -124,36 +134,83 @@ impl Fault {
             PushBehindTheEnd,
             ResetKeepsTheHistory,
             RatioWithoutALimit,
+            OneCallTakesOneChannel,
+            OneCallForgetsTheQuality,
+            RatesForgetTheQuality,
+            RatesForgetTheLength,
+            RoundedByDefault,
+            LongCallCutShort,
+            CurveTimeIn64Bits,
+            PhasesOver700TooMany,
+            FirstHalvingsOfALargeRatioTooShort,
         ]
     };
 }
 
 /// The converter in its plain form.
 pub fn model(fault: Option<Fault>) -> Subject {
+    let is = move |other: Fault| fault == Some(other);
     let built: RefCell<Vec<(Job, Rc<Vec<Plain>>)>> = RefCell::default();
-    Subject {
-        make: Rc::new(move |job| {
-            let tables = Job {
-                channels: 1,
-                length: LengthRule::Ceil,
-                ..*job
-            };
-            let mut built = built.borrow_mut();
-            let found = built.iter().find(|(other, _)| *other == tables);
-            let filters = match found {
-                Some((_, filters)) => filters.clone(),
-                None => {
-                    let filters = Rc::new(filters(job, fault)?);
-                    built.push((tables, filters.clone()));
-                    filters
-                }
-            };
-            if job.channels == 0 || job.channels > 65_535 {
-                return Err(ResampleError::Channels {
-                    channels: job.channels,
-                });
+    let make = move |job: &Job| -> Result<Box<dyn Converter>, ResampleError> {
+        let tables = Job {
+            channels: 1,
+            length: LengthRule::Ceil,
+            ..*job
+        };
+        let mut built = built.borrow_mut();
+        let found = built.iter().find(|(other, _)| *other == tables);
+        let filters = match found {
+            Some((_, filters)) => filters.clone(),
+            None => {
+                let filters = Rc::new(filters(job, fault)?);
+                built.push((tables, filters.clone()));
+                filters
             }
-            Ok(Box::new(Model::new(*job, filters, fault)))
+        };
+        if job.channels == 0 || job.channels > 65_535 {
+            return Err(ResampleError::Channels {
+                channels: job.channels,
+            });
+        }
+        Ok(Box::new(Model::new(*job, filters, fault)))
+    };
+    let make = Rc::new(make);
+    let (by_rates, in_one_call) = (make.clone(), make.clone());
+    Subject {
+        make,
+        config: Rc::new(move |from, to, channels| {
+            let mut config = ResampleConfig::new(from, to, channels);
+            config.quality = Quality::Strict150;
+            config.length = if is(Fault::RoundedByDefault) {
+                LengthRule::Round
+            } else {
+                LengthRule::Ceil
+            };
+            config
+        }),
+        by_rates: Rc::new(move |config| {
+            let mut job = Job::new(config.from, config.to).of(config.channels);
+            if !is(Fault::RatesForgetTheQuality) {
+                job.quality = config.quality;
+            }
+            if !is(Fault::RatesForgetTheLength) {
+                job.length = config.length;
+            }
+            by_rates(&job)
+        }),
+        in_one_call: Rc::new(move |input, channels, from, to, quality| {
+            let mut job = Job::new(from, to).of(channels);
+            if !is(Fault::OneCallForgetsTheQuality) {
+                job.quality = quality;
+            }
+            if is(Fault::OneCallTakesOneChannel) {
+                job.channels = channels.min(1);
+            }
+            let mut converter = in_one_call(&job)?;
+            let mut output = Vec::new();
+            converter.push_f64(input, &mut output)?;
+            converter.finish_f64(&mut output)?;
+            Ok(output)
         }),
     }
 }
@@ -434,7 +491,17 @@ fn filters(job: &Job, fault: Option<Fault>) -> Result<Vec<Plain>, ResampleError>
         } else {
             up *= 2;
         }
-        all.push(halve(down as f64 / up as f64));
+        let rate = down as f64 / up as f64;
+        if is(Fault::FirstHalvingsOfALargeRatioTooShort) && rate >= 64.0 && !halves {
+            // Edges reckoned for four times the rate were planted first, and then 20 taps less.
+            // Both change bits and break nothing: so far from the end of the band the taps to
+            // spare make up for it. These are too few by Kaiser's formula.
+            let mut edges = between(rate, false);
+            edges.len -= 32;
+            all.push(rows(1, 2, &edges, fault));
+            continue;
+        }
+        all.push(halve(rate));
     }
     if up == down {
         if is(Fault::EqualRatesFiltered) && all.is_empty() {
@@ -455,7 +522,11 @@ fn filters(job: &Job, fault: Option<Fault>) -> Result<Vec<Plain>, ResampleError>
         phases /= 2;
         doublings += 1;
     }
-    if phases <= 1_280 {
+    let most = match fault {
+        Some(Fault::PhasesOver700TooMany) if phases != 1_280 => 700,
+        _ => 1_280,
+    };
+    if phases <= most {
         let higher = phases.max(down);
         let mut lower = 1.0 / higher as f64;
         if is(Fault::CutoffOfTheHigherRate) {
@@ -551,8 +622,12 @@ impl Plain {
                 0.5 * (window[window.len() / 2] + sum(odd, &gathered, fault))
             }
             Kind::Curve(rows) => {
-                let row = (part * 512 / self.per) as usize;
-                let t = (part * 512 % self.per) as f64 / self.per as f64;
+                let mut places = part * 512;
+                if fault == Some(Fault::CurveTimeIn64Bits) {
+                    places = u128::from(places as u64);
+                }
+                let row = (places / self.per) as usize;
+                let t = (places % self.per) as f64 / self.per as f64;
                 let read = |n: usize| sum(&rows[row + n], window, fault);
                 match fault {
                     Some(Fault::StraightLinesInTheCurve) => (1.0 - t) * read(1) + t * read(2),
@@ -740,7 +815,11 @@ impl Model {
                 channel: place % channels,
             });
         }
-        let output = self.convert(input, u64::MAX);
+        let mut heard = input;
+        if self.is(Fault::LongCallCutShort) {
+            heard = &input[..input.len().min((1 << 22) * channels)];
+        }
+        let output = self.convert(heard, u64::MAX);
         self.taken += (input.len() / channels) as u64;
         Ok(output)
     }

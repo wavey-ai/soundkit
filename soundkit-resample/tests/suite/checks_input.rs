@@ -1,6 +1,7 @@
 //! How a signal is handed over: in what pieces, in how many channels, in which form, and
 //! what is refused.
 
+use super::checks_time::frames;
 use super::subject::{bits, same, Converter, Job, Subject};
 use super::{some, Check};
 use crate::hold;
@@ -23,6 +24,14 @@ pub const CHECKS: &[Check] = &[
     ("bad_samples_are_refused", bad_samples_are_refused),
     ("an_end_is_an_end", an_end_is_an_end),
     ("impossible_jobs_are_named", impossible_jobs_are_named),
+    (
+        "every_entrance_is_the_same_converter",
+        every_entrance_is_the_same_converter,
+    ),
+    (
+        "a_long_call_is_converted_to_its_end",
+        a_long_call_is_converted_to_its_end,
+    ),
 ];
 
 fn kinds() -> Vec<Job> {
@@ -344,6 +353,12 @@ fn impossible_jobs_are_named(s: &Subject) -> Result<String, String> {
     }
     // At the limits everything works.
     for job in [
+        // One phase less than a table can have, and more than any pair of common rates has
+        // but for the largest.
+        bare(1_279, 1_278, Strict180),
+        bare(1_280, 1_279, Strict180),
+        bare(1_000, 1_001, Strict180),
+        bare(701, 700, Strict180),
         bare(256, 1, Strict180),
         bare(1, 256, HalfBand150),
         bare(1, 256, Strict150),
@@ -359,4 +374,161 @@ fn impossible_jobs_are_named(s: &Subject) -> Result<String, String> {
         hold!(output.iter().all(|x| x.abs() < 1.0), "{job}: too loud");
     }
     Ok("ratios, phases, powers of two, channels".into())
+}
+
+/// Two rates, a bare ratio, and one call for a whole signal lead to one converter. The bare
+/// ratio is what every other check goes through, so its bits are the right ones here; the
+/// defaults and the lengths are those of the documents.
+fn every_entrance_is_the_same_converter(s: &Subject) -> Result<String, String> {
+    use Quality::*;
+    let config = (s.config)(44_100, 48_000, 2);
+    hold!(
+        (config.from, config.to, config.channels) == (44_100, 48_000, 2)
+            && (config.quality, config.length) == (Strict150, LengthRule::Ceil),
+        "the defaults are not those of the documents: {config:?}"
+    );
+    let mut signals = 0;
+    for (from, to, qualities) in [
+        (48_000, 44_100, &[Strict150, Strict180][..]),
+        (96_000, 48_000, &[Strict150, Strict180, HalfBand150]),
+        (24_000, 48_000, &[HalfBand150, Strict180]),
+    ] {
+        for &quality in qualities {
+            for channels in [2, 3] {
+                // 460.3, 465.8 and 250.5 frames, and more: at each of the first two pairs the
+                // three rules do not agree.
+                for input_frames in [501, 507] {
+                    let input = white(75, input_frames * channels);
+                    let job = Job::new(from, to).with(quality).of(channels);
+                    for rule in [LengthRule::Ceil, LengthRule::Round, LengthRule::Floor] {
+                        let job = job.long(rule);
+                        let mut config = (s.config)(from, to, channels);
+                        config.quality = quality;
+                        config.length = rule;
+                        let mut converter =
+                            (s.by_rates)(&config).map_err(|why| error(&job, why))?;
+                        let mut output = Vec::new();
+                        converter
+                            .push_f64(&input, &mut output)
+                            .and_then(|()| converter.finish_f64(&mut output))
+                            .map_err(|why| error(&job, why))?;
+                        let right = frames(rule, input_frames as u64, &job) as usize * channels;
+                        hold!(
+                            output.len() == right,
+                            "{job}, {rule:?}: by its rates {input_frames} frames of {channels} \
+                             give {} samples and not {right}",
+                            output.len()
+                        );
+                        hold!(
+                            same(&output, &s.convert(&job, &input)?),
+                            "{job}, {rule:?}, {channels} channels: two rates are not their ratio"
+                        );
+                        signals += 1;
+                    }
+                    let output = (s.in_one_call)(&input, channels, from, to, quality)
+                        .map_err(|why| error(&job, why))?;
+                    hold!(
+                        same(&output, &s.convert(&job, &input)?),
+                        "{job}, {channels} channels: one call is not the same converter"
+                    );
+                    signals += 1;
+                }
+            }
+        }
+    }
+    // What is refused is refused at every entrance.
+    let call = |input: &[f64], channels, from, to, quality| {
+        (s.in_one_call)(input, channels, from, to, quality).err()
+    };
+    let not_a_number = ResampleError::Sample {
+        frame: 1,
+        channel: 0,
+    };
+    for (found, expected) in [
+        (
+            (s.by_rates)(&(s.config)(0, 48_000, 1)).err(),
+            ResampleError::Ratio {
+                up: 48_000,
+                down: 0,
+            },
+        ),
+        (
+            call(&[0.0], 1, 48_000, 0, Strict150),
+            ResampleError::Ratio {
+                up: 0,
+                down: 48_000,
+            },
+        ),
+        (
+            call(&[0.0], 0, 48_000, 44_100, Strict150),
+            ResampleError::Channels { channels: 0 },
+        ),
+        (
+            call(&[0.0; 3], 2, 48_000, 44_100, Strict150),
+            ResampleError::PartialFrame {
+                samples: 3,
+                channels: 2,
+            },
+        ),
+        (
+            call(&[0.0, 0.0, f64::NAN], 2, 48_000, 44_100, Strict150),
+            ResampleError::PartialFrame {
+                samples: 3,
+                channels: 2,
+            },
+        ),
+        (
+            call(&[0.0, 0.0, f64::NAN, 0.0], 2, 48_000, 44_100, Strict150),
+            not_a_number,
+        ),
+        (
+            call(&[0.0], 1, 44_101, 48_000, Strict180),
+            ResampleError::TooManyPhases {
+                phases: 48_000,
+                most: 1_280,
+            },
+        ),
+    ] {
+        hold!(found == Some(expected), "{expected:?}: {found:?}");
+    }
+    Ok(format!("{signals} signals, 7 refusals"))
+}
+
+/// One call of more than four million frames gives what the same frames give in pieces, and
+/// with equal rates it gives them back.
+fn a_long_call_is_converted_to_its_end(s: &Subject) -> Result<String, String> {
+    const FRAMES: usize = (1 << 22) + 100_001;
+    let input = white(76, FRAMES);
+    let jobs = [
+        Job::new(48_000, 48_000),
+        Job::new(48_000, 24_000).with(Quality::HalfBand150),
+    ];
+    for job in some(&jobs, 1) {
+        let output = s.convert(job, &input)?;
+        let right = frames(job.length, FRAMES as u64, job);
+        hold!(
+            output.len() as u64 == right,
+            "{job}: {FRAMES} frames in one call give {} and not {right}",
+            output.len()
+        );
+        if job.up == job.down {
+            hold!(same(&output, &input), "{job}: the samples have changed");
+            continue;
+        }
+        let mut converter = s.converter(job)?;
+        let mut pieces = Vec::new();
+        for piece in input.chunks(65_536) {
+            converter
+                .push_f64(piece, &mut pieces)
+                .map_err(|why| error(job, why))?;
+        }
+        converter
+            .finish_f64(&mut pieces)
+            .map_err(|why| error(job, why))?;
+        hold!(
+            same(&output, &pieces),
+            "{job}: one long call gives other bits than pieces of it"
+        );
+    }
+    Ok(format!("{FRAMES} frames"))
 }

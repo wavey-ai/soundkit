@@ -70,6 +70,10 @@ fn the_design_is_what_the_documents_say() {
     let design = of(Job::new(44_100, 48_000).with(Quality::Strict180));
     assert_eq!(design.stated_rejection_db, 180.0);
     assert_eq!(design.products_per_output, 272.0);
+    // As many phases as a table can have.
+    let design = of(Job::new(44_100, 384_000));
+    assert_eq!(design.table_bytes, 8 * 1_280 * 224);
+    assert_eq!(design.stages[0].table_bytes, design.table_bytes);
     // Down, the row is longer by the ratio.
     let design = of(Job::new(48_000, 32_000));
     assert_eq!(design.stop_band_hz, 16_000.0);
@@ -95,6 +99,28 @@ fn the_design_is_what_the_documents_say() {
     let least = first.rejection_db.min(second.rejection_db);
     assert_eq!(design.rejection_db, Some(least));
     assert!(first.rejection_db != second.rejection_db);
+    // Through the curve: a doubling to 88,200 Hz, a curve of 515 rows of 32, and the last
+    // halving from 88,202. Each output of the curve reads four rows and adds them up with four
+    // weights, and the halving takes two of its outputs for one.
+    let design = of(Job::new(48_000, 44_101));
+    let [first, curve, last] = design.stages[..] else {
+        panic!("{design:?}")
+    };
+    assert_eq!(curve.table_bytes, 8 * 515 * 32);
+    assert_eq!(curve.products, 4.0 * 32.0 + 4.0);
+    assert_eq!((curve.share, last.share), (2.0, 1.0));
+    assert!((curve.rate_change - 44_101.0 / 48_000.0).abs() < 1e-15);
+    // 503 taps in two rows, and 467 in one.
+    assert_eq!((first.products, last.products), (252.0, 467.0));
+    assert_eq!((first.table_bytes, last.table_bytes), (8 * 504, 8 * 467));
+    assert_eq!(design.table_bytes, 8 * (504 + 515 * 32 + 467));
+    // 1,279 phases are not too many, in either quality.
+    for quality in [Quality::Strict150, Quality::Strict180] {
+        for (from, to) in [(1_278, 1_279), (1_001, 1_000), (700, 701)] {
+            let design = of(Job::new(from, to).with(quality));
+            assert_eq!(design.stages.len(), 1, "{from} to {to} {quality:?}");
+        }
+    }
     // Two doublings: the first gives half as many. Every second output is an input.
     let design = of(Job::new(24_000, 96_000).with(Quality::HalfBand150));
     assert_eq!(design.stages[0].share, 0.5);
@@ -108,6 +134,59 @@ fn the_design_is_what_the_documents_say() {
         (design.pass_band_hz, design.stop_band_hz),
         (24_000.0, 24_000.0)
     );
+}
+
+/// Every error in full, as it is read by somebody who has not seen the code.
+#[test]
+fn every_error_says_what_is_wrong() {
+    use soundkit_resample::ResampleError::*;
+    let bad = |up, down| Ratio { up, down }.to_string();
+    for text in [bad(0, 1), bad(1, 0), bad(0, 0)] {
+        assert_eq!(text, "a rate of zero cannot be converted");
+    }
+    assert_eq!(
+        bad(257, 2_000),
+        "a ratio of 257 to 2000 is over the limit of 256 to 1"
+    );
+    for (error, text) in [
+        (
+            NotAPowerOfTwo { up: 147, down: 160 },
+            "half-band filters change the rate by powers of two only, not by 147 to 160",
+        ),
+        (
+            TooManyPhases {
+                phases: 44_101,
+                most: 1_280,
+            },
+            "a rejection of 180 dB needs one row of taps for each phase; this ratio has 44101 \
+             phases and the limit is 1280",
+        ),
+        (
+            Channels { channels: 70_000 },
+            "70000 channels are outside the range from 1 to 65535",
+        ),
+        (
+            PartialFrame {
+                samples: 7,
+                channels: 3,
+            },
+            "7 samples are not a whole number of frames of 3 channels",
+        ),
+        (
+            Sample {
+                frame: 123,
+                channel: 4,
+            },
+            "the sample in frame 123, channel 4 is not a number or is larger than 2^32",
+        ),
+        (
+            Memory { frames: 99 },
+            "there is no memory for 99 frames of output",
+        ),
+        (Finished, "the signal has ended; reset starts another one"),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
 }
 
 /// 9 MB of input would become 2.3 GB of output, which 32 bits cannot address in one piece: the

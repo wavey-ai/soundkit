@@ -1,6 +1,6 @@
 //! Lengths and times: how many frames come out, and where everything stands.
 
-use super::measure::{apart, divisor, fit_sine, peak, size};
+use super::measure::{apart, db, divisor, fit_sine, peak, size, Waves};
 use super::subject::{same, Job, Subject};
 use super::{some, Check, FULL};
 use crate::hold;
@@ -27,6 +27,10 @@ pub const CHECKS: &[Check] = &[
         silence_around_changes_nothing,
     ),
     ("time_goes_on_over_32_bits", time_goes_on_over_32_bits),
+    (
+        "sides_of_64_bits_keep_their_times",
+        sides_of_64_bits_keep_their_times,
+    ),
 ];
 
 /// Pairs with every kind of chain: rows up and down, halvings before them, doublings behind
@@ -51,7 +55,7 @@ pub const PAIRS: [(u32, u32); 16] = [
 ];
 
 /// The rule of the documents, counted out in whole numbers.
-fn frames(rule: LengthRule, input: u64, job: &Job) -> u64 {
+pub fn frames(rule: LengthRule, input: u64, job: &Job) -> u64 {
     let over = u128::from(input) * u128::from(job.up);
     let down = u128::from(job.down);
     let mut whole = over / down;
@@ -336,4 +340,37 @@ fn time_goes_on_over_32_bits(s: &Subject) -> Result<String, String> {
         );
     }
     Ok("across 2^32 frames".into())
+}
+
+/// A ratio whose two sides take all 64 bits. Its times have parts that take 64 bits too, and
+/// each sample of a sum of waves shows whether one of them was cut short.
+fn sides_of_64_bits_keep_their_times(s: &Subject) -> Result<String, String> {
+    let mut worst = f64::MIN;
+    let jobs = [
+        Job::bare((1 << 63) + 9, (1 << 62) + 11),
+        Job::bare(u64::MAX / 7, u64::MAX / 3),
+        Job::bare(u64::MAX - 2, u64::MAX / 5),
+        Job::bare(u64::MAX / 9, u64::MAX - 7),
+    ];
+    for (n, job) in some(&jobs, 2).iter().enumerate() {
+        let ratio = job.up as f64 / job.down as f64;
+        // In turns for each frame of the input.
+        let waves = Waves::new(60 + n as u64, 40, 0.001, 0.4535 * ratio.min(1.0));
+        let input: Vec<f64> = (0..2 * job.reach() as u64 + 600)
+            .map(|frame| waves.at_time(frame, 0.0))
+            .collect();
+        let output = s.convert(job, &input)?;
+        for k in job.settled(output.len()) {
+            let time = k as u128 * u128::from(job.down);
+            let up = u128::from(job.up);
+            let right = waves.at_time((time / up) as u64, (time % up) as f64 / job.up as f64);
+            let error = db((output[k] - right).abs());
+            worst = worst.max(error);
+            hold!(
+                error < -job.stated_db(),
+                "{job}: frame {k} is {error:.1} dB off"
+            );
+        }
+    }
+    Ok(format!("largest error of a sample {worst:.1} dB"))
 }

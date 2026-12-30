@@ -291,10 +291,15 @@ impl Waves {
     }
 
     pub fn at(&self, seconds_num: u64, rate: u32) -> f64 {
+        let rate = u64::from(rate);
+        let rest = (seconds_num % rate) as f64 / rate as f64;
+        self.at_time(seconds_num / rate, rest)
+    }
+
+    /// At a time in whole units and a part of one, for frequencies in turns a unit.
+    pub fn at_time(&self, whole: u64, rest: f64) -> f64 {
         let mut sum = 0.0;
         for &(hz, phase) in &self.0 {
-            let whole = seconds_num / u64::from(rate);
-            let rest = (seconds_num % u64::from(rate)) as f64 / f64::from(rate);
             let turns = (hz * whole as f64).fract() + hz * rest + phase;
             sum += (TAU * (turns - turns.round())).cos();
         }

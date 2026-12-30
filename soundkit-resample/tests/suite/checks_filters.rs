@@ -81,6 +81,8 @@ fn the_whole_response_is_as_stated(s: &Subject) -> Result<String, String> {
         Job::new(2, 3),
         Job::new(1, 5),
         Job::new(7, 1),
+        Job::new(384_000, 3_000),
+        Job::new(3_000, 384_000).with(Strict180),
     ];
     let mut report = Vec::new();
     for job in some(&jobs, 5) {
@@ -151,6 +153,8 @@ fn the_plain_form_to_the_bit(s: &Subject) -> Result<String, String> {
         Job::new(8_000, 7_999).long(LengthRule::Floor),
         Job::new(1, 200),
         Job::new(200, 1),
+        Job::new(1, 256),
+        Job::new(256, 1),
     ];
     let mut frames = 0;
     for job in some(&jobs, 5) {

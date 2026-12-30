@@ -1,7 +1,9 @@
 //! What the suite is run on: a converter behind a small interface, so that a wrong version
 //! can stand in its place.
 
-use soundkit_resample::{LengthRule, Quality, ResampleError, Resampler};
+use soundkit_resample::{
+    resample_f64, LengthRule, Quality, ResampleConfig, ResampleError, Resampler,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -24,6 +26,15 @@ impl Job {
             channels: 1,
             quality: Quality::Strict150,
             length: LengthRule::Ceil,
+        }
+    }
+
+    /// A bare ratio, one channel, `Strict150`, `Ceil`.
+    pub fn bare(up: u64, down: u64) -> Self {
+        Self {
+            up,
+            down,
+            ..Self::new(1, 1)
         }
     }
 
@@ -143,11 +154,20 @@ impl Converter for Resampler {
     }
 }
 
-type Make = dyn Fn(&Job) -> Result<Box<dyn Converter>, ResampleError>;
+type Made = Result<Box<dyn Converter>, ResampleError>;
+type InOneCall = dyn Fn(&[f64], usize, u32, u32, Quality) -> Result<Vec<f64>, ResampleError>;
 
+/// A converter with every way into it. All checks but one go through `make`.
 #[derive(Clone)]
 pub struct Subject {
-    pub make: Rc<Make>,
+    /// `Resampler::with_ratio`.
+    pub make: Rc<dyn Fn(&Job) -> Made>,
+    /// `ResampleConfig::new`.
+    pub config: Rc<dyn Fn(u32, u32, usize) -> ResampleConfig>,
+    /// `Resampler::new`.
+    pub by_rates: Rc<dyn Fn(&ResampleConfig) -> Made>,
+    /// `resample_f64`.
+    pub in_one_call: Rc<InOneCall>,
 }
 
 impl Subject {
@@ -165,6 +185,9 @@ impl Subject {
                 built.push((*job, resampler.clone()));
                 Ok(Box::new(resampler))
             }),
+            config: Rc::new(ResampleConfig::new),
+            by_rates: Rc::new(|config| Ok(Box::new(Resampler::new(config)?))),
+            in_one_call: Rc::new(resample_f64),
         }
     }
 
