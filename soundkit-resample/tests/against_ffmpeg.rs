@@ -24,7 +24,7 @@ use soundkit_meter::{true_peak_f64, Profile};
 use soundkit_resample::{resample_f64, Quality};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use suite::measure::{db, fit_sine, impulses_in_all_places, size, Prototype};
+use suite::measure::{db, divisor, fit_sine, impulses_in_all_places, size, Prototype};
 
 /// Who converts.
 #[derive(Clone, Debug)]
@@ -210,7 +210,7 @@ fn measure_filter(way: &Way, from: u32, to: u32, found: &mut Found) {
     found.edge = response.flat_to(0.1) / half;
 }
 
-fn measure(way: &Way, from: u32, to: u32) -> Found {
+fn measure(way: &Way, from: u32, to: u32, peaks: [f64; 5]) -> Found {
     let mut found = Found::default();
     measure_filter(way, from, to, &mut found);
     let ratio = (f64::from(from) / f64::from(to)).max(1.0);
@@ -246,23 +246,9 @@ fn measure(way: &Way, from: u32, to: u32) -> Found {
             *worst = off;
         }
     }
-    // Ends with silence outside. What is right is the sum of one sinc for each sample, which
-    // ends at half the lower rate, read at the frames that a file holds.
-    let peak = |signal: &[f64], rate: u32| {
-        let found = true_peak_f64(signal, 1, rate, Profile::Wide).unwrap();
-        found.dbtp().expect("a signal")
-    };
-    for (hz, phase) in [
-        (100, 0.25),
-        (1_000, 0.25),
-        (3_000, 0.0),
-        (3_000, 0.125),
-        (7_000, 0.25),
-    ] {
-        let input = sine(hz, 1, from, 1.0, phase, 2_400);
-        let output = way.convert(from, to, &input);
-        let right = sinc_sum(&input, from, to);
-        found.ends = found.ends.max((peak(&output, to) - peak(&right, to)).abs());
+    for ((hz, phase), right) in CUT.into_iter().zip(peaks) {
+        let output = way.convert(from, to, &cut_tone(hz, phase, from, to));
+        found.ends = found.ends.max((true_peak(&output, to) - right).abs());
     }
     for (n, phase) in [0.25, 0.0].into_iter().enumerate() {
         // Whole turns, so that it ends as it starts.
@@ -276,6 +262,34 @@ fn measure(way: &Way, from: u32, to: u32) -> Found {
         found.goes_on[n] = error(0..near).max(error(output.len() - near..output.len()));
     }
     found
+}
+
+/// Tones that begin and end at once: hertz, and the phase of the first sample in turns.
+const CUT: [(u64, f64); 5] = [
+    (100, 0.25),
+    (1_000, 0.25),
+    (3_000, 0.0),
+    (3_000, 0.125),
+    (7_000, 0.25),
+];
+
+/// Long enough for the longest filters, which give nothing for a shorter file, and so long that a whole number of frames comes out:
+/// then every rule for the length gives the same number, and the cut is in one place.
+fn cut_tone(hz: u64, phase: f64, from: u32, to: u32) -> Vec<f64> {
+    let step = u64::from(from) / divisor(u64::from(from), u64::from(to));
+    let frames = 19_200u64.next_multiple_of(step);
+    sine(hz, 1, from, 1.0, phase, frames as usize)
+}
+
+fn true_peak(signal: &[f64], rate: u32) -> f64 {
+    let found = true_peak_f64(signal, 1, rate, Profile::Wide).unwrap();
+    found.dbtp().expect("a signal")
+}
+
+/// The right true peaks of these tones when there is silence outside: the sum of one sinc for
+/// each sample, which ends at half the lower rate, read at the frames that a file holds.
+fn right_peaks(from: u32, to: u32) -> [f64; 5] {
+    CUT.map(|(hz, phase)| true_peak(&sinc_sum(&cut_tone(hz, phase, from, to), from, to), to))
 }
 
 /// The signal with silence before and behind it, without anything from half the lower rate on.
@@ -388,7 +402,8 @@ const OURS: [Quality; 2] = [Quality::Strict150, Quality::Strict180];
 /// value of a rival stands how `Strict150` did against it, and then how `Strict180` did.
 /// Gives the wins, ties and losses for each rival and quality.
 fn table(from: u32, to: u32, rivals: &[Way]) -> Vec<[[u32; 3]; 2]> {
-    let own = OURS.map(|quality| measure(&Way::Ours(quality), from, to));
+    let peaks = right_peaks(from, to);
+    let own = OURS.map(|quality| measure(&Way::Ours(quality), from, to, peaks));
     for (found, stated) in own.iter().zip([150.0, 180.0]) {
         assert!(
             found.closed < -stated - 3.0
@@ -400,7 +415,10 @@ fn table(from: u32, to: u32, rivals: &[Way]) -> Vec<[[u32; 3]; 2]> {
             "{stated} dB from {from} to {to}: {found:?}"
         );
     }
-    let theirs: Vec<Found> = rivals.iter().map(|way| measure(way, from, to)).collect();
+    let theirs: Vec<Found> = rivals
+        .iter()
+        .map(|way| measure(way, from, to, peaks))
+        .collect();
     let mut count = vec![[[0; 3]; 2]; rivals.len()];
     println!("\n### {from} to {to} Hz\n");
     let mut head = vec!["".to_owned()];
