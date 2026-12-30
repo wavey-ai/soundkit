@@ -283,7 +283,7 @@ fn reference(s: &Subject) -> Result<String, String> {
     Ok(format!("{count} moments within {worst:.1e} LU"))
 }
 
-/// 60 dB over full scale for a moment, then 60 dB under it. What is rounded away in the
+/// 90 dB over full scale for a moment, then 60 dB under it. What is rounded away in the
 /// loud part is as large as the quiet one.
 fn loud_then_quiet(s: &Subject) -> Result<String, String> {
     let rate = 8_000;
