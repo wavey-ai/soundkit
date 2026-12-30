@@ -17,6 +17,10 @@ pub const CHECKS: &[Check] = &[
         "the_stated_gain_is_flat_at_every_pair",
         the_stated_gain_is_flat_at_every_pair,
     ),
+    (
+        "images_of_one_tone_add_up_as_stated",
+        images_of_one_tone_add_up_as_stated,
+    ),
     ("the_plain_form_to_the_bit", the_plain_form_to_the_bit),
 ];
 
@@ -38,7 +42,7 @@ pub fn prototype(s: &Subject, job: &Job) -> Result<Prototype, String> {
 /// phases differ by their two sums, about 1e-9. Impulses in different places meet different
 /// phases then, and cannot be compared to the last bit. For one impulse alone
 /// `one_sample_comes_out_even_around_its_frame` does that.
-fn repeats_with_its_ratio(job: &Job) -> bool {
+pub fn repeats_with_its_ratio(job: &Job) -> bool {
     let common = divisor(job.up, job.down);
     let (up, mut down) = (job.up / common, job.down / common);
     while down >= 2 * up {
@@ -131,6 +135,37 @@ fn the_whole_response_is_as_stated(s: &Subject) -> Result<String, String> {
     }
     Ok(report.join("\n"))
 }
+
+/// The rejection holds for each image by itself. The documents say what all images of one
+/// tone can add up to in a single output, and that is held here.
+fn images_of_one_tone_add_up_as_stated(s: &Subject) -> Result<String, String> {
+    use Quality::*;
+    let jobs = [
+        Job::new(44_100, 48_000),
+        Job::new(12_000, 384_000).with(Strict180),
+        Job::new(1, 256),
+        Job::new(1, 256).with(Strict180),
+        Job::new(1, 32).with(HalfBand150),
+        Job::new(11_025, 384_000).with(Strict180),
+        Job::new(48_000, 44_100).with(Strict180),
+    ];
+    let mut worst = f64::MIN;
+    for job in some(&jobs, 2) {
+        let together = db(prototype(s, job)?.images_together(job.from(), job.flat_to()));
+        worst = worst.max(together + job.stated_db());
+        hold!(
+            together <= -job.stated_db() + IMAGES_ADD_UP,
+            "{job}: all images of a tone together come to {together:.2} dB"
+        );
+    }
+    Ok(format!(
+        "all images of one tone together: at most {worst:.2} dB over the stated rejection"
+    ))
+}
+
+/// How far all images of one tone together may lie over the rejection of a single one, in dB.
+/// The documents of `Quality` say it.
+pub const IMAGES_ADD_UP: f64 = 4.0;
 
 /// The bits of the same method written once more, where no history is thrown away and no
 /// time is added up.

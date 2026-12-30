@@ -136,6 +136,27 @@ fn the_design_is_what_the_documents_say() {
     );
 }
 
+/// The images of a converter that every hand can work out: it doubles the rate by giving every
+/// sample twice. For a tone at `v` turns a sample the even outputs are right and the odd ones
+/// half a sample late, so its gain is `cos(pi v / 2)`, and what comes and goes is
+/// `sin(pi v / 2)`: together `tan(pi v / 2)` of the tone.
+#[test]
+fn images_are_added_up_rightly() {
+    let held = suite::measure::Prototype {
+        taps: vec![0.0, 0.0, 0.5, 0.5, 0.0],
+        middle: 2,
+        taps_rate: 96_000.0,
+    };
+    for turns in [0.125, 0.25, 0.4375] {
+        let found = held.images_together(48_000, turns * 48_000.0);
+        let right = (std::f64::consts::FRAC_PI_2 * turns).tan();
+        assert!(
+            (found - right).abs() < 1e-12,
+            "{turns}: {found} and not {right}"
+        );
+    }
+}
+
 /// Every error in full, as it is read by somebody who has not seen the code.
 #[test]
 fn every_error_says_what_is_wrong() {
@@ -226,7 +247,7 @@ fn built(job: &suite::subject::Job) -> Resampler {
 #[test]
 #[ignore = "takes minutes"]
 fn every_pair_keeps_its_word() {
-    use suite::checks_filters::prototype;
+    use suite::checks_filters::{prototype, repeats_with_its_ratio, IMAGES_ADD_UP};
     use suite::measure::{db, divisor};
     use suite::subject::Job;
     const RATES: [u32; 15] = [
@@ -253,9 +274,16 @@ fn every_pair_keeps_its_word() {
         (2_579, 1_283),
         (1_283, 2_579),
     ]);
+    // Far up, where most images are: one filter with a row for each, only doublings, and
+    // doublings behind a full table.
+    pairs.extend((41..=256).map(|to| (1, to)));
+    pairs.extend([(5, 1_279), (21, 641 << 3)]);
     let subject = Subject::real();
     for quality in [Quality::Strict150, Quality::Strict180, Quality::HalfBand150] {
         let mut worst = [(f64::MIN, String::new()), (f64::MIN, String::new())];
+        let mut images = (f64::MIN, String::new());
+        // The smallest factor at which the images of one tone come over the stated figure.
+        let mut over = (f64::INFINITY, String::new());
         let (mut least, mut tried) = (f64::INFINITY, 0);
         for &(from, to) in &pairs {
             let job = Job::new(from, to).with(quality);
@@ -283,13 +311,29 @@ fn every_pair_keeps_its_word() {
             if closed > worst[1].0 {
                 worst[1] = (closed, job.to_string());
             }
+            if repeats_with_its_ratio(&job) {
+                let together = db(taps.images_together(job.from(), job.flat_to()));
+                assert!(
+                    together <= -job.stated_db() + IMAGES_ADD_UP,
+                    "{job}: all images of a tone together come to {together:.2} dB"
+                );
+                if together > images.0 {
+                    images = (together, job.to_string());
+                }
+                let factor = f64::from(to) / f64::from(from);
+                if together > -job.stated_db() && factor < over.0 {
+                    over = (factor, job.to_string());
+                }
+            }
             least = least.min(filters);
             tried += 1;
         }
         println!(
             "{quality:?}: {tried} jobs; off by at most {:.1e} dB in the flat band ({}); closed \
-             at {:.2} dB at least ({}); the weakest single filter {least:.2} dB",
-            worst[0].0, worst[0].1, worst[1].0, worst[1].1
+             at {:.2} dB at least ({}); the weakest single filter {least:.2} dB; all \
+             images of one tone together at most {:.2} dB ({}), and over the stated figure from \
+             {} on",
+            worst[0].0, worst[0].1, worst[1].0, worst[1].1, images.0, images.1, over.1
         );
     }
 }

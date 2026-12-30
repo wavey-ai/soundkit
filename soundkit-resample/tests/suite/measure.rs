@@ -178,6 +178,53 @@ impl Prototype {
             .fold(0.0, f64::max)
     }
 
+    /// The most that all images of one tone together make of a single output, over the size of
+    /// the tone, for the worst tone from 0 up to `most_hz`.
+    ///
+    /// Output `k` is the input filtered with the taps at the places `k down - n up`, so there is
+    /// one row of taps for each remainder of that by `up`. What the gain of one row differs
+    /// from the mean of all is no gain any more: it comes and goes with the output. It is the
+    /// sum of the images. This is exact, as there is a phase of the tone for which that sum
+    /// stands on the output in full, but for the step from tone to tone: 16 for each lobe.
+    pub fn images_together(&self, from: u32, most_hz: f64) -> f64 {
+        let up = (self.taps_rate / f64::from(from)).round() as usize;
+        let len = (16 * self.taps.len().div_ceil(up)).next_power_of_two();
+        let bins = (most_hz / f64::from(from) * len as f64).floor() as usize + 1;
+        let row = |place: usize| -> Vec<(f64, f64)> {
+            let mut data = vec![(0.0, 0.0); len];
+            for (slot, &tap) in data.iter_mut().zip(self.taps[place..].iter().step_by(up)) {
+                slot.0 = up as f64 * tap;
+            }
+            transform(&mut data);
+            data.truncate(bins);
+            // The row begins `place` parts of an input frame late.
+            for (bin, value) in data.iter_mut().enumerate() {
+                let turns = bin as f64 / len as f64 * place as f64 / up as f64;
+                let (sine, cosine) = (-TAU * turns).sin_cos();
+                *value = (
+                    value.0 * cosine - value.1 * sine,
+                    value.0 * sine + value.1 * cosine,
+                );
+            }
+            data
+        };
+        let mut mean = vec![(0.0, 0.0); bins];
+        for place in 0..up {
+            for (sum, value) in mean.iter_mut().zip(row(place)) {
+                sum.0 += value.0 / up as f64;
+                sum.1 += value.1 / up as f64;
+            }
+        }
+        let mut most = 0.0f64;
+        for place in 0..up {
+            for (mean, value) in mean.iter().zip(row(place)) {
+                let left = (value.0 - mean.0).hypot(value.1 - mean.1);
+                most = most.max(left / mean.0.hypot(mean.1));
+            }
+        }
+        most
+    }
+
     /// How unlike the two halves are: the largest difference between two outputs that should
     /// be one, for a sample of 1.
     pub fn lopsided(&self, up: f64) -> f64 {

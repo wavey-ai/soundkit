@@ -31,10 +31,15 @@ pub(crate) const MOST_PHASES: u64 = 1_280;
 /// How much a converter rejects, and how.
 ///
 /// Each figure is a promise about the filters as they are built: the largest gain in the
-/// stop band is at least 3 dB under it.
+/// stop band is at least 3 dB under it. So it holds for **each** image and alias by itself.
+///
+/// A tone leaves an image at each side of every multiple of the input rate, and in a single
+/// output sample they can add up. All images of one tone in the flat band together stay 146 or
+/// 176 dB under that tone in any sample. Only going up by a large factor are there enough of
+/// them to come over the figure at all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Quality {
-    /// Images and aliases 150 dB down. Flat to 0.907 of half the lower rate, closed from
+    /// Each image and alias 150 dB down. Flat to 0.907 of half the lower rate, closed from
     /// half the lower rate on. For every ratio.
     #[default]
     Strict150,

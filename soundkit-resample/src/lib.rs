@@ -32,10 +32,10 @@
 //!
 //! Every [`Quality`] is flat within 0.000001 dB up to 0.907 of half the lower of the two
 //! rates: 20 kHz at 44.1 kHz, 43.5 kHz at 96 kHz. From half the lower rate on everything is
-//! rejected, by 150 or 180 dB. Only [`Quality::HalfBand150`] closes later, at 1.093 of half
-//! the lower rate, and what folds back stays above its flat band. In between the gain falls
-//! without a bump. What lies there is not lost on purpose; it is the room that a filter
-//! needs, and a longer one would keep more of it.
+//! rejected, each image and each alias by 150 or 180 dB. Only [`Quality::HalfBand150`] closes
+//! later, at 1.093 of half the lower rate, and what folds back stays above its flat band. In
+//! between the gain falls without a bump. What lies there is not lost on purpose; it is the
+//! room that a filter needs, and a longer one would keep more of it.
 //!
 //! The filters have linear phase: every frequency has the same delay, and that is zero
 //! once the delay is taken away. They ring before a sharp edge as much as after it.
