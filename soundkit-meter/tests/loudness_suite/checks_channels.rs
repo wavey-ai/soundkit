@@ -5,7 +5,7 @@ use super::checks::{agree, level};
 use super::model::right;
 use super::signals::{faded, frames, interleave, size, tone};
 use super::subject::{Reading, Subject};
-use super::{near, Check};
+use super::{near, Check, FULL};
 use crate::hold;
 use soundkit_dsp::rng::uniform;
 use soundkit_dsp::signal::white;
@@ -106,6 +106,10 @@ fn ways_in(s: &Subject) -> Result<String, String> {
         LoudnessConfig::new(8_000, own_weights(9)),
         LoudnessConfig::new(96_000, own_weights(3)),
     ] {
+        // Slow without optimisation. `every_channel_passes_the_low_pass` is there too.
+        if config.rate > 48_000 && !FULL {
+            continue;
+        }
         let channels = config.positions.len();
         let length = frames(config.rate, 0.52);
         let own = apart(channels, length);
@@ -338,7 +342,13 @@ fn over_48_khz(s: &Subject) -> Result<String, String> {
     // The standard: 997 Hz at full scale in one channel reads -3.01 LUFS.
     let expected = level(&[(-20.0, 997, 1.0)]);
     hold!((expected + 23.010).abs() < 5e-4, "{expected}");
-    for rate in [88_200, 96_000, 192_000] {
+    // Without optimisation one rate has to do.
+    let rates: &[u32] = if FULL {
+        &[88_200, 96_000, 192_000]
+    } else {
+        &[96_000]
+    };
+    for &rate in rates {
         let seconds = 0.6;
         let heard = tone(997, -20.0, rate, seconds);
         let unheard = faded(&tone(30_000, -6.0, rate, seconds), rate);
