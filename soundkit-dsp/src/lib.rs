@@ -42,6 +42,7 @@ pub mod rng;
 pub mod signal;
 #[cfg(any(test, feature = "testing"))]
 pub mod source_rules;
+pub mod spectral;
 pub mod stats;
 pub mod window;
 
