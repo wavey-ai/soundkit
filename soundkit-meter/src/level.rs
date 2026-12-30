@@ -215,3 +215,32 @@ impl LevelMeter {
         self.snapshot()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After more frames than 32 bits can count, the levels are over all of them, and an
+    /// error names the right one. The audio in between is left out: as if it were zeros.
+    #[test]
+    fn frames_are_counted_in_64_bits() {
+        let far = 1u64 << 33;
+        let mut meter = LevelMeter::new(2).unwrap();
+        meter.frames = far;
+        meter.push_interleaved_f64(&[0.5; 16]).unwrap();
+        let bad = [0.0, 0.0, 0.0, f64::NAN];
+        let error = MeterError::Sample {
+            frame: far + 9,
+            channel: 1,
+        };
+        assert_eq!(meter.push_interleaved_f64(&bad), Err(error));
+        let levels = meter.finish();
+        assert_eq!(levels.frames, far + 8);
+        let frames = (far + 8) as f64;
+        for level in [levels.channels[0], levels.channels[1], levels.mid.unwrap()] {
+            assert_eq!(level.mean_square, 8.0 * 0.25 / frames);
+            assert_eq!(level.mean, 8.0 * 0.5 / frames);
+            assert_eq!(level.at_peak_share, 8.0 / frames);
+        }
+    }
+}

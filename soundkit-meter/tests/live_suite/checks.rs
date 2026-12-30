@@ -10,7 +10,7 @@ use crate::loudness_suite::signals::{
 };
 use soundkit_dsp::det;
 use soundkit_dsp::signal::{sine, white};
-use soundkit_meter::{k_reference_gain, KDesign, LoudnessConfig, Position};
+use soundkit_meter::{k_reference_gain, KDesign, LoudnessConfig, Position, Store, Ultrasound};
 use std::rc::Rc;
 
 pub const CHECKS: &[Check] = &[
@@ -22,12 +22,17 @@ pub const CHECKS: &[Check] = &[
     ("the_series_has_every_step_once", series),
     ("no_figure_is_over_its_maximum", order),
     ("nothing_is_gated", no_gate),
+    ("silence_is_none_when_nothing_rings", ringing),
     ("any_split_gives_the_same_live_figures", splits),
     ("the_end_comes_out_of_the_low_pass", low_pass_end),
     ("bins_read_as_every_value", bins),
     ("bins_change_no_live_figure", bins_and_live),
     ("bins_far_over_full_scale", loud_bins),
     ("bins_keep_the_last_minute", last_minute),
+    ("bins_move_a_gate_by_their_width_at_most", moved_gates),
+    ("a_snapshot_says_what_the_end_would", snapshots),
+    ("a_block_between_steps_counts", blocks_between_steps),
+    ("a_window_is_whole_at_384_khz", whole_windows_at_384_khz),
 ];
 
 fn near(what: &str, found: Two, right: Two, tolerance: f64) -> Result<f64, String> {
@@ -75,8 +80,18 @@ fn mark(step: u64, rate: u32) -> usize {
 /// One frame before the window is full there is no figure, and with that frame there
 /// is.
 fn whole_windows(s: &Subject) -> Result<String, String> {
-    for rate in [4_000, 8_000, 8_009, 11_025, 48_000] {
-        let config = LoudnessConfig::mono(rate);
+    whole_windows_at(s, &[4_000, 8_000, 8_009, 11_025, 48_000])
+}
+
+/// 3 s are 1,152,000 frames here. The low-pass is left out, because it holds the end back.
+fn whole_windows_at_384_khz(s: &Subject) -> Result<String, String> {
+    whole_windows_at(s, &[384_000])
+}
+
+fn whole_windows_at(s: &Subject, rates: &[u32]) -> Result<String, String> {
+    for rate in rates.iter().copied() {
+        let mut config = LoudnessConfig::mono(rate);
+        config.ultrasound = Ultrasound::Counted;
         let signal = tone(500, -20.0, rate, 3.5);
         for (which, steps) in [(0, 4), (1, 30)] {
             let end = mark(steps, rate);
@@ -105,7 +120,7 @@ fn whole_windows(s: &Subject) -> Result<String, String> {
             "silence: {part:?}"
         );
     }
-    Ok("400 ms and 3 s to the frame at 5 rates".to_owned())
+    Ok(format!("400 ms and 3 s to the frame at {rates:?} Hz"))
 }
 
 /// The loudness of a sine by the formula of the standard.
@@ -447,6 +462,45 @@ fn no_gate(s: &Subject) -> Result<String, String> {
     Ok(format!("{right:.2} LUFS is shown"))
 }
 
+/// The standard measures the signal behind the K-weighting, which rings on when the sound
+/// stops. So the first windows of nothing but zeros still have a loudness. The high-pass
+/// loses about 2,000 dB a second, and then there is none.
+fn ringing(s: &Subject) -> Result<String, String> {
+    let rate = 8_000;
+    let seconds = |count: f64| vec![0.0; (count * f64::from(rate)) as usize];
+    let mut meter = (s.make)(&LoudnessConfig::mono(rate))?;
+    meter.push(&tone(1_000, -20.0, rate, 3.0))?;
+    let mut firsts = [f64::NAN; 2];
+    for (which, zeros, further) in [(0, 0.4, 0.6), (1, 2.0, 0.4)] {
+        meter.push(&seconds(zeros))?;
+        let first = meter.now()[which];
+        hold!(
+            first.is_some_and(|level| level < -45.0),
+            "window {which}, all zeros: {first:?}"
+        );
+        meter.push(&seconds(further))?;
+        let later = meter.now()[which];
+        hold!(
+            later.is_none_or(|level| level < -700.0),
+            "window {which}, {further} s later: {later:?}"
+        );
+        firsts[which] = first.unwrap_or(f64::NAN);
+    }
+    // Both windows hold the same power, one spread over 0.4 s and one over 3 s.
+    let [short, long] = firsts;
+    let spread = 10.0 * (3.0f64 / 0.4).log10();
+    hold!(
+        (short - long - spread).abs() < 1e-6,
+        "the first windows of zeros have {short} and {long}, and {spread} LU lie between"
+    );
+    meter.push(&seconds(6.0))?;
+    let end = meter.now();
+    hold!(end == [None, None], "9 s after the sound: {end:?}");
+    Ok(format!(
+        "the first windows of zeros have {short:.2} and {long:.2} LUFS"
+    ))
+}
+
 fn everything(figures: &Figures, part: &Part) -> Vec<u64> {
     bits(&[figures.numbers(), part.numbers()].concat())
 }
@@ -579,6 +633,19 @@ fn bins(s: &Subject) -> Result<String, String> {
             found.range.map(|r| r.high_lufs),
             exact.range.map(|r| r.high_lufs),
         )?;
+        hold!(
+            exact.store == Store::Exact && found.store == Store::Histogram,
+            "{name}: kept as {:?} and {:?}",
+            exact.store,
+            found.store
+        );
+        let values = [&found, &exact].map(|figures| figures.range.map_or(0, |r| r.values));
+        hold!(
+            values[0].abs_diff(values[1]) <= 2,
+            "{name}: the range is over {} values and not {}",
+            values[0],
+            values[1]
+        );
         let moved = found.blocks[2].abs_diff(exact.blocks[2]);
         hold!(
             moved <= 2,
@@ -689,4 +756,149 @@ pub fn reference_reads_a_level() -> Result<(), String> {
     let round = lufs(power(-23.0)).unwrap_or(f64::NAN);
     hold!((round + 23.0).abs() < 1e-12, "{round}");
     Ok(())
+}
+
+/// A gate that cuts a bin counts all of it on one side. So the figures are those of the
+/// exact rule with the gate somewhere else in that bin. Mostly nothing lies there and
+/// nothing changes. Here a part of the signal lies in that one bin, and both figures jump.
+fn moved_gates(s: &Subject) -> Result<String, String> {
+    let rate = 8_000;
+    let mut lines = Vec::new();
+    // The quiet part rises by 0.0004 dB, and the gate lies in the middle of it.
+    for (name, loud, quiet, level, is_range) in [
+        ("integrated", 6.0, 24.0, QUIET_FOR_INTEGRATED, false),
+        ("range", 40.0, 20.0, QUIET_FOR_RANGE, true),
+    ] {
+        let (first, all) = (frames(rate, loud), frames(rate, loud + quiet));
+        let mut signal = tone(1_000, 0.0, rate, loud + quiet);
+        for (n, x) in signal.iter_mut().enumerate() {
+            let rise = n.saturating_sub(first) as f64 / (all - first) as f64;
+            *x *= size(if n < first {
+                -20.0
+            } else {
+                level + 0.0004 * (rise - 0.5)
+            });
+        }
+        let config = LoudnessConfig::mono(rate);
+        let (exact, series) = Subject::real().read(&config, &signal)?;
+        let (found, _) = s.read(&binned(&config), &signal)?;
+        let powers = series.values.map(|list| -> Vec<f64> {
+            let powers = list.into_iter().flatten().map(power);
+            powers.filter(|p| *p >= power(-70.0)).collect()
+        });
+        let mean = |list: &[f64]| list.iter().sum::<f64>() / list.len() as f64;
+        let over = |list: &[f64], gate: f64| -> Vec<f64> {
+            list.iter().copied().filter(|p| *p >= gate).collect()
+        };
+        // All sets that a gate in the same bin can leave: from each power in the bin up, and
+        // those over the bin. A bin goes from one of 4,096 equal parts of the way between two
+        // powers of two to the next.
+        let sets = |list: &[f64], gate: f64| -> Vec<Vec<f64>> {
+            let octave = 2f64.powf(gate.log2().floor());
+            let part = (4_096.0 * (gate / octave - 1.0)).floor();
+            let [from, to] = [part, part + 1.0].map(|part| octave * (1.0 + part / 4_096.0));
+            let inside = list.iter().copied().filter(|p| (from..to).contains(p));
+            inside.chain([to]).map(|gate| over(list, gate)).collect()
+        };
+        // The figure of the exact rule for each of them.
+        let (now, right, all) = if is_range {
+            let low = |mut kept: Vec<f64>| {
+                kept.sort_by(f64::total_cmp);
+                lufs(kept[(2 * (kept.len() - 1) * 10 + 100) / 200])
+            };
+            let all = sets(&powers[1], mean(&powers[1]) / 100.0);
+            let ends = [&found, &exact].map(|figures| figures.range.map(|r| r.low_lufs));
+            (
+                ends[0],
+                ends[1],
+                all.into_iter().map(low).collect::<Vec<_>>(),
+            )
+        } else {
+            let all = sets(&powers[0], mean(&powers[0]) / 10.0).into_iter();
+            let all = all.map(|kept| lufs(mean(&kept))).collect();
+            (found.integrated, exact.integrated, all)
+        };
+        let gap = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs(),
+            _ => f64::INFINITY,
+        };
+        hold!(
+            all.iter().any(|one| gap(now, *one) < 0.00107),
+            "{name}: {now:?}, and with other gates in the same bin {all:?}"
+        );
+        // If this fails, the signal no longer does what it was made for.
+        let furthest = all.iter().map(|one| gap(right, *one)).fold(0.0, f64::max);
+        hold!(furthest > 1.0, "{name}: the gate decides nothing: {all:?}");
+        lines.push(format!(
+            "{name}: {:.2} LUFS and not {:.2}, and another gate in the same bin explains it",
+            now.unwrap_or(f64::NAN),
+            right.unwrap_or(f64::NAN)
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// The levels in dB at which the gate cuts the quiet part of the two signals above.
+const QUIET_FOR_INTEGRATED: f64 = -36.692_437;
+const QUIET_FOR_RANGE: f64 = -41.692_004;
+
+/// At 96 kHz the last block of 400 ms and the only one of 3 s come out of the low-pass at
+/// the end. What is asked just before has them all, with either store.
+fn snapshots(s: &Subject) -> Result<String, String> {
+    let rate = 96_000;
+    let right = level(1_000, -20.0, 1.0);
+    let signal = tone(1_000, -20.0, rate, 3.0);
+    for config in [
+        LoudnessConfig::mono(rate),
+        binned(&LoudnessConfig::mono(rate)),
+    ] {
+        let mut meter = (s.make)(&config)?;
+        meter.push(&signal)?;
+        let before = meter.snapshot();
+        let (end, _) = meter.finish();
+        for (when, figures) in [("before", &before), ("at", &end)] {
+            let what = format!("{:?}, {when} the end", config.store);
+            hold!(
+                figures.blocks == [27; 3] && figures.store == config.store,
+                "{what}: {figures:?}"
+            );
+            near(&what, figures.largest, [Some(right); 2], 0.02)?;
+            near(&what, [figures.integrated, None], [Some(right), None], 0.02)?;
+            let is_one_value = |r: soundkit_meter::Range| r.values == 1 && r.lu == 0.0;
+            hold!(
+                figures.range.is_some_and(is_one_value),
+                "{what}: 3 s have one value: {:?}",
+                figures.range
+            );
+        }
+        hold!(before == end, "{before:?} and at the end {end:?}");
+    }
+    Ok("3 s at 96 kHz with both stores".to_owned())
+}
+
+/// At 22,051 Hz some blocks of 400 ms are a frame longer than the window that slides. A
+/// burst that fills such a block has a larger mean there than in any window. No maximum
+/// may be under a value of the series.
+fn blocks_between_steps(s: &Subject) -> Result<String, String> {
+    let rate = 22_051;
+    let config = LoudnessConfig::mono(rate);
+    let mut most = f64::MIN;
+    for step in 10..30 {
+        let (from, to) = (mark(step, rate), mark(step + 4, rate));
+        let mut signal = vec![0.0; to + rate as usize / 5];
+        for (n, x) in signal.iter_mut().enumerate().take(to).skip(from) {
+            *x = 0.5 * ((n * 7_919 + n * n) % 101) as f64 / 101.0;
+        }
+        let (figures, part) = s.read(&config, &signal)?;
+        let highest = part.values[0].iter().flatten().copied();
+        let highest = highest.fold(f64::MIN, f64::max);
+        let largest = figures.largest[0].unwrap_or(f64::NAN);
+        hold!(
+            highest <= largest,
+            "a burst from step {step}: {highest} in the series and {largest} at most"
+        );
+        most = most.max(highest - largest);
+    }
+    hold!(most == 0.0, "no block decides: {most}");
+    Ok("20 bursts, and in some the block decides".to_owned())
 }

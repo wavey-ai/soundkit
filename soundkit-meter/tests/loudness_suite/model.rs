@@ -260,7 +260,7 @@ struct Track {
 
 #[derive(Clone)]
 pub struct Model {
-    rules: Rules,
+    pub rules: Rules,
     rate: u32,
     channels: usize,
     k_design: KDesign,

@@ -66,9 +66,10 @@ enum Fault {
     MiddleOfTheFirstTwoOfMany,
     EachCallAnew,
     NotANumberLetThrough,
+    RefusedCallCountsInPart,
 }
 
-const FAULTS: [Fault; 17] = {
+const FAULTS: [Fault; 18] = {
     use Fault::*;
     [
         MidAndSideScaledBy07071,
@@ -88,6 +89,7 @@ const FAULTS: [Fault; 17] = {
         MiddleOfTheFirstTwoOfMany,
         EachCallAnew,
         NotANumberLetThrough,
+        RefusedCallCountsInPart,
     ]
 };
 
@@ -183,12 +185,25 @@ impl Subject {
         self.fault == Some(Some(fault))
     }
 
-    /// Measures a signal that comes in these pieces.
+    /// Measures a signal that comes in these pieces, up to the first that is refused.
     fn read(&self, channels: usize, pieces: &[&[f64]]) -> Result<Reading, MeterError> {
+        self.measure(channels, pieces, false)
+    }
+
+    /// The same, but it `goes_on` with the next piece when one is refused.
+    fn measure(
+        &self,
+        channels: usize,
+        pieces: &[&[f64]],
+        goes_on: bool,
+    ) -> Result<Reading, MeterError> {
         let Some(fault) = self.fault else {
             let mut meter = LevelMeter::new(channels)?;
             for piece in pieces {
-                meter.push_interleaved_f64(piece)?;
+                match meter.push_interleaved_f64(piece) {
+                    Err(error) if !goes_on => return Err(error),
+                    _ => {}
+                }
             }
             return Ok(meter.finish().into());
         };
@@ -197,6 +212,17 @@ impl Subject {
         let mut all: Vec<f64> = Vec::new();
         for piece in pieces {
             if let Err(error) = real.push_interleaved_f64(piece) {
+                if goes_on {
+                    if let (
+                        MeterError::Sample { frame, .. },
+                        Some(Fault::RefusedCallCountsInPart),
+                    ) = (error, fault)
+                    {
+                        let good = frame as usize * channels - all.len();
+                        all.extend(&piece[..good]);
+                    }
+                    continue;
+                }
                 if !self.is_fault(Fault::NotANumberLetThrough) {
                     return Err(error);
                 }
@@ -358,6 +384,21 @@ const CHECKS: &[Check] = &[
         is("no channels", s.read(0, &[]).is_err())?;
         is("too many channels", s.read(65_536, &[]).is_err())?;
         is("as many as there can be", s.read(65_535, &[]).is_ok())
+    }),
+    ("a_refused_call_leaves_no_trace", |s| {
+        let signal = white(9, 1_200);
+        let mut bad = vec![3.0; 400];
+        bad[301] = f64::NAN;
+        let right = s.read(2, &[&signal]).map_err(|error| error.to_string())?;
+        for refused in [&bad[..], &bad[..301]] {
+            let pieces = [&signal[..500], refused, &signal[500..]];
+            let found = s.measure(2, &pieces, true);
+            is(
+                &format!("{found:?} and not {right:?}"),
+                found.as_ref() == Ok(&right),
+            )?;
+        }
+        Ok(())
     }),
 ];
 

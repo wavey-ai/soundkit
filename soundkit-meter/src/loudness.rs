@@ -69,11 +69,19 @@ pub enum Store {
     /// reaches over -70 LUFS and never more, 3.4 MiB up to +11 LUFS. That is less
     /// than [`Store::Exact`] takes from about six hours on.
     ///
-    /// The bins are at most 0.00106 LU wide. Integrated loudness is still the mean of
-    /// the powers themselves; only blocks that lie within a bin of the relative gate
-    /// can fall on its other side. The two ends of loudness range are right within
-    /// the width of a bin. Momentary and short-term loudness and their maxima are
-    /// the same as with `Exact`.
+    /// The bins are at most 0.00106 LU wide. Integrated loudness is still the mean of the
+    /// powers themselves, and the ends of loudness range are right within the width of a bin,
+    /// **for the powers over the relative gate**. That gate falls into a bin, and what lies in
+    /// the same bin counts on one side of it altogether. So the results are those of the exact
+    /// rule with a gate that is moved by less than the width of a bin.
+    ///
+    /// Mostly nothing or a block or two lie there, and that changes next to nothing. But the
+    /// rule of the standard itself jumps when a gate passes a part of the signal that stays at
+    /// one level. If such a part lies within 0.00106 LU of the gate, integrated loudness and
+    /// range can differ from [`Store::Exact`] by many LU, and there is no bound. The number of
+    /// blocks over the gates shows it.
+    ///
+    /// Momentary and short-term loudness and their maxima are the same as with `Exact`.
     Histogram,
 }
 
@@ -170,7 +178,7 @@ pub struct Loudness {
 
 /// Momentary and short-term loudness every 100 ms, with nothing left out: a value
 /// that the signal does not have, because it is too short or silent there, is
-/// `None`.
+/// `None`. Silence is meant as in [`LoudnessMeter::momentary`].
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Series {
@@ -585,6 +593,14 @@ impl LoudnessMeter {
     /// The momentary loudness in LUFS: of the last 400 ms. `None` before there are as
     /// many, and for silence.
     ///
+    /// **Silence is what the filters hold, not what was pushed.** The standard measures the
+    /// signal behind the K-weighting, which rings on when a sound stops. So the first windows
+    /// of nothing but zeros have a low loudness, such as -64 LUFS behind a tone of -23 LUFS.
+    /// It falls by about 2,000 dB a second, and `None` comes when all that rang is so small
+    /// that it is zero: some 1.5 seconds after the sound, and the length of the window. There
+    /// is no gate here. A display should have a lowest value of its own, and show `None` as
+    /// that.
+    ///
     /// At rates over 48 kHz the low-pass holds back the last 1.6 ms of what was
     /// pushed, here and in [`LoudnessMeter::short_term`].
     pub fn momentary(&self) -> Option<f64> {
@@ -592,7 +608,7 @@ impl LoudnessMeter {
     }
 
     /// The short-term loudness in LUFS: of the last 3 s. `None` before there are as
-    /// many, and for silence.
+    /// many, and for silence as in [`LoudnessMeter::momentary`].
     pub fn short_term(&self) -> Option<f64> {
         lufs(self.front.short_term.now())
     }

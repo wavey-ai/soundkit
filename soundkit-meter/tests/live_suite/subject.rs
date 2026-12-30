@@ -32,6 +32,8 @@ pub struct Figures {
     /// All blocks, those over the first gate, and those over both.
     pub blocks: [u64; 3],
     pub range: Option<Range>,
+    /// What the result says of how the blocks were kept. Not one of the numbers.
+    pub store: Store,
 }
 
 impl From<Loudness> for Figures {
@@ -42,6 +44,7 @@ impl From<Loudness> for Figures {
             relative_gate: l.relative_gate_lufs,
             blocks: [l.blocks, l.blocks_over_absolute, l.blocks_over_relative],
             range: l.range,
+            store: l.store,
         }
     }
 }

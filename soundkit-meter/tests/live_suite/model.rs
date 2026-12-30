@@ -21,10 +21,12 @@ pub enum Fault {
     LargestOfPartWindows,
     LargestForgottenBySnapshot,
     LargestSwapped,
+    LargestWithoutTheBlocks,
     // The windows.
     WindowsAStepShort,
     WindowsAStepLong,
     ShortTermOverOneSecond,
+    WindowsOfAMillionFramesAtMost,
     FadingWindow,
     StartNotToldApart,
     PartWindowsShown,
@@ -40,6 +42,9 @@ pub enum Fault {
     // The low-pass.
     EndLeftInTheLowPass,
     LastStepNotTold,
+    SnapshotForgetsTheEndOfTheBins,
+    SnapshotForgetsTheEndOfTheRange,
+    SnapshotShowsTheMaximumOfBefore,
     // The bins.
     BinsOfATenth,
     BinsByTheirLowerEdge,
@@ -47,10 +52,12 @@ pub enum Fault {
     BinsEndAtPlusFiveAndCountThere,
     BinsPercentileOneLow,
     BinsForgetTheBreak,
+    BinsCountTheValuesUnderTheGate,
+    StoreAlwaysExact,
 }
 
 impl Fault {
-    pub const ALL: [Fault; 29] = {
+    pub const ALL: [Fault; 36] = {
         use Fault::*;
         [
             LargestOnTheGridOnly,
@@ -60,9 +67,11 @@ impl Fault {
             LargestOfPartWindows,
             LargestForgottenBySnapshot,
             LargestSwapped,
+            LargestWithoutTheBlocks,
             WindowsAStepShort,
             WindowsAStepLong,
             ShortTermOverOneSecond,
+            WindowsOfAMillionFramesAtMost,
             FadingWindow,
             StartNotToldApart,
             PartWindowsShown,
@@ -76,12 +85,17 @@ impl Fault {
             SeriesShowsSilenceAsMinus70,
             EndLeftInTheLowPass,
             LastStepNotTold,
+            SnapshotForgetsTheEndOfTheBins,
+            SnapshotForgetsTheEndOfTheRange,
+            SnapshotShowsTheMaximumOfBefore,
             BinsOfATenth,
             BinsByTheirLowerEdge,
             BinsEndAtPlusFive,
             BinsEndAtPlusFiveAndCountThere,
             BinsPercentileOneLow,
             BinsForgetTheBreak,
+            BinsCountTheValuesUnderTheGate,
+            StoreAlwaysExact,
         ]
     };
 }
@@ -130,7 +144,13 @@ impl Model {
         };
         Ok(Self {
             fault,
-            lengths: steps.map(|steps| slow.mark(steps) as usize),
+            lengths: steps.map(|steps| {
+                let most = match fault {
+                    Some(Fault::WindowsOfAMillionFramesAtMost) => 1 << 20,
+                    _ => u64::MAX,
+                };
+                Ord::min(slow.mark(steps), most) as usize
+            }),
             slow,
             rate: config.rate,
             has_bins: config.store == Store::Histogram,
@@ -202,6 +222,24 @@ impl Model {
         self.largest.set(largest);
     }
 
+    /// Whether nothing is wrong with the maxima or the windows.
+    fn has_right_windows(&self) -> bool {
+        !matches!(
+            self.fault,
+            Some(
+                Fault::LargestOnTheGridOnly
+                    | Fault::LargestAtTheEndOfACallOnly
+                    | Fault::LargestOfWholeSecondsOnly
+                    | Fault::LargestIsGated
+                    | Fault::LargestForgottenBySnapshot
+                    | Fault::LargestWithoutTheBlocks
+                    | Fault::WindowsAStepShort
+                    | Fault::WindowsAStepLong
+                    | Fault::ShortTermOverOneSecond
+            )
+        )
+    }
+
     fn maxima(&self) -> Two {
         self.look();
         let largest = self.largest.get();
@@ -211,15 +249,23 @@ impl Model {
                 ..largest
             }));
         }
-        let mut two = largest.map(|largest| lufs(largest.power));
+        let mut two = largest.map(|largest| largest.power);
+        if self.has_right_windows() {
+            // The blocks between two steps, which can be a frame longer or shorter.
+            for (which, power) in two.iter_mut().enumerate() {
+                *power = self.powers(which).into_iter().fold(*power, f64::max);
+            }
+        }
+        let mut two = two.map(lufs);
         if self.is(Fault::LargestSwapped) {
             two.swap(0, 1);
         }
         two
     }
 
-    /// The figures of the slow meter, and what is wrong with the bins.
-    fn figures(&self, largest: Two) -> Figures {
+    /// The figures of the slow meter, and what is wrong with the bins. `end` is this meter
+    /// with the end that came out of the low-pass.
+    fn figures(&self, end: &Model, largest: Two) -> Figures {
         let slow = self.slow.snapshot();
         let mut figures = Figures {
             largest,
@@ -227,9 +273,14 @@ impl Model {
             relative_gate: slow.relative_gate,
             blocks: [slow.blocks, slow.over_absolute, slow.over_relative],
             range: slow.range,
+            store: if self.has_bins && !self.is(Fault::StoreAlwaysExact) {
+                Store::Histogram
+            } else {
+                Store::Exact
+            },
         };
         if self.has_bins {
-            self.spoil(&mut figures);
+            end.spoil(&mut figures);
         }
         figures
     }
@@ -247,6 +298,13 @@ impl Model {
     }
 
     fn spoil(&self, figures: &mut Figures) {
+        if self.is(Fault::BinsCountTheValuesUnderTheGate) {
+            let over = self.powers(1).into_iter().filter_map(lufs);
+            let over = over.filter(|level| *level >= -70.0).count();
+            if let Some(range) = &mut figures.range {
+                range.values = over as u64;
+            }
+        }
         let is_wide = match self.fault {
             Some(Fault::BinsOfATenth | Fault::BinsByTheirLowerEdge) => true,
             Some(
@@ -313,6 +371,37 @@ impl Model {
                 })
             })
             .flatten();
+    }
+
+    fn copy(&self) -> Model {
+        Model {
+            slow: self.slow.clone(),
+            largest: self.largest.clone(),
+            running: self.running,
+            singles: self.singles,
+            fading: self.fading,
+            ..*self
+        }
+    }
+
+    /// The end that is still in the low-pass counts, and the meter goes on.
+    fn whole(&self) -> Figures {
+        let mut end = self.copy();
+        if !self.is(Fault::EndLeftInTheLowPass) {
+            end.slow.flush();
+        }
+        let maxima = end.maxima();
+        if self.is(Fault::LargestForgottenBySnapshot) {
+            self.maxima();
+        }
+        self.figures(&end, maxima)
+    }
+
+    /// Without the end that is still in the low-pass.
+    fn before_the_end(&self) -> Figures {
+        let mut cut = self.copy();
+        cut.slow.rules.low_pass = LowPass::NotFlushed;
+        cut.figures(&cut, cut.maxima())
     }
 }
 
@@ -413,27 +502,28 @@ impl Meter for Model {
     }
 
     fn snapshot(&self) -> Figures {
-        // The end that is still in the low-pass counts, and the meter goes on.
-        let mut end = Model {
-            slow: self.slow.clone(),
-            largest: self.largest.clone(),
-            running: self.running,
-            singles: self.singles,
-            fading: self.fading,
-            ..*self
-        };
-        if !self.is(Fault::EndLeftInTheLowPass) {
-            end.slow.flush();
+        // What the end adds is left out in part.
+        let mut figures = self.whole();
+        match self.fault {
+            Some(Fault::SnapshotForgetsTheEndOfTheBins) if self.has_bins => {
+                let before = self.before_the_end();
+                figures.integrated = before.integrated;
+                figures.blocks[1..].copy_from_slice(&before.blocks[1..]);
+                figures.range = before.range;
+            }
+            Some(Fault::SnapshotForgetsTheEndOfTheRange) => {
+                figures.range = self.before_the_end().range
+            }
+            Some(Fault::SnapshotShowsTheMaximumOfBefore) => {
+                figures.largest[1] = self.before_the_end().largest[1];
+            }
+            _ => {}
         }
-        let maxima = end.maxima();
-        if self.is(Fault::LargestForgottenBySnapshot) {
-            self.maxima();
-        }
-        self.figures(maxima)
+        figures
     }
 
     fn finish(mut self: Box<Self>) -> (Figures, Part) {
-        let figures = self.snapshot();
+        let figures = self.whole();
         let end = !self.is(Fault::EndLeftInTheLowPass) && !self.is(Fault::LastStepNotTold);
         if end {
             self.slow.flush();
