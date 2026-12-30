@@ -50,6 +50,12 @@ pub const CHECKS: &[Check] = &[
         "the_ratio_is_a_mean_over_frames_and_bands",
         the_ratio_is_a_mean_over_frames_and_bands,
     ),
+    ("masking_dies_into_the_quiet", masking_dies_into_the_quiet),
+    ("the_ends_count_from_50_db_on", the_ends_count_from_50_db_on),
+    (
+        "what_sounds_in_a_pause_counts",
+        what_sounds_in_a_pause_counts,
+    ),
     ("nothing_added_is_no_ratio", nothing_added_is_no_ratio),
     ("masking_refuses_bad_input", masking_refuses_bad_input),
     ("a_slope_passes_for_a_tone", a_slope_passes_for_a_tone),
@@ -584,9 +590,10 @@ fn the_ratio_is_a_mean_over_frames_and_bands(s: &Subject) -> Result<String, Stri
     let noise = s.masks_of(&added, 1, &config())?;
     let whole: Vec<f64> = masks.iter().map(|m| m.band_power.iter().sum()).collect();
     let loudest = whole.iter().copied().fold(0.0, f64::max);
-    let counted: Vec<usize> = (0..masks.len())
+    let loud: Vec<usize> = (0..masks.len())
         .filter(|&n| db(whole[n] / loudest) >= -50.0)
         .collect();
+    let counted: Vec<usize> = (loud[0]..=loud[loud.len() - 1]).collect();
     let of = |n: usize, z: usize| noise[n].band_power[z] / masks[n].threshold[z];
     let found = ratio_of(s, &reference, &test, &config())?;
     ensure(
@@ -625,6 +632,116 @@ fn the_ratio_is_a_mean_over_frames_and_bands(s: &Subject) -> Result<String, Stri
         "{} of {} frames count, {share:.3} are disturbed",
         counted.len(),
         masks.len()
+    ))
+}
+
+/// Where the mask of a tone that has stopped falls under the threshold in quiet, that one
+/// takes over at once. The decay does not go on towards it.
+fn masking_dies_into_the_quiet(s: &Subject) -> Result<String, String> {
+    let m = 1;
+    // 65 dB SPL: a mask of some 47 dB SPL over a quiet of 16.
+    let size = 10f64.powf((65.0 - 92.0) / 20.0);
+    let mut signal = at_bin(middle(m), size, samples(8));
+    signal.resize(samples(28), 0.0);
+    let masks = s.masks_of(&signal, 1, &config())?;
+    let time = 0.008 + 2.2 / centre(m as f64 + 0.5);
+    let kept = (-(HOP as f64 / f64::from(RATE)) / time).exp();
+    let floor = quiet(m, 92.0);
+    // Frame 9 is the first that holds nothing of the tone.
+    let mut right = masks[9].threshold[m];
+    ensure(right > 2.0 * floor, || {
+        format!("{} dB over the quiet are too few", db(right / floor))
+    })?;
+    let mut reached = 0;
+    for (n, mask) in masks.iter().enumerate().skip(10) {
+        right *= kept;
+        near_share(
+            &format!("frame {n}"),
+            mask.threshold[m],
+            right.max(floor),
+            1e-9,
+        )?;
+        reached += u32::from(right < floor);
+    }
+    ensure(reached > 5, || format!("{reached} frames in the quiet"))?;
+    Ok(format!("{reached} frames of quiet after the decay"))
+}
+
+/// Frames count from the first to the last whose reference lies within 50 dB of the loudest
+/// one.
+fn the_ends_count_from_50_db_on(s: &Subject) -> Result<String, String> {
+    let bin = middle(8);
+    // Ten frames 49.5 dB softer, ten loud ones, and ten 50.5 dB softer.
+    let size = |n: usize| match n / (10 * HOP) {
+        0 => 0.5 * 10f64.powf(-49.5 / 20.0),
+        1 => 0.5,
+        _ => 0.5 * 10f64.powf(-50.5 / 20.0),
+    };
+    let tone = at_bin(bin, 1.0, samples(30));
+    let reference: Vec<f64> = tone.iter().enumerate().map(|(n, x)| size(n) * x).collect();
+    let noise = at_bin(middle(12), 1e-4, reference.len());
+    let found = ratio_of(s, &reference, &plus(&reference, &noise), &config())?;
+    // Frame 19 is the last that holds a part of the loud tone.
+    ensure(found.frames == 20, || {
+        format!("{} frames count and not 20", found.frames)
+    })?;
+    // The other way round frame 10 is the first that does, and the last one counts too.
+    let back: Vec<f64> = reference.iter().rev().copied().collect();
+    let found = ratio_of(s, &back, &plus(&back, &noise), &config())?;
+    ensure(found.frames == 20, || {
+        format!(
+            "{} frames count and not 20, the other way round",
+            found.frames
+        )
+    })?;
+    Ok("49.5 dB under the loudest counts, 50.5 dB does not".to_owned())
+}
+
+/// What is added while the reference pauses is heard best of all, and counts.
+fn what_sounds_in_a_pause_counts(s: &Subject) -> Result<String, String> {
+    let (bass, voice) = (middle(0), middle(9));
+    // The bass sounds in frames 0 to 9 and from 30 on; it is silent in frames 11 to 28.
+    let sounds = |n: usize| !(11 * HOP..30 * HOP).contains(&n);
+    let reference: Vec<f64> = at_bin(bass, 0.5, samples(40))
+        .iter()
+        .enumerate()
+        .map(|(n, x)| if sounds(n) { *x } else { 0.0 })
+        .collect();
+    // The voice sounds in frames 15 to 24 and is whole in the nine from 15 to 23.
+    let added: Vec<f64> = at_bin(voice, 0.01, reference.len())
+        .iter()
+        .enumerate()
+        .map(|(n, x)| {
+            if (15 * HOP..25 * HOP).contains(&n) {
+                *x
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let found = ratio_of(s, &reference, &plus(&reference, &added), &config())?;
+    ensure(found.frames == 40, || {
+        format!("{} frames of 40", found.frames)
+    })?;
+    // By the definition, frame by frame.
+    let masks = s.masks_of(&reference, 1, &config())?;
+    let noise = s.masks_of(&added, 1, &config())?;
+    let of = |n: usize| noise[n].band_power[9] / masks[n].threshold[9];
+    // In the pause only the quiet covers the voice: 5e-5 over the threshold at 1.2 kHz.
+    near_share("in the pause", of(20), 5e-5 / quiet(9, 92.0), 1e-6)?;
+    let mean = (0..40).map(of).sum::<f64>() / 40.0;
+    let band = some("the band of the voice", found.band_db[9])?;
+    near("the band of the voice", band, db(mean), 1e-6)?;
+    ensure(band > 40.0, || format!("a voice {band} dB over the mask"))?;
+    // Eleven frames hold a part of it, and each of them is disturbed.
+    near(
+        "disturbed",
+        some("disturbed", found.disturbed_share)?,
+        11.0 / 40.0,
+        0.0,
+    )?;
+    Ok(format!(
+        "a voice in the rests lies {band:.1} dB over the mask"
     ))
 }
 

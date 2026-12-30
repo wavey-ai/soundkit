@@ -12,7 +12,7 @@
 //! | Question | Call | How far to trust it |
 //! |---|---|---|
 //! | Does one sound cover another? | [`masking::noise_to_mask`], [`masking::Masker`] | a few dB at best; see [`masking`] |
-//! | Does a move change what reaches the ears, and by how much? | [`device::level_change`] | the change in dB is exact; what is audible is for the caller |
+//! | Does a move change what reaches the ears, and by how much? | [`device::level_change`] | the change in dB is arithmetic, down to 130 dB under the loudest band; what is audible is for the caller |
 //! | What is left on small speakers? | [`device::EarLevels`] | one plain speaker, one plain head, no room; see [`device`] |
 //! | Which frequencies sound as loud as which? | [`contour`] | pure tones from the front, 20 to 90 phon |
 //!

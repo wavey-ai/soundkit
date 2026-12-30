@@ -32,7 +32,7 @@ faults! {
     ContourEndsRunOn WeightsTurned WeightsOfAmplitude WeightsAgainstThePhon
     RoexNotNormalised RoexSumsToOne RoexOneSided RoexErbOfTheBin RoexExponentialOnly
     RoexCentresOverHertz RoexLastLeftOut KeysRotated KeyWithoutTheMeans KeyTurnedTheOtherWay
-    KeyMajorOnly KeyForSilence;
+    KeyMajorOnly KeyForSilence KeysByRounding;
     /// Masking, frame by frame, and the ratio of a noise to it.
     MASKING:
     SpreadingTurned SpreadingWithoutItsShift OffsetsSwapped BandsCountedFromOne
@@ -42,7 +42,9 @@ faults! {
     MaskWindowSymmetric MaskWithoutAWindow BothSidesForgotten HalfTheRateTwice OffsetCounted
     HopOfAWholeFrame FrameOfOneLength ChannelsAddedUp ChannelsMixedDown FirstChannelOnly
     BandsUpToAnyFrequency LastBandLeftOut
-    MaskOfTheTest RatioOfSums MeanOfDecibels QuietFramesCount GateByTheTest
+    ForwardFedWithTheQuiet
+    MaskOfTheTest RatioOfSums MeanOfDecibels QuietFramesCount PausesLeftOut
+    EndsAt48Decibels EndsAt45Decibels GateByTheTest
     DisturbedByTheMean DisturbedFromZero DifferenceOfPowers;
     /// Speakers, the head and the levels at the ears.
     LISTENING:
@@ -55,8 +57,9 @@ faults! {
     CHANGES:
     DepthOfOnOnly DepthOfMeans WithAndWithoutSwapped StepOfHalfASecond StepOverTheRamp
     StepWithItsSign LargestStepIsTheMaximum MedianStepIsTheMean NotSmoothed SmoothedToTheEnds
-    NothingGated GateOfTheLoudest GateOfOneSide LargestWithoutItsSign EnvelopeOfLines
-    EnvelopeAtTheStart PlaceForgotten EveryMoveIsAChange FewFramesWillDo OnFromAHalf;
+    NothingGated GateOfTheLoudest GateOfBothSides GateByTheOther GateOfTheNinetieth
+    GoneFramesSkipped EdgesWillDo LargestWithoutItsSign EnvelopeOfLines EnvelopeAtTheStart
+    PlaceForgotten EveryMoveIsAChange ChangeFromFourTenths FewFramesWillDo OnFromAHalf;
 }
 
 pub type Complex = (f64, f64);
@@ -560,7 +563,6 @@ fn masks(
                 len / 2.0
             };
             let kept = (-(hop / f64::from(config.rate)) / seconds).exp();
-            forward[z] = kept * forward[z] + (1.0 - kept) * now;
             let from = match fault {
                 Some(Fault::QuietAtTheEdge) => centre(z as f64),
                 _ => middle,
@@ -576,6 +578,11 @@ fn masks(
                 0.5
             };
             let quiet = sine * power(in_quiet(from, None) - level);
+            let fed = match fault {
+                Some(Fault::ForwardFedWithTheQuiet) => now.max(quiet),
+                _ => now,
+            };
+            forward[z] = kept * forward[z] + (1.0 - kept) * fed;
             *slot = match fault {
                 Some(Fault::NoForwardMasking) => now.max(quiet),
                 Some(Fault::ForwardAddedUp) => (now + forward[z]).max(quiet),
@@ -642,9 +649,18 @@ fn ratio(
         })
         .collect();
     let loudest = whole.iter().copied().fold(0.0, f64::max);
-    let counted: Vec<usize> = (0..masks.len())
-        .filter(|&n| whole[n] >= loudest * 1e-5 || is(Fault::QuietFramesCount))
-        .collect();
+    let under = match fault {
+        Some(Fault::EndsAt48Decibels) => 48.0,
+        Some(Fault::EndsAt45Decibels) => 45.0,
+        _ => 50.0,
+    };
+    let sounds = |n: &usize| whole[*n] >= loudest * power(-under) || is(Fault::QuietFramesCount);
+    let mut counted: Vec<usize> = (0..masks.len()).filter(sounds).collect();
+    if let (Some(&first), Some(&last)) = (counted.first(), counted.last()) {
+        if !is(Fault::PausesLeftOut) {
+            counted = (first..=last).collect();
+        }
+    }
     let frames = counted.len();
     let of = |n: usize, z: usize| noise[n][z] / masks[n].threshold[z];
     let limit = if is(Fault::DisturbedFromZero) {
@@ -685,6 +701,7 @@ fn ratio(
         band_db: bands.map(level),
         disturbed_share: (frames > 0).then(|| disturbed as f64 / frames as f64),
         frames: frames as u64,
+        frames_left_out: (masks.len() - frames) as u64,
     })
 }
 
@@ -738,6 +755,17 @@ fn key(chroma: &[f64; 12], fault: Option<Fault>) -> Option<(Fit, Fit)> {
             });
         }
     }
-    fits.sort_by(|a, b| b.correlation.partial_cmp(&a.correlation).unwrap());
-    Some((fits[0], fits[1]))
+    let alike = if is(Fault::KeysByRounding) {
+        0.0
+    } else {
+        1e-12
+    };
+    let mut best = || {
+        let highest = fits.iter().map(|fit| fit.correlation).fold(-1.0, f64::max);
+        let first = fits
+            .iter()
+            .position(|fit| fit.correlation >= highest - alike);
+        fits.remove(first.unwrap())
+    };
+    Some((best(), best()))
 }

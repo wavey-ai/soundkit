@@ -18,6 +18,10 @@
 //!   its spectrum is. A spectrum that is empty at the top is not flat either. Noise from 200
 //!   Hz to 2 kHz counts as a pure tone here, and so does a bass with little over it. Then
 //!   the threshold is up to 9 dB too low in band 0 and one more in every band above.
+//! - **It takes any change of a wave for noise.** The disturbance is the difference sample by
+//!   sample. Pink noise turned upside down sounds the same and gives some +14 dB, and one sample
+//!   late, at 48 kHz, some +4 dB. A filter that only turns phases does the like. Use it where the
+//!   two versions are aligned to the sample and nothing but the disturbance is between them.
 //! - **It is not made for a change of level.** A signal that is turned up differs from itself
 //!   by a copy of itself. For one and the same dB, [`noise_to_mask`] gives -10 dB for pink
 //!   noise, -8 dB for a tone at 1 kHz and +10 dB for a bass with some hiss. Read a change of
@@ -61,9 +65,23 @@
 //! the larger of the two counts. The standard does this to the excitation and not to the
 //! threshold. Nothing else of its ear model is here: this is no PEAQ.
 //!
-//! The total noise-to-mask ratio is BS.1387-2, equation (71), and the share of disturbed
-//! frames its 4.6. The standard leaves out frames before the first and after the last sound;
-//! here every frame counts whose reference lies within 50 dB of the loudest one.
+//! The means over bands and frames are those of BS.1387-2, equation (71), and the share of
+//! disturbed frames that of its 4.6. **What goes into them is not that of the standard, so
+//! no figure here can be held against one of a PEAQ meter:**
+//!
+//! - The standard takes the noise from the spectra: the difference of the two sizes in each
+//!   bin, weighted by the outer ear (3.4, equation (62)). It says of the difference of the
+//!   waves, which is taken here as Johnston did, that it "usually is too sensitive to phase
+//!   distortions".
+//! - It leaves out what lies before the first and after the last sound of the reference, by a
+//!   fixed level (5.2.4.4: five samples in a row that add up to more than 200 steps of 16 bits
+//!   in one channel). Here the ends are the first and the last frame within 50 dB of the
+//!   loudest one, so that a copy at another level gives the same frames. **Every frame between
+//!   them counts, a pause of the reference as well:** what sounds in a pause has only the
+//!   threshold in quiet over it and is heard best of all. A pause in which nothing sounds
+//!   lowers the mean like any other clean frame.
+//! - What is added before the first or after the last sound of the reference is in no figure.
+//!   [`Nmr::frames_left_out`] says how many frames that are.
 
 use crate::error::{check_samples, check_setting, PsychoError, MOST_CHANNELS};
 use crate::scale::bark;
@@ -90,8 +108,8 @@ const FLATNESS_OF_A_TONE: f64 = -60.0;
 const SMALLEST_POWER: f64 = 1e-36;
 /// The mean square of a sine at full scale.
 const FULL_SCALE_SINE: f64 = 0.5;
-/// A frame counts in a ratio when its reference has at least this share of the power of the
-/// loudest one: 50 dB.
+/// The frames from the first to the last that have at least this share of the power of the
+/// loudest one, 50 dB under it, count in a ratio.
 const QUIET_SHARE: f64 = 1e-5;
 /// BS.1387-2, 4.6: a frame is disturbed when one band is this far over the mask, 1.5 dB.
 const DISTURBED_DB: f64 = 1.5;
@@ -441,14 +459,18 @@ pub struct Nmr {
     /// The share of the frames in which some band lies 1.5 dB or more over its mask, from 0
     /// to 1. `None` when no frame counts. A mean hides a short disturbance, this does not.
     pub disturbed_share: Option<f64>,
-    /// The frames that count: those whose reference is within 50 dB of the loudest one.
+    /// The frames that count: from the first to the last one whose reference is within 50 dB of
+    /// the loudest one, with all pauses between them.
     pub frames: u64,
+    /// The frames before and after those. What the test has there is in no figure.
+    pub frames_left_out: u64,
 }
 
 /// Holds what `test` has over or under `reference` against the mask of `reference`.
 ///
 /// Both are interleaved, equally long and aligned to the sample; the disturbance is their
-/// difference, sample by sample. A delay or a gain between the two counts as disturbance.
+/// difference, sample by sample. A delay, a gain or a turn of the phase between the two counts
+/// as disturbance.
 ///
 /// ```
 /// use soundkit_dsp::signal::sine;
@@ -513,10 +535,13 @@ fn ratios(rows: &[(f64, [f64; BANDS])]) -> Nmr {
         loudest = det::larger(*power, loudest);
     }
     let least = QUIET_SHARE * loudest;
+    let sounds = |(power, _): &(f64, [f64; BANDS])| *power >= least;
+    let first = rows.iter().position(sounds).unwrap_or(0);
+    let after = rows.iter().rposition(sounds).map_or(0, |last| last + 1);
     let disturbed = power_from_db(DISTURBED_DB);
     let mut sums = [0.0; BANDS];
     let (mut frames, mut heard) = (0u64, 0u64);
-    for (_, ratio) in rows.iter().filter(|(power, _)| *power >= least) {
+    for (_, ratio) in &rows[first..after] {
         frames += 1;
         heard += u64::from(ratio.iter().any(|&r| r >= disturbed));
         for (sum, r) in sums.iter_mut().zip(ratio) {
@@ -533,5 +558,6 @@ fn ratios(rows: &[(f64, [f64; BANDS])]) -> Nmr {
         band_db: sums.map(mean_db),
         disturbed_share: (frames > 0).then(|| heard as f64 / frames as f64),
         frames,
+        frames_left_out: rows.len() as u64 - frames,
     }
 }

@@ -12,9 +12,11 @@
 //! 609, 1947, by way of later papers; not opened for this crate). A single band of music
 //! needs more. No such limit is in this module.
 //!
-//! **Where it holds.** On headphones and on one speaker the changes in dB are arithmetic and
-//! can be relied on for any level. For the band of a speaker they are as good as the two
-//! corners that the caller gives.
+//! **Where it holds.** On headphones and on one speaker the changes in dB are arithmetic. A
+//! cut is read however deep it is, down to what the window lets through from other bands: some
+//! 130 dB under the loudest one. A tone that is taken away beside a loud one reads as a cut
+//! that ends there. For the band of a speaker the changes are as good as the two corners that
+//! the caller gives.
 //!
 //! **Where it is known to be wrong.**
 //!
@@ -31,6 +33,8 @@
 //!   from 6.3 dB weaker at 20 cm to 7.5 dB stronger at 32 cm. Read more than one
 //!   distance before anything is made of a figure there.
 //! - Frames of 85 ms, smoothed over five, show no transient.
+//! - **A sound that the move adds where there was none is in no figure**, since there is
+//!   nothing to hold it against. [`noise_to_mask`](crate::masking::noise_to_mask) finds it.
 //! - Nothing is masked here, and the threshold in quiet is not looked at: a change in a band
 //!   that is inaudible counts like any other.
 //!
@@ -57,6 +61,12 @@ const SMOOTHED: usize = 5;
 const FLOOR_SHARE: f64 = 1e-4;
 /// A step is read from at least so many frames on either side.
 const FEWEST_FRAMES: usize = 10;
+/// The change in dB of a frame in which nothing is left: under every other one, and still a
+/// number that can be sorted and added up.
+const GONE: f64 = -1e300;
+/// A frame lasts four hops and is smoothed over two on either side, so that so many frames
+/// from a change hold some of the other side of it.
+const EDGE_FRAMES: usize = 4;
 /// From this share of a move on it counts as on, and up to the other one as off.
 const ON: f64 = 0.99;
 const OFF: f64 = 0.01;
@@ -291,8 +301,10 @@ impl Listening {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Bands {
-    /// Plain sums of the bins in a band one ERB wide. Sharp edges: a tone counts in one band
-    /// only.
+    /// Plain sums of the bins in a band one ERB wide. The edges are sharp, but the window
+    /// spreads a tone over some four bins of 12 Hz: one that lies on an edge has a part of its
+    /// power on either side, half and half at worst. Under some 200 Hz a band is not much wider
+    /// than a tone, so that most tones there lie in two bands.
     Rectangular,
     /// The ear's own filters, [`RoexBank`]. They overlap, so a strong band shows in its
     /// neighbours, as in the ear.
@@ -383,7 +395,8 @@ enum Gather {
 }
 
 /// The power at both ears in one frame, as mean squares: a sine of size `A` that reaches an
-/// ear unchanged has `A^2 / 2` in its band.
+/// ear unchanged has `A^2 / 2` in its band, or in two together when it lies near the edge
+/// between them.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct EarFrame {
@@ -726,8 +739,19 @@ fn wet_at(points: &[EnvelopePoint], frame: i64) -> f64 {
 }
 
 /// How one band at one ear changes. All values are levels of `with` less levels of
-/// `without`, in dB, over the frames that are within 40 dB of the loud ones of the band in
-/// both.
+/// `without`, in dB.
+///
+/// **A frame counts where the version without the move is within 40 dB of its loud frames in
+/// the band.** How much the move leaves is not asked, so a cut is read however deep it is. A
+/// frame in which it leaves nothing at all lies under every other one: where the median falls
+/// on such a frame there is no figure, and `gone` says so.
+///
+/// Where the version without the move has nothing, there is nothing to compare. A sound that
+/// the move adds in such a place is in no figure.
+///
+/// There is no figure either when only the edges of a time count. Frames within four of a
+/// change hold some of either side. If the rest of the time is for the most part too soft to
+/// count, and those frames are the larger part of what is left, they do not stand for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct BandChange {
@@ -739,12 +763,23 @@ pub struct BandChange {
     pub off_db: Option<f64>,
     /// `on_db` less `off_db`: what the move does here.
     pub depth_db: Option<f64>,
+    /// While the move is on nothing is left in the band, for the median frame that counts:
+    /// deeper than any depth.
+    pub gone: bool,
+    /// The frames that count while the move is on, of [`Change::frames_on`].
+    pub frames_on: u64,
+    /// The frames that count while it is off, of [`Change::frames_off`].
+    pub frames_off: u64,
     /// The changes of the move that could be read.
     pub steps: u32,
     /// The median size of the step at a change: the mean change over the second after it less
-    /// that over the second before, without its sign.
+    /// that over the second before, without its sign. The four frames next to a change hold
+    /// some of either side, so that a cut of 38 dB that comes at once gives a step of 32. A
+    /// step from or to nothing is counted in `steps` and is larger than any; there is no
+    /// figure where the median falls on one.
     pub step_median_db: Option<f64>,
-    /// The size that nine steps in ten do not pass, the 90th percentile.
+    /// The size that nine steps in ten do not pass, the 90th percentile. None, if that is a
+    /// step from or to nothing.
     pub step_p90_db: Option<f64>,
 }
 
@@ -754,8 +789,11 @@ pub struct BandChange {
 pub struct Change {
     /// The bands at the left and at the right ear.
     pub ears: [Vec<BandChange>; 2],
-    /// For each ear the depth of the band with the largest one, with its sign.
+    /// For each ear the depth of the band with the largest one, with its sign. A band that is
+    /// gone has no depth and is not in here: see `gone`.
     pub depth_db: [Option<f64>; 2],
+    /// For each ear the bands of which the move leaves nothing.
+    pub gone: [u32; 2],
     /// For each ear the largest `step_p90_db` of a band.
     pub step_db: [Option<f64>; 2],
     /// The frames in which the move is on.
@@ -846,6 +884,7 @@ pub fn level_change(
                     .filter_map(|band: &BandChange| band.step_p90_db),
             )
         }),
+        gone: [0, 1].map(|ear: usize| ears[ear].iter().filter(|band| band.gone).count() as u32),
         ears,
         frames_on: count(State::On),
         frames_off: count(State::Off),
@@ -886,16 +925,14 @@ fn band_change(
     second: usize,
 ) -> BandChange {
     let floor = stats::percentile(without, 0.95).map_or(0.0, |loud| loud * FLOOR_SHARE);
-    // The change in dB where both have a level that counts.
+    // The change in dB where the version without the move has a level that counts.
     let change: Vec<Option<f64>> = with
         .iter()
         .zip(without)
-        .map(|(&a, &b)| {
-            if a > floor && b > floor {
-                det::db_from_power(a / b)
-            } else {
-                None
-            }
+        .map(|(&a, &b)| match a / b {
+            _ if b <= floor => None,
+            0.0 => Some(GONE),
+            share => det::db_from_power(share).filter(|db| is_a_size(*db)),
         })
         .collect();
     let read = |from: usize, to: usize, state: State| -> Vec<f64> {
@@ -905,8 +942,21 @@ fn band_change(
             .filter_map(|n| change[n])
             .collect()
     };
-    let on_db = stats::median(&read(0, change.len(), State::On));
-    let off_db = stats::median(&read(0, change.len(), State::Off));
+    let over_all = |state: State| -> (u64, Option<f64>) {
+        let values = read(0, change.len(), state);
+        let count = values.len() as u64;
+        if only_the_edges_count(&change, states, state) {
+            return (count, None);
+        }
+        (count, stats::median(&values))
+    };
+    let (frames_on, on_db) = over_all(State::On);
+    let (frames_off, off_db) = over_all(State::Off);
+    let gone = on_db.is_some_and(|db| !is_a_size(db));
+    let (on_db, off_db) = (
+        on_db.filter(|db| is_a_size(*db)),
+        off_db.filter(|db| is_a_size(*db)),
+    );
     let steps: Vec<f64> = turns
         .iter()
         .filter_map(|turn| {
@@ -920,7 +970,9 @@ fn band_change(
             if before.len() < FEWEST_FRAMES || after.len() < FEWEST_FRAMES {
                 return None;
             }
-            Some((mean(&after) - mean(&before)).abs())
+            let (before, after) = (mean(&before), mean(&after));
+            // From nothing to nothing is no step.
+            (is_a_size(before) || is_a_size(after)).then(|| (after - before).abs())
         })
         .collect();
     BandChange {
@@ -928,10 +980,55 @@ fn band_change(
         on_db,
         off_db,
         depth_db: on_db.zip(off_db).map(|(on, off)| on - off),
+        gone,
+        frames_on,
+        frames_off,
         steps: steps.len() as u32,
-        step_median_db: stats::median(&steps),
-        step_p90_db: stats::percentile(&steps, 0.9),
+        step_median_db: stats::median(&steps).filter(|db| is_a_size(*db)),
+        step_p90_db: stats::percentile(&steps, 0.9).filter(|db| is_a_size(*db)),
     }
+}
+
+/// Whether a change in dB is one, and not made with [`GONE`].
+fn is_a_size(db: f64) -> bool {
+    db.abs() < 1e200
+}
+
+/// Whether the frames that count in one state are for the most part those that hold some of
+/// another state, while most of the others are too soft.
+fn only_the_edges_count(change: &[Option<f64>], states: &[State], state: State) -> bool {
+    // Frames of each kind, and those of them that count: at the edges, and between them.
+    let (mut edges, mut inner, mut inner_in_all) = (0, 0, 0);
+    // How far back the last frame of another state is, and how far on the next one.
+    let mut back = usize::MAX;
+    let mut on: Vec<usize> = vec![usize::MAX; states.len()];
+    let mut next = usize::MAX;
+    for n in (0..states.len()).rev() {
+        next = if states[n] == state {
+            next.saturating_add(1)
+        } else {
+            0
+        };
+        on[n] = next;
+    }
+    for n in 0..states.len() {
+        back = if states[n] == state {
+            back.saturating_add(1)
+        } else {
+            0
+        };
+        if back == 0 {
+            continue;
+        }
+        let counts = usize::from(change[n].is_some());
+        if Ord::min(back, on[n]) <= EDGE_FRAMES {
+            edges += counts;
+        } else {
+            inner += counts;
+            inner_in_all += 1;
+        }
+    }
+    2 * inner < inner_in_all && inner <= edges
 }
 
 fn mean(values: &[f64]) -> f64 {

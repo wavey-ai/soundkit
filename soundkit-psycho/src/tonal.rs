@@ -19,6 +19,8 @@
 //! numbers below lie on them as far as the eye can tell; they are the ones that the later
 //! literature gives.
 
+use soundkit_dsp::det;
+
 /// The profile of a major key, from its first tone up in half tones.
 pub const MAJOR: [f64; 12] = [
     6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
@@ -28,6 +30,9 @@ pub const MAJOR: [f64; 12] = [
 pub const MINOR: [f64; 12] = [
     6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
 ];
+
+/// Two correlations that differ by less are equal.
+const ALIKE: f64 = 1e-12;
 
 /// One key and how well it fits.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,8 +81,8 @@ fn correlation(chroma: &[f64; 12], profile: &[f64; 12], tonic: usize) -> Option<
 
 /// The two of the 24 keys that fit twelve powers best, one for each pitch class from C up.
 ///
-/// Of two keys that fit equally well the major one comes first, then the lower tonic. `None`
-/// when the twelve are all alike or one of them is not a finite number.
+/// Of two keys that fit equally well, to 1e-12, the major one comes first, then the lower
+/// tonic. `None` when the twelve are all alike or one of them is not a finite number.
 ///
 /// ```
 /// use soundkit_psycho::tonal::{key, MAJOR};
@@ -103,10 +108,16 @@ pub fn key(chroma: &[f64; 12]) -> Option<Key> {
             });
         }
     }
-    // Equal ones stay in their order.
-    all.sort_by(|a, b| b.correlation.total_cmp(&a.correlation));
-    Some(Key {
-        best: all[0],
-        runner_up: all[1],
-    })
+    // Two keys that fit alike differ by rounding, which must not choose between them.
+    let mut take_best = || {
+        let mut highest = -1.0;
+        for candidate in &all {
+            highest = det::larger(candidate.correlation, highest);
+        }
+        let alike = |candidate: &Candidate| candidate.correlation >= highest - ALIKE;
+        all.iter().position(alike).map(|first| all.remove(first))
+    };
+    take_best()
+        .zip(take_best())
+        .map(|(best, runner_up)| Key { best, runner_up })
 }

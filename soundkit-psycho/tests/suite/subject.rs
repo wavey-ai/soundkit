@@ -29,6 +29,7 @@ pub struct Ratio {
     pub band_db: [Option<f64>; BANDS],
     pub disturbed_share: Option<f64>,
     pub frames: u64,
+    pub frames_left_out: u64,
 }
 
 /// When a move is on.
@@ -45,6 +46,9 @@ pub struct Band {
     pub on_db: Option<f64>,
     pub off_db: Option<f64>,
     pub depth_db: Option<f64>,
+    pub gone: bool,
+    pub frames_on: u64,
+    pub frames_off: u64,
     pub steps: u32,
     pub step_median_db: Option<f64>,
     pub step_p90_db: Option<f64>,
@@ -54,6 +58,7 @@ pub struct Band {
 pub struct Changed {
     pub ears: [Vec<Band>; 2],
     pub depth_db: [Option<f64>; 2],
+    pub gone: [u32; 2],
     pub step_db: [Option<f64>; 2],
     pub frames_on: u64,
     pub frames_off: u64,
@@ -209,6 +214,7 @@ fn real_ratio(
         band_db: found.band_db,
         disturbed_share: found.disturbed_share,
         frames: found.frames,
+        frames_left_out: found.frames_left_out,
     })
 }
 
@@ -237,6 +243,9 @@ fn real_change(with: &[f64], without: &[f64], config: &EarConfig, keys: &Keys) -
                     on_db: band.on_db,
                     off_db: band.off_db,
                     depth_db: band.depth_db,
+                    gone: band.gone,
+                    frames_on: band.frames_on,
+                    frames_off: band.frames_off,
                     steps: band.steps,
                     step_median_db: band.step_median_db,
                     step_p90_db: band.step_p90_db,
@@ -244,6 +253,7 @@ fn real_change(with: &[f64], without: &[f64], config: &EarConfig, keys: &Keys) -
                 .collect()
         }),
         depth_db: found.depth_db,
+        gone: found.gone,
         step_db: found.step_db,
         frames_on: found.frames_on,
         frames_off: found.frames_off,

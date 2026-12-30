@@ -23,6 +23,10 @@ pub const CHECKS: &[Check] = &[
     ("one_speaker_loses_the_sides", one_speaker_loses_the_sides),
     ("two_speakers_play_a_tone", two_speakers_play_a_tone),
     ("bands_are_one_erb_wide", bands_are_one_erb_wide),
+    (
+        "a_tone_on_an_edge_is_in_two_bands",
+        a_tone_on_an_edge_is_in_two_bands,
+    ),
     ("the_ears_own_filters", the_ears_own_filters),
     ("the_ends_of_the_spectrum", the_ends_of_the_spectrum),
     (
@@ -360,6 +364,31 @@ fn bands_are_one_erb_wide(s: &Subject) -> Result<String, String> {
     // sum is 3 (N - 1) / 8 and the window has 1 - 5.9e-7 there.
     near_share("one bin", one, 2.0 / (4096.0 * 0.375 * 4095.0), 1e-5)?;
     Ok("25 bands from 500 Hz to 9.4 kHz, without a gap".to_owned())
+}
+
+/// The bands have sharp edges, and a tone has none: the window spreads it over four bins.
+fn a_tone_on_an_edge_is_in_two_bands(s: &Subject) -> Result<String, String> {
+    let mut config = EarConfig::new(48_000, Listening::Headphones);
+    let number = |hz: f64| 21.4 * (1.0 + 0.00437 * hz).log10();
+    let mut least: f64 = 1.0;
+    for low_hz in [40.0, 500.0] {
+        config.low_hz = low_hz;
+        for i in [1usize, 7, 15, 23] {
+            let hz = (10f64.powf((number(low_hz) + i as f64 + 0.5) / 21.4) - 1.0) / 0.00437;
+            let tone = sine((1000.0 * hz) as u64, 1000, 48_000, 0.5, 0.0, 4096);
+            let (_, frames) = s.ears_of(&stereo(&tone, &tone), &config)?;
+            let bands = &frames[0][0];
+            // Half of its power on either side, by the bins that happen to stand there.
+            let whole = bands[i] + bands[i + 1];
+            near_share("the tone", whole, 0.125, 0.01)?;
+            let share = bands[i].min(bands[i + 1]) / whole;
+            ensure(share > 0.1, || format!("{hz:.1} Hz: {share} on one side"))?;
+            least = least.min(bands[i].max(bands[i + 1]) / whole);
+        }
+    }
+    Ok(format!(
+        "the stronger band has {least:.3} of a tone, at the least"
+    ))
 }
 
 /// With the filters of the ear a tone in the middle of a band has its whole power there and

@@ -30,6 +30,23 @@ pub const CHECKS: &[Check] = &[
         a_cut_of_the_sides_is_as_deep_as_it_is,
     ),
     ("soft_frames_do_not_count", soft_frames_do_not_count),
+    (
+        "a_deep_cut_is_as_deep_as_it_is",
+        a_deep_cut_is_as_deep_as_it_is,
+    ),
+    (
+        "a_filter_is_as_deep_as_its_curve",
+        a_filter_is_as_deep_as_its_curve,
+    ),
+    (
+        "what_is_taken_away_has_no_depth",
+        what_is_taken_away_has_no_depth,
+    ),
+    ("a_few_frames_are_no_depth", a_few_frames_are_no_depth),
+    (
+        "the_floor_is_that_of_the_loud_twentieth",
+        the_floor_is_that_of_the_loud_twentieth,
+    ),
     ("steps_of_many_sizes", steps_of_many_sizes),
 ];
 
@@ -318,13 +335,11 @@ fn soft_frames_do_not_count(s: &Subject) -> Result<String, String> {
         -6.0206,
         0.01,
     )?;
-    // A move that takes nearly all away, 60 dB, passes the floor of the version without it
-    // and not its own: no level is given and not a wrong one.
+    // A move that takes nearly all away, 60 dB, leaves less than the floor. The floor is that
+    // of the version without the move, so the cut is read all the same.
     let found = changed(s, &make(0.001, 1.0), &make(1.0, 1.0), &config, &keys)?;
     let band = band_at(&found.ears[0], 1500.0);
-    ensure(band.depth_db.is_none_or(|db| db > -40.0), || {
-        format!("a depth of {:?}", band.depth_db)
-    })?;
+    near("a deep cut", some("depth", band.depth_db)?, -60.0, 0.01)?;
     // The floor lies at 40 dB: steady tones 39.97 dB under the loud ones count, and those 40.03
     // dB under them do not. Those are 0.828 dB louder in the version with the move.
     for (soft, right) in [(0.010_035, 0.8279), (0.009_965, 0.0)] {
@@ -368,6 +383,300 @@ fn soft_frames_do_not_count(s: &Subject) -> Result<String, String> {
         0.01,
     )?;
     Ok("frames 40 dB under the loud ones do not count".to_owned())
+}
+
+/// Cuts on both sides of the 40 dB of the floor, and far beyond it.
+fn a_deep_cut_is_as_deep_as_it_is(s: &Subject) -> Result<String, String> {
+    let count = samples(4.0);
+    let config = headphones();
+    let noise = white(80, count);
+    // The cut comes at 2.1 s, inside a ramp that counts for neither side, so that both the
+    // depth and the step are read where nothing moves.
+    let points = [(2.0, 0.0), (2.2, 1.0)].map(|(second, wet)| EnvelopePoint {
+        frame: samples(second) as i64,
+        wet,
+    });
+    let keys = Keys::Envelope(points.to_vec(), 0);
+    let without = stereo(&noise, &noise);
+    for cut in [-38.0, -42.0, -60.0, -90.0, -200.0] {
+        let gain = 10f64.powf(cut / 20.0);
+        let with: Vec<f64> = (0..count)
+            .flat_map(|n| [noise[n] * if n >= samples(2.1) { gain } else { 1.0 }; 2])
+            .collect();
+        let found = changed(s, &with, &without, &config, &keys)?;
+        for ear in 0..2 {
+            for band in &found.ears[ear] {
+                near("the depth", some("depth", band.depth_db)?, cut, 1e-6)?;
+                ensure(band.steps == 1, || format!("{} steps", band.steps))?;
+                near("the step", some("step", band.step_p90_db)?, -cut, 1e-6)?;
+            }
+            near("the depth", some("depth", found.depth_db[ear])?, cut, 1e-6)?;
+        }
+    }
+    Ok("38, 42, 60, 90 and 200 dB".to_owned())
+}
+
+/// A steep low-pass that comes half way: one tone in each of five bands, and for each the
+/// depth is what the filter does at that frequency, `1 / (1 + x^8)`.
+fn a_filter_is_as_deep_as_its_curve(s: &Subject) -> Result<String, String> {
+    let count = samples(6.0);
+    let mut config = headphones();
+    config.high_hz = 9500.0;
+    let hz = [600u64, 1200, 2400, 4800, 8000];
+    let low = samples(3.0);
+    let bent = |hz: f64| (std::f64::consts::PI * hz / f64::from(RATE)).tan();
+    let right: Vec<f64> = hz
+        .iter()
+        .map(|&hz| -db(1.0 + (bent(hz as f64) / bent(800.0)).powi(8)))
+        .collect();
+    let tones: Vec<Vec<f64>> = hz.iter().map(|&hz| tone(hz, 0.1, count)).collect();
+    let sum = |gains: &[f64], n: usize| -> f64 {
+        tones
+            .iter()
+            .zip(gains)
+            .map(|(tone, gain)| tone[n] * gain)
+            .sum()
+    };
+    let after: Vec<f64> = right.iter().map(|db| 10f64.powf(db / 20.0)).collect();
+    let with: Vec<f64> = (0..count)
+        .flat_map(|n| [sum(if n < low { &[1.0; 5] } else { &after }, n); 2])
+        .collect();
+    let without: Vec<f64> = (0..count).flat_map(|n| [sum(&[1.0; 5], n); 2]).collect();
+    let keys = flags(&config, count, |t| t >= 3.0);
+    let found = changed(s, &with, &without, &config, &keys)?;
+    let mut shown = Vec::new();
+    for (&hz, right) in hz.iter().zip(right) {
+        let depth = some("depth", band_at(&found.ears[0], hz as f64).depth_db)?;
+        near(&format!("{hz} Hz"), depth, right, 0.05)?;
+        shown.push(format!("{depth:.1}"));
+    }
+    Ok(format!("{} dB from 600 Hz to 8 kHz", shown.join(", ")))
+}
+
+/// A move after which nothing is left has no depth in dB. The few frames at its edge that
+/// still hold some of the loud part must not stand for it.
+fn what_is_taken_away_has_no_depth(s: &Subject) -> Result<String, String> {
+    let count = samples(4.0);
+    let config = headphones();
+    let noise = white(81, count);
+    let without = stereo(&noise, &noise);
+    // On from 2 s; silent from `from` on.
+    let gone = |from: f64| -> Vec<f64> {
+        (0..count)
+            .flat_map(|n| {
+                let gain = match n {
+                    n if n >= samples(from) => 0.0,
+                    n if n >= samples(2.0) => 0.5,
+                    _ => 1.0,
+                };
+                [noise[n] * gain; 2]
+            })
+            .collect()
+    };
+    let keys = flags(&config, count, |t| t >= 2.0);
+    let found = changed(s, &gone(2.0), &without, &config, &keys)?;
+    for band in &found.ears[1] {
+        ensure(
+            band.on_db.is_none() && band.depth_db.is_none() && band.off_db == Some(0.0),
+            || format!("taken away: on {:?}, depth {:?}", band.on_db, band.depth_db),
+        )?;
+        ensure(
+            band.steps == 1 && band.step_median_db.is_none() && band.step_p90_db.is_none(),
+            || format!("{} steps, {:?}", band.steps, band.step_p90_db),
+        )?;
+        ensure(
+            band.gone && band.frames_on == found.frames_on && band.frames_off == found.frames_off,
+            || format!("gone: {}, {} frames", band.gone, band.frames_on),
+        )?;
+    }
+    let bands = found.ears[0].len() as u32;
+    ensure(
+        found.depth_db == [None; 2] && found.step_db == [None; 2] && found.gone == [bands; 2],
+        || {
+            format!(
+                "{:?}, {:?}, {:?}",
+                found.depth_db, found.step_db, found.gone
+            )
+        },
+    )?;
+    // Silent for the last quarter of the time only: the median is that of the rest.
+    let found = changed(s, &gone(3.5), &without, &config, &keys)?;
+    let band = band_at(&found.ears[0], 1500.0);
+    ensure(!band.gone && found.gone == [0; 2], || {
+        format!("gone for a quarter: {:?}", found.gone)
+    })?;
+    near(
+        "for the most part",
+        some("depth", band.depth_db)?,
+        -6.0206,
+        0.1,
+    )?;
+    // And silent for all but the first quarter: more than half of the frames have nothing.
+    let found = changed(s, &gone(2.5), &without, &config, &keys)?;
+    let band = band_at(&found.ears[0], 1500.0);
+    ensure(band.depth_db.is_none() && band.gone, || {
+        format!("gone for three quarters: {:?}", band.depth_db)
+    })?;
+    // One change to nothing among two that are none: the median has a size, and the 90th
+    // percentile has not.
+    let count = samples(9.0);
+    let noise = white(83, count);
+    let with: Vec<f64> = (0..count)
+        .flat_map(|n| {
+            let gain = match n {
+                n if n >= samples(7.5) => 0.0,
+                n if (samples(1.5)..samples(4.5)).contains(&n) => 0.5,
+                _ => 1.0,
+            };
+            [noise[n] * gain; 2]
+        })
+        .collect();
+    let points = [
+        (1.3, 0.0),
+        (1.7, 1.0),
+        (4.3, 1.0),
+        (4.7, 0.0),
+        (7.2, 0.0),
+        (7.7, 1.0),
+    ]
+    .map(|(second, wet)| EnvelopePoint {
+        frame: samples(second) as i64,
+        wet,
+    });
+    let keys = Keys::Envelope(points.to_vec(), 0);
+    let found = changed(s, &with, &stereo(&noise, &noise), &config, &keys)?;
+    let band = band_at(&found.ears[0], 1500.0);
+    ensure(band.steps == 3 && band.step_p90_db.is_none(), || {
+        format!("{} steps, up to {:?}", band.steps, band.step_p90_db)
+    })?;
+    near(
+        "the median step",
+        some("step", band.step_median_db)?,
+        6.0206,
+        1e-6,
+    )?;
+    Ok("nothing left, for all the time, a quarter and three quarters".to_owned())
+}
+
+/// The move comes where the signal itself becomes soft, by 60 dB. Of all the frames in which
+/// it is on only those few count that still hold the end of the loud part, and there the
+/// move is not yet on. They must not stand for it.
+fn a_few_frames_are_no_depth(s: &Subject) -> Result<String, String> {
+    let count = samples(6.0);
+    let config = headphones();
+    let noise = white(82, count);
+    let level = |n: usize| if n < samples(3.0) { 1.0 } else { 0.001 };
+    let without: Vec<f64> = (0..count).flat_map(|n| [noise[n] * level(n); 2]).collect();
+    let with: Vec<f64> = (0..count)
+        .flat_map(|n| [noise[n] * level(n) * if n < samples(3.0) { 1.0 } else { 0.25 }; 2])
+        .collect();
+    let keys = flags(&config, count, |t| t >= 3.0);
+    let found = changed(s, &with, &without, &config, &keys)?;
+    for band in &found.ears[0] {
+        ensure(band.depth_db.is_none(), || {
+            format!("a depth of {:?} for a cut by 12 dB", band.depth_db)
+        })?;
+        ensure(band.off_db == Some(0.0), || {
+            format!("off: {:?}", band.off_db)
+        })?;
+        ensure((1..8).contains(&band.frames_on) && !band.gone, || {
+            format!("{} frames count", band.frames_on)
+        })?;
+    }
+    // The same in each of five soft parts of a second. The frames at their edges are 20 and
+    // more by now, and still say nothing.
+    let count = samples(11.0);
+    let noise = white(82, count);
+    let soft = |n: usize| n % samples(2.0) >= samples(1.0);
+    let signal = |cut: f64| -> Vec<f64> {
+        (0..count)
+            .flat_map(|n| [noise[n] * if soft(n) { 0.001 * cut } else { 1.0 }; 2])
+            .collect()
+    };
+    let keys = flags(&config, count, |t| t % 2.0 >= 1.0);
+    let found = changed(s, &signal(0.25), &signal(1.0), &config, &keys)?;
+    for band in &found.ears[0] {
+        ensure(band.depth_db.is_none() && band.frames_on >= 20, || {
+            format!("{} frames give {:?}", band.frames_on, band.depth_db)
+        })?;
+    }
+    // Loud for a third of the soft part, and the cut is read there.
+    let loud = |n: usize| n < samples(3.0) || (samples(4.0)..samples(5.0)).contains(&n);
+    let count = samples(6.0);
+    let signal = |cut: f64| -> Vec<f64> {
+        (0..count)
+            .flat_map(|n| {
+                let size = if loud(n) { 1.0 } else { 0.001 };
+                [noise[n] * size * if n < samples(3.0) { 1.0 } else { cut }; 2]
+            })
+            .collect()
+    };
+    let keys = flags(&config, count, |t| t >= 3.0);
+    let found = changed(s, &signal(0.25), &signal(1.0), &config, &keys)?;
+    for band in &found.ears[0] {
+        near("a third", some("depth", band.depth_db)?, -12.0412, 0.01)?;
+    }
+    Ok("a cut in soft parts has no depth".to_owned())
+}
+
+/// The floor lies 40 dB under the 95th percentile of the version without the move.
+fn the_floor_is_that_of_the_loud_twentieth(s: &Subject) -> Result<String, String> {
+    let count = samples(8.0);
+    let config = headphones();
+    let steady = tone(1500, 0.5, count);
+    // Loud for so many of the 371 frames, and 45 dB softer else. The move is 1 dB in the soft
+    // part, off to 6 s and on from there.
+    let soft = 10f64.powf(-45.0 / 20.0);
+    let keys = flags(&config, count, |t| t >= 6.0);
+    for (seconds, counts) in [(0.25, true), (0.6, false)] {
+        let (from, to) = (samples(2.0), samples(2.0 + seconds));
+        let without: Vec<f64> = (0..count)
+            .map(|n| steady[n] * if (from..to).contains(&n) { 1.0 } else { soft })
+            .collect();
+        let with: Vec<f64> = (0..count)
+            .map(|n| without[n] * if n < samples(6.0) { 1.0 } else { 1.122_018_454 })
+            .collect();
+        let found = changed(
+            s,
+            &stereo(&with, &with),
+            &stereo(&without, &without),
+            &config,
+            &keys,
+        )?;
+        let band = band_at(&found.ears[0], 1500.0);
+        if counts {
+            // Under a twentieth is loud: the floor is that of the soft part.
+            near("a short loud part", some("on", band.on_db)?, 1.0, 1e-3)?;
+        } else {
+            // Over a twentieth and under a tenth.
+            ensure(band.on_db.is_none(), || {
+                format!("a longer loud part: {:?}", band.on_db)
+            })?;
+        }
+    }
+    // The version with the move is 20 dB louder where it is loud. A part 30 dB softer lies over
+    // the floor of the version without it, and would lie under that of the other one.
+    let level = |n: usize| {
+        if n < samples(4.0) {
+            0.05
+        } else {
+            0.05 * 0.0316
+        }
+    };
+    let without: Vec<f64> = (0..count).map(|n| steady[n] * level(n)).collect();
+    let with: Vec<f64> = (0..count)
+        .map(|n| without[n] * if n < samples(4.0) { 10.0 } else { 1.0 })
+        .collect();
+    let found = changed(
+        s,
+        &stereo(&with, &with),
+        &stereo(&without, &without),
+        &config,
+        &keys,
+    )?;
+    let band = band_at(&found.ears[0], 1500.0);
+    near("30 dB softer", some("on", band.on_db)?, 0.0, 1e-3)?;
+    Ok("a twentieth of the frames sets it, in the version without the move".to_owned())
 }
 
 /// A step is read only from ten frames or more on either side.
@@ -568,7 +877,19 @@ fn small_moves_are_no_change(s: &Subject) -> Result<String, String> {
     ensure(steps == 1, || {
         format!("{steps} steps for one move in two pairs")
     })?;
-    Ok("two changes, none, and one".to_owned())
+    // More than a half: 0.45 is none, 0.55 is one.
+    let by_halves =
+        [(0.0, 0.0), (3.0, 0.0), (3.1, 0.45), (3.2, 1.0)].map(|(second, wet)| EnvelopePoint {
+            frame: (second * rate) as i64,
+            wet,
+        });
+    let keys = Keys::Envelope(by_halves.to_vec(), 0);
+    let found = changed(s, &without, &without, &config, &keys)?;
+    let steps = found.ears[0][2].steps;
+    ensure(steps == 1, || {
+        format!("{steps} steps for one of 0.45 and one of 0.55")
+    })?;
+    Ok("two changes, none, one, and one".to_owned())
 }
 
 /// The powers are smoothed over five frames with nothing beyond the ends. A steady tone that

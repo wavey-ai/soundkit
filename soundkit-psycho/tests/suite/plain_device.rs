@@ -258,6 +258,9 @@ fn percentile(values: &[f64], share: f64) -> Option<f64> {
     sorted.sort_by(f64::total_cmp);
     let place = share * (sorted.len().checked_sub(1)?) as f64;
     let (low, high) = (place.floor() as usize, place.ceil() as usize);
+    if low == high || sorted[low].is_infinite() {
+        return Some(sorted[low]);
+    }
     Some(sorted[low] + (sorted[high] - sorted[low]) * (place - low as f64))
 }
 
@@ -344,10 +347,10 @@ fn read_keys(
                 (0.99, 0.01)
             };
             let wets: Vec<f64> = (0..count).map(|n| wet(points, middle(n), fault)).collect();
-            let least = if is(Fault::EveryMoveIsAChange) {
-                0.0
-            } else {
-                0.5
+            let least = match fault {
+                Some(Fault::EveryMoveIsAChange) => 0.0,
+                Some(Fault::ChangeFromFourTenths) => 0.4,
+                _ => 0.5,
             };
             let turns = points
                 .windows(2)
@@ -449,6 +452,7 @@ fn change(
     let count = |flags: &[bool]| flags.iter().filter(|f| **f).count() as u64;
     Ok(Changed {
         depth_db: [0, 1].map(|ear| of(ear, |band| band.depth_db)),
+        gone: [0, 1].map(|ear| result[ear].iter().map(|band| u32::from(band.gone)).sum()),
         step_db: [0, 1].map(|ear| of(ear, |band| band.step_p90_db)),
         ears: [result[0].clone(), result[1].clone()],
         frames_on: count(&on),
@@ -468,6 +472,8 @@ fn one_band(
     let is = |f: Fault| fault == Some(f);
     let loud = match fault {
         Some(Fault::GateOfTheLoudest) => b.iter().copied().reduce(f64::max),
+        Some(Fault::GateOfTheNinetieth) => percentile(b, 0.9),
+        Some(Fault::GateByTheOther) => percentile(a, 0.95),
         _ => percentile(b, 0.95),
     };
     let floor = if is(Fault::NothingGated) {
@@ -475,8 +481,13 @@ fn one_band(
     } else {
         loud.unwrap_or(0.0) / 10_000.0
     };
-    let counts = |n: usize| b[n] > floor && (a[n] > floor || is(Fault::GateOfOneSide));
-    let change = |n: usize| db(a[n].max(1e-300) / b[n]);
+    let counts = |n: usize| {
+        b[n] > floor
+            && (a[n] > floor || !is(Fault::GateOfBothSides))
+            && (a[n] > 0.0 || !is(Fault::GoneFramesSkipped))
+    };
+    // Of nothing the logarithm is an infinity, which sorts and adds up as it should.
+    let change = |n: usize| db(a[n] / b[n]);
     let of = |frames: &[usize], flags: &[bool]| -> Vec<f64> {
         frames
             .iter()
@@ -492,7 +503,22 @@ fn one_band(
             percentile(values, 0.5)
         }
     };
-    let (on_db, off_db) = (middle(&of(&all, on)), middle(&of(&all, off)));
+    // The frames whose five and whose four hops lie all on one side of every change.
+    let deep_in = |flags: &[bool], n: usize| {
+        (n.saturating_sub(4)..(n + 5).min(flags.len())).all(|i| flags[i])
+    };
+    let side = |flags: &[bool]| -> (u64, Option<f64>) {
+        let values = of(&all, flags);
+        let inner: Vec<usize> = all.iter().copied().filter(|&n| deep_in(flags, n)).collect();
+        let counted = inner.iter().filter(|&&n| counts(n)).count();
+        let thin = 2 * counted < inner.len() && 2 * counted <= values.len();
+        let middle = middle(&values).filter(|_| !thin || is(Fault::EdgesWillDo));
+        (values.len() as u64, middle)
+    };
+    let ((frames_on, on_db), (frames_off, off_db)) = (side(on), side(off));
+    let gone = on_db == Some(f64::NEG_INFINITY);
+    let size = |db: Option<f64>| db.filter(|db| db.is_finite());
+    let (on_db, off_db) = (size(on_db), size(off_db));
     let fewest = if is(Fault::FewFramesWillDo) { 1 } else { 10 };
     let mut steps = Vec::new();
     for turn in turns {
@@ -515,6 +541,9 @@ fn one_band(
         let (before, after) = (of(&turn.before, first), of(&after_from, then));
         if before.len() >= fewest && after.len() >= fewest {
             let step = mean(&after) - mean(&before);
+            if step.is_nan() {
+                continue;
+            }
             steps.push(if is(Fault::StepWithItsSign) {
                 step
             } else {
@@ -534,16 +563,19 @@ fn one_band(
             }),
             _ => None,
         },
+        gone,
+        frames_on,
+        frames_off,
         steps: steps.len() as u32,
-        step_median_db: if is(Fault::MedianStepIsTheMean) {
+        step_median_db: size(if is(Fault::MedianStepIsTheMean) {
             (!steps.is_empty()).then(|| mean(&steps))
         } else {
             percentile(&steps, 0.5)
-        },
-        step_p90_db: if is(Fault::LargestStepIsTheMaximum) {
+        }),
+        step_p90_db: size(if is(Fault::LargestStepIsTheMaximum) {
             steps.iter().copied().reduce(f64::max)
         } else {
             percentile(&steps, 0.9)
-        },
+        }),
     }
 }

@@ -50,6 +50,39 @@ fn refused<T>(found: Result<T, PsychoError>, right: impl Fn(&PsychoError) -> boo
     }
 }
 
+/// The settings that nobody has to give, as the documentation states them.
+#[test]
+fn the_settings_are_those_that_are_stated() {
+    let speaker = Speaker {
+        high_pass_hz: 500.0,
+        low_pass_hz: 10_000.0,
+        order: 4,
+    };
+    let head = Head {
+        radius_m: 0.0875,
+        sound_speed: 343.0,
+        ear_degrees: 100.0,
+    };
+    assert_eq!((Speaker::default(), Head::default()), (speaker, head));
+    assert_eq!(Listening::one_speaker(), Listening::OneSpeaker(speaker));
+    assert_eq!(
+        Listening::two_speakers(),
+        Listening::TwoSpeakers {
+            speaker,
+            spacing_m: 0.14,
+            distance_m: 0.32,
+            head,
+        }
+    );
+    let config = EarConfig::new(44_100, Listening::Headphones);
+    assert_eq!(
+        (config.rate, config.bands, config.low_hz, config.high_hz),
+        (44_100, Bands::Rectangular, 500.0, 10_000.0)
+    );
+    let config = MaskingConfig::new(44_100);
+    assert_eq!((config.rate, config.full_scale_db_spl), (44_100, 92.0));
+}
+
 #[test]
 fn masking_refuses_bad_settings() {
     for rate in [0, 7_999, 768_001, u32::MAX] {
@@ -391,6 +424,17 @@ fn the_weaknesses_are_as_large_as_they_are_said_to_be() {
         1.0,
     );
     near("a bass with hiss", louder(&bass), 10.0, 1.0);
+    // Changes of the wave that no one hears as noise.
+    let noise = pink(4, count);
+    let found = |test: &[f64]| {
+        let found = noise_to_mask(&noise, test, 1, &config).unwrap();
+        found.total_db.unwrap()
+    };
+    let turned: Vec<f64> = noise.iter().map(|x| -x).collect();
+    near("turned upside down", found(&turned), 14.0, 0.5);
+    let mut late = vec![0.0];
+    late.extend_from_slice(&noise[..count - 1]);
+    near("one sample late", found(&late), 4.0, 0.5);
     // The last band is deaf.
     let last = band_centre_hz(24).unwrap();
     near("the middle of the last band", last, 19_200.0, 50.0);

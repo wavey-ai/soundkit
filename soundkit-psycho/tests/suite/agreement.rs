@@ -163,7 +163,10 @@ fn ratios_agree(s: &Subject) -> Result<String, String> {
         let b = (p.ratio)(&reference, &test, channels, &config).unwrap();
         options("total", a.total_db, b.total_db, 1e-8)?;
         options("disturbed", a.disturbed_share, b.disturbed_share, 0.0)?;
-        ensure(a.frames == b.frames, || format!("{} frames", a.frames))?;
+        ensure(
+            (a.frames, a.frames_left_out) == (b.frames, b.frames_left_out),
+            || format!("{} frames, {} left out", a.frames, a.frames_left_out),
+        )?;
         for z in 0..25 {
             options("band", a.band_db[z], b.band_db[z], 1e-8)?;
         }

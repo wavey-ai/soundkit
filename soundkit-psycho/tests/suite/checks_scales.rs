@@ -43,6 +43,7 @@ pub const CHECKS: &[Check] = &[
     ("keys_of_plain_scales", keys_of_plain_scales),
     ("the_profiles_themselves", the_profiles_themselves),
     ("profiles_name_their_keys", profiles_name_their_keys),
+    ("equal_keys_keep_their_order", equal_keys_keep_their_order),
     ("no_key_for_nothing", no_key_for_nothing),
 ];
 
@@ -523,6 +524,29 @@ fn profiles_name_their_keys(s: &Subject) -> Result<String, String> {
         }
     }
     Ok("each of 24 with correlation 1; the relative minor follows with 0.651".to_owned())
+}
+
+/// Twelve powers that repeat after six half tones, or three or two, fit all keys alike that lie
+/// so far apart. Rounding must not choose between them: the major key comes first, then the
+/// lower tonic.
+fn equal_keys_keep_their_order(s: &Subject) -> Result<String, String> {
+    for tones in 1..63u32 {
+        let chroma: [f64; 12] = std::array::from_fn(|i| f64::from(tones >> (i % 6) & 1));
+        let step = [2u8, 3, 6]
+            .into_iter()
+            .find(|&step| (0..12).all(|i| chroma[i] == chroma[(i + usize::from(step)) % 12]))
+            .ok_or("no step")?;
+        let (best, next) = (s.key)(&chroma).ok_or("no key")?;
+        near("the two", next.correlation, best.correlation, 1e-12)?;
+        // The next one follows after a step, or before that when it fits as well by chance.
+        ensure(
+            best.tonic < step
+                && best.minor == next.minor
+                && (best.tonic + 1..=best.tonic + step).contains(&next.tonic),
+            || format!("{chroma:?}: {best:?} and then {next:?}"),
+        )?;
+    }
+    Ok("62 rows that two keys and more fit alike".to_owned())
 }
 
 fn no_key_for_nothing(s: &Subject) -> Result<String, String> {

@@ -164,6 +164,27 @@ fn masking(s: &Subject) -> Result<Results, String> {
         values.push(found.frames as f64);
         all.push((format!("{rate} Hz, noise to mask"), values));
     }
+    // A reference that sets in late, pauses and ends early, with a noise that does not.
+    let config = MaskingConfig::new(48_000);
+    let mut reference = unlike(84, 20 * 1024);
+    for (n, x) in reference.iter_mut().enumerate() {
+        if [0..2, 8..13, 18..20]
+            .iter()
+            .any(|pause| pause.contains(&(n / 2048)))
+        {
+            *x = 0.0;
+        }
+    }
+    let test: Vec<f64> = reference
+        .iter()
+        .zip(white(87, reference.len()))
+        .map(|(x, e)| x + 0.001 * e)
+        .collect();
+    let found = (s.ratio)(&reference, &test, 2, &config).map_err(|e| e.to_string())?;
+    let mut values = numbers(&[found.total_db, found.disturbed_share]);
+    values.extend(numbers(&found.band_db));
+    values.extend([found.frames as f64, found.frames_left_out as f64]);
+    all.push(("48000 Hz, noise to mask over a pause".to_owned(), values));
     Ok(all)
 }
 
@@ -232,6 +253,42 @@ fn device(s: &Subject) -> Result<Results, String> {
                 format!("{name}, {kind}, a move"),
                 a_move(s, &EarConfig::new(24_000, listening), bands)?,
             ));
+        }
+    }
+    all.push((
+        "a cut by 60 dB and one into nothing".to_owned(),
+        deep_cuts(s)?,
+    ));
+    Ok(all)
+}
+
+/// 60 dB less from 1.5 to 3 s on both sides, and nothing left on the right from 4.5 s on.
+fn deep_cuts(s: &Subject) -> Result<Vec<f64>, String> {
+    let config = EarConfig::new(24_000, Listening::Headphones);
+    let count = 24_000 * 9 / 2;
+    let mut all = Vec::new();
+    for gone in [false, true] {
+        let without = unlike(88, count);
+        let with: Vec<f64> = without
+            .iter()
+            .enumerate()
+            .map(|(i, x)| match (i / 2, i % 2) {
+                (n, _) if (36_000..72_000).contains(&n) => 0.001 * x,
+                (n, 1) if gone && n >= 48_000 => 0.0,
+                _ => *x,
+            })
+            .collect();
+        let points = [(35_000, 0.0), (37_000, 1.0), (71_000, 1.0), (73_000, 0.0)]
+            .map(|(frame, wet)| EnvelopePoint { frame, wet });
+        let keys = Keys::Envelope(points.to_vec(), 0);
+        let found = (s.change)(&with, &without, &config, &keys).map_err(|e| e.to_string())?;
+        all.extend(numbers(&found.depth_db));
+        all.extend(numbers(&found.step_db));
+        all.extend(found.gone.map(f64::from));
+        for band in found.ears.iter().flatten() {
+            all.extend(band_numbers(band));
+            let counts = [band.frames_on as f64, band.frames_off as f64];
+            all.extend(counts.into_iter().chain([f64::from(u8::from(band.gone))]));
         }
     }
     Ok(all)
