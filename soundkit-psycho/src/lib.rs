@@ -11,6 +11,7 @@
 //!
 //! | Question | Call | How far to trust it |
 //! |---|---|---|
+//! | Does one sound cover another? | [`masking::noise_to_mask`], [`masking::Masker`] | a few dB at best; see [`masking`] |
 //! | Which frequencies sound as loud as which? | [`contour`] | pure tones from the front, 20 to 90 phon |
 //!
 //! **There is no model of roughness here**, and none of loudness in sones.
@@ -24,6 +25,7 @@
 pub mod contour;
 pub mod erb;
 mod error;
+pub mod masking;
 pub mod scale;
 pub mod threshold;
 pub mod tonal;
