@@ -671,11 +671,12 @@ fn the_edges_are_four_frames_wide(s: &Subject) -> Result<String, String> {
         .map(|n| !loud((n + 2) * hop))
         .collect();
     for (burst, right) in [(4, None), (5, Some(-12.0412))] {
-        // The burst starts seven frames after the last change. Its first and its last hop reach
-        // six frames further on together, and it counts in seven more than it has hops.
+        // The first frame that the burst counts in is the fifth after the last change, so the
+        // width is held from both sides. A frame takes four hops and the mean five frames, so
+        // the burst counts in seven frames more than it has hops.
         let without: Vec<f64> = (0..hops * hop)
             .flat_map(|n| {
-                let heard = loud(n) || (89..89 + burst).contains(&(n / hop));
+                let heard = loud(n) || (87..87 + burst).contains(&(n / hop));
                 [noise[n] * if heard { 1.0 } else { 0.001 }; 2]
             })
             .collect();

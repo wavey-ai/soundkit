@@ -506,6 +506,7 @@ fn one_band(
     // The frames whose five and whose four hops lie all on one side of every change.
     let wide = match fault {
         Some(Fault::EdgesOfThree) => 3,
+        Some(Fault::EdgesOfFive) => 5,
         Some(Fault::EdgesOfEight) => 8,
         _ => 4,
     };

@@ -58,7 +58,7 @@ faults! {
     DepthOfOnOnly DepthOfMeans WithAndWithoutSwapped StepOfHalfASecond StepOverTheRamp
     StepWithItsSign LargestStepIsTheMaximum MedianStepIsTheMean NotSmoothed SmoothedToTheEnds
     NothingGated GateOfTheLoudest GateOfBothSides GateByTheOther GateOfTheNinetieth
-    GoneFramesSkipped EdgesWillDo EdgesOfThree EdgesOfEight
+    GoneFramesSkipped EdgesWillDo EdgesOfThree EdgesOfFive EdgesOfEight
     LargestWithoutItsSign EnvelopeOfLines EnvelopeAtTheStart
     PlaceForgotten EveryMoveIsAChange ChangeFromFourTenths FewFramesWillDo OnFromAHalf;
 }
