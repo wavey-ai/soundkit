@@ -774,6 +774,37 @@ fn very_quiet_and_very_loud() {
     table(title, &head(&["Level, LUFS"]), &rows);
 }
 
+/// A tone of 20 Hz that starts at its crest. The high-pass swings further than it
+/// does behind a tone that starts at zero, and the swing counts. So the loudness
+/// of the steady part is not the right answer, and nobody wins or loses here.
+#[test]
+#[ignore = "starts ffmpeg"]
+fn a_low_tone_that_starts_at_its_crest() {
+    const LEVEL: f64 = -20.0;
+    let mut rows = Vec::new();
+    for (rate, seconds) in [(48_000u32, 40usize), (192_000, 20)] {
+        for (start, turns) in [("zero", 0.0), ("its crest", 0.25)] {
+            let tone = soundkit_dsp::signal::sine(
+                20,
+                1,
+                rate,
+                size_for(LEVEL, 20, 1),
+                turns,
+                rate as usize * seconds,
+            );
+            let signal = Signal::held(rate, 1, &tone);
+            let mut errors = Errors::default();
+            let read = theirs(&signal).integrated();
+            errors.add(LEVEL, ours(&signal).integrated_lufs, read);
+            let first = vec![thousands(rate), format!("{seconds} s"), start.to_owned()];
+            rows.push([first, errors.0.iter().map(Worst::to_string).collect()].concat());
+        }
+    }
+    let first = ["Rate, Hz", "Length", "Starts at"];
+    let head = [&first[..], &Errors::HEAD[..5]].concat();
+    table("20 Hz, less its steady loudness, in LU", &head, &rows);
+}
+
 /// Rates that this crate refuses.
 #[test]
 #[ignore = "starts ffmpeg"]
