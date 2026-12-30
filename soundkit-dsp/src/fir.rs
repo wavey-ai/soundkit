@@ -4,11 +4,14 @@
 //! the whole row of taps, with zeros where there is no signal. So the first
 //! and the last outputs follow the same written order as all others.
 //!
-//! Frequencies are given in turns per sample: hertz divided by the rate.
+//! Frequencies are given in turns per sample: hertz divided by the rate. Only
+//! [`from_gains`] takes hertz and a rate.
 
 use crate::det::{self, Pair};
+use crate::error::DspError;
+use crate::fft::{Complex, Fft};
 use crate::kernel::dot;
-use crate::window::kaiser;
+use crate::window::{hann_symmetric, kaiser};
 
 /// `sin(pi x) / (pi x)` for `x = 2 * cutoff * m`.
 fn sinc(cutoff: f64, m: f64) -> f64 {
@@ -140,4 +143,81 @@ pub fn gain_at(taps: &[f64], turns_per_sample: f64) -> (f64, f64) {
         sines.push(sine.hi);
     }
     (dot(taps, &cosines), -dot(taps, &sines))
+}
+
+/// The most taps that [`from_gains`] makes.
+const MOST_TAPS: usize = 1 << 24;
+
+/// Taps with a gain that follows a curve, and the same delay for every
+/// frequency.
+///
+/// `points` are frequencies in hertz and gains as factors (1 changes nothing),
+/// from the lowest frequency up. Between two points the gain runs straight,
+/// and outside them it stays at the outer one. Two points at one frequency make
+/// a step, and at that frequency itself the second one counts. With a negative
+/// gain the signal is turned over there.
+///
+/// The curve is read at `M` even steps round the circle, `M` being the first
+/// power of two that is at least `16 * len`. Its inverse transform, centred on
+/// the taps, goes under the window [`hann_symmetric`].
+/// The window rounds the corners of the curve over about `2 * rate / len`
+/// hertz to either side. The taps are symmetric bit for bit about
+/// `(len - 1) / 2`. The window is zero at both ends, so the outer two taps hold
+/// nothing, and two taps are silence.
+pub fn from_gains(points: &[(f64, f64)], len: usize, rate: u32) -> Result<Vec<f64>, DspError> {
+    let refuse = |name, needs| Err(DspError::Setting { name, needs });
+    if len == 0 || len > MOST_TAPS {
+        return refuse("len", "a number of taps from 1 to 2^24");
+    }
+    if rate == 0 {
+        return refuse("rate", "a number of hertz over 0");
+    }
+    if points.is_empty() {
+        return refuse("points", "at least one frequency with its gain");
+    }
+    let sound = points
+        .iter()
+        .all(|&(hz, gain)| hz.is_finite() && hz >= 0.0 && gain.is_finite());
+    if !sound || points.windows(2).any(|pair| pair[1].0 < pair[0].0) {
+        return refuse(
+            "points",
+            "finite numbers, with frequencies from 0 Hz on that never fall",
+        );
+    }
+    let grid = (16 * len).next_power_of_two();
+    let even = len.is_multiple_of(2);
+    let mut next = 0;
+    let bins: Vec<Complex> = (0..grid / 2 + 1)
+        .map(|k| {
+            let hz = k as f64 * f64::from(rate) / grid as f64;
+            while next < points.len() && points[next].0 <= hz {
+                next += 1;
+            }
+            let gain = if next == 0 {
+                points[0].1
+            } else if next == points.len() {
+                points[next - 1].1
+            } else {
+                let ((x0, y0), (x1, y1)) = (points[next - 1], points[next]);
+                y0 + (y1 - y0) * ((hz - x0) / (x1 - x0))
+            };
+            if even {
+                // The middle lies between two taps: half a sample back.
+                let (sine, cosine) = det::sin_cos_turns(k as f64 / (2 * grid) as f64);
+                [gain * cosine, -gain * sine]
+            } else {
+                [gain, 0.0]
+            }
+        })
+        .collect();
+    let answer = Fft::plan(grid).real_inverse(&bins)?;
+    let window = hann_symmetric(len);
+    let mut taps = vec![0.0; len];
+    let middle = len / 2;
+    for n in middle..len {
+        let value = answer[n - middle + usize::from(even)] * window[n];
+        taps[n] = value;
+        taps[len - 1 - n] = value;
+    }
+    Ok(taps)
 }
