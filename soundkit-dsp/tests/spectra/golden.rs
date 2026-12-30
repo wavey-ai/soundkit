@@ -2,6 +2,7 @@
 //! inputs. What came to a module that had a file already has a file of its
 //! own, so that the old files stay as they are.
 
+use super::checks_align::crossed_over;
 use super::checks_fft::made_up;
 use super::subject::{Read, Subject};
 use super::Check;
@@ -238,13 +239,18 @@ fn fir_design(s: &Subject) -> Results {
         .collect()
 }
 
+/// 0 for upright, 1 for turned over, 2 for no answer.
+fn polarity(inverted: Option<bool>) -> f64 {
+    inverted.map_or(2.0, |inverted| f64::from(u8::from(inverted)))
+}
+
 fn reading(found: Option<Read>) -> Vec<f64> {
     let Some(found) = found else {
         return Vec::new();
     };
     let mut row = vec![
         found.lag as f64,
-        f64::from(u8::from(found.inverted)),
+        polarity(found.inverted),
         found.envelope,
         found.phase,
         found.coherence,
@@ -253,7 +259,7 @@ fn reading(found: Option<Read>) -> Vec<f64> {
     for block in found.blocks {
         row.extend([block.first as f64, block.frames as f64]);
         if let Some((lag, inverted, envelope, phase)) = block.peak {
-            row.extend([lag as f64, f64::from(u8::from(inverted)), envelope, phase]);
+            row.extend([lag as f64, polarity(inverted), envelope, phase]);
         }
         row.extend(block.coherence);
     }
@@ -279,5 +285,16 @@ fn align(s: &Subject) -> Results {
         let found = (s.align)(&a, &b, rate, &config).ok();
         (format!("align {rate}"), reading(found))
     })
+    .chain([80.0, 900.0].map(|hz| {
+        // A soft passage between two loud ones, cut out and led through a
+        // crossover: one far under the band and one in the middle of it.
+        let mut a = signal::pink(192, 144_000);
+        for x in &mut a[40_000..110_000] {
+            *x *= 0.001;
+        }
+        let b = crossed_over(&a[45_000..105_000], 2, hz, 48_000.0);
+        let found = (s.align)(&a, &b, 48_000, &config).ok();
+        (format!("align 48000, crossover {hz}"), reading(found))
+    }))
     .collect()
 }

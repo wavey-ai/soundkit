@@ -4,28 +4,69 @@
 //! [`align`] works in three steps.
 //!
 //! 1. **The rough lag.** Both signals are thinned out and band-passed to
-//!    [`rough_band_hz`](AlignConfig::rough_band_hz). The lag of their largest
-//!    product, of either sign, is right to a few frames.
+//!    [`rough_band_hz`](AlignConfig::rough_band_hz). For each lag the products
+//!    are added up and held against the sizes of the two parts that meet
+//!    there, so that a loud passage does not win over a soft one that fits. The
+//!    lag with the largest `r N` is taken, for the correlation `r` of either
+//!    sign and the `N` frames that meet: for signals that are as loud
+//!    everywhere that is the largest sum.
 //! 2. **The lag to the frame.** Near it, the products of the signals at their
 //!    full rate, band-passed to [`fine_band_hz`](AlignConfig::fine_band_hz),
 //!    are read by their **envelope** ([`LagCurve`]). A chain that turns the
 //!    phase moves the peaks of the products themselves, and can make a trough
-//!    the largest; the envelope stays on the delay. The angle under its peak
-//!    tells the polarity.
+//!    the largest; the envelope stays on the delay.
 //! 3. **Block by block.** What the two share is cut into blocks. Each has a lag
 //!    of its own near that of the whole, so a clock that runs slow, a cut and a
-//!    channel that is turned over for a while all show. The coherence of a
-//!    block is read at its own lag.
+//!    channel that is turned over for a while all show. The coherence and the
+//!    polarity of a block are read at its own lag.
 //!
 //! One channel is aligned at a time. For stereo, align the channels, or their
 //! sum, and compare what comes out.
 //!
-//! A slow clock moves the lag along the signal. As long as it moves over the
-//! span of the fine search by less than one period of the upper edge of the
-//! fine band, 12 frames at 48 kHz, the lag of the whole is that of the middle.
-//! Over that the peak goes flat, and its top can lie anywhere along the way.
-//! The blocks still hold, if each lies within
-//! [`block_reach_ms`](AlignConfig::block_reach_ms) of the whole.
+//! # Polarity
+//!
+//! A channel is upside down when *all* of it is turned by a half. The angle at
+//! one place cannot tell that from a filter: a crossover of 24 dB an octave at
+//! 1 kHz turns its input by a half at its corner and leaves it upright
+//! elsewhere. So [`inverted`](Alignment::inverted) is read from the whole band
+//! of [`coherence_band_hz`](AlignConfig::coherence_band_hz), from segments of
+//! some 20 ms, and it is an answer only if the angles lie together: the mean of
+//! their cosines, each weighted by what the two signals share there, has to be
+//! 0.9 or more for upright and -0.9 or less for upside down. Crossovers of 24
+//! and 48 dB an octave came to no more than 0.81 on the wrong side. `None` says
+//! that the chain turns the phase within the band.
+//!
+//! Two things follow. A crossover of 12 dB an octave turns over all that lies
+//! above its corner, so with the corner under the band the answer is `true`: that
+//! is what it did there. And whether one channel of a file is turned over
+//! *against the other* can be told where neither has an answer, when both went
+//! the same way: their [`phase_turns`](Alignment::phase_turns) are half a turn
+//! apart.
+//!
+//! # A clock that runs slow
+//!
+//! It moves the lag along the signal. As long as that is less than one period
+//! of the upper edge of the fine band **within what is read at once**, 12 frames
+//! at 48 kHz, the lag is that of the middle. Over that the peak goes flat, and
+//! its top can lie anywhere along the way. The whole is read over
+//! [`span_ms`](AlignConfig::span_ms), 120 s with the defaults, and that holds up
+//! to 2 parts in a million. A block is read over
+//! [`block_ms`](AlignConfig::block_ms), 15 s with the defaults, and that holds up
+//! to 17 parts in a million.
+//!
+//! Two cheap devices can be apart by 100. **For those set both to 2,000 ms**,
+//! which holds up to 125 parts in a million, and
+//! [`block_reach_ms`](AlignConfig::block_reach_ms) to what the clock can move over
+//! half of the signal. The lag of the whole is then that of the middle, and the
+//! blocks tell how it moves.
+//!
+//! A lag that is wrong for this reason shows by its
+//! [`envelope`](Peak::envelope): in the tests every one that was off by more
+//! than two frames had less than 0.35, where the signals were otherwise alike.
+//! **The rough search reads all that the two share**, whatever is set here. A
+//! clock that is off by 100 parts in a million wears its peak down within a
+//! minute, and on a sound of few steady tones another lag can then win. The
+//! envelopes are low there too. Shorter pieces of the signals help.
 //!
 //! Nothing is judged here. Any two signals with sound in them have a largest
 //! product somewhere, so read [`envelope`](Alignment::envelope) and
@@ -102,11 +143,11 @@ pub struct Peak {
     /// The height, from 0 to about 1: 1 for a copy, whatever its level, its
     /// sign and its phase. Near a peak the envelope can go a little over 1.
     pub envelope: f64,
-    /// How far the second signal is turned ahead of the first, from -0.5 to
-    /// 0.5 turns. Near 0 is the same polarity, near either end the opposite.
+    /// How far the second signal is turned ahead of the first in the middle of
+    /// the band, from -0.5 to 0.5 turns. Near 0 it stands upright there and near
+    /// either end upside down. A filter can do that as well as a channel that
+    /// is turned over.
     pub phase_turns: f64,
-    /// Whether that is nearer to a half turn than to none.
-    pub inverted: bool,
 }
 
 /// One block of what two signals share.
@@ -117,9 +158,13 @@ pub struct BlockLag {
     pub first: usize,
     /// The number of its frames.
     pub frames: usize,
-    /// The lag and the polarity of the block alone. `None` when one of the
-    /// signals is silent there.
+    /// The lag of the block alone. `None` when one of the signals is silent
+    /// there.
     pub peak: Option<Peak>,
+    /// Whether the block of `b` is that of `a` turned over. `None` when it is
+    /// silent or shorter than some 20 ms, or when the angles of the band do not
+    /// lie together; see the head of this module.
+    pub inverted: Option<bool>,
     /// The coherence at the block's own lag. `None` when the block is too
     /// short for two segments, or silent.
     pub coherence: Option<f64>,
@@ -132,8 +177,12 @@ pub struct Alignment {
     /// How many frames `b` comes after `a`: frame `n` of `a` is frame
     /// `n + lag_frames` of `b`.
     pub lag_frames: i64,
-    /// Whether `b` is `a` turned over, by the angle at the peak.
-    pub inverted: bool,
+    /// Whether `b` is `a` turned over, over all blocks together, or over the
+    /// whole where no block is long enough. `None` when the angles of the band
+    /// do not lie together: the chain turns the phase within the band, some
+    /// blocks are turned over and others are not, or the two are not one signal.
+    /// See the head of this module.
+    pub inverted: Option<bool>,
     /// The height of the peak in the band of the fine search, see [`Peak`].
     pub envelope: f64,
     /// The angle at the peak, see [`Peak`].
@@ -166,7 +215,31 @@ impl LagCurve {
     ///
     /// The envelope is bent near both ends of the curve, so make `reach` twice
     /// as long as the part that is to be read.
+    ///
+    /// Refused are a reach of over twice the length of the longer signal, which
+    /// would hold nothing but zeros at its ends, and a sample that is not a
+    /// finite number or is over 2^32.
     pub fn new(
+        a: &[f64],
+        b: &[f64],
+        first: usize,
+        frames: usize,
+        guess: i64,
+        reach: usize,
+    ) -> Result<Self, DspError> {
+        if reach / 2 > Ord::max(a.len(), b.len()) {
+            return Err(DspError::Setting {
+                name: "reach",
+                needs: "at most twice as many frames as the longer signal has",
+            });
+        }
+        check_samples(0, a)?;
+        check_samples(1, b)?;
+        Ok(Self::of_checked(a, b, first, frames, guess, reach))
+    }
+
+    /// The same for signals and a reach that have been looked at.
+    fn of_checked(
         a: &[f64],
         b: &[f64],
         first: usize,
@@ -237,7 +310,6 @@ impl LagCurve {
             lag_frames: self.lowest.saturating_add(place as i64),
             envelope: top.sqrt(),
             phase_turns: det::atan2(value[1], value[0]) / TAU,
-            inverted: value[0] < 0.0,
         })
     }
 }
@@ -288,6 +360,13 @@ const LARGEST_SAMPLE: f64 = 4_294_967_296.0;
 const LARGEST_STEP: usize = 64;
 /// How far down the thinning puts what would fold back, in dB.
 const THINNING_DB: f64 = 100.0;
+/// The energy that the parts of the rough search have at least, as a share of
+/// the largest one: 120 dB under it. In a pause there is nothing but what the
+/// filters leave behind and the rounding of the transform.
+const LEAST_SHARE: f64 = 1e-12;
+/// The mean cosine from which on a signal counts as upright, and with the other
+/// sign as turned over.
+const TOGETHER: f64 = 0.9;
 
 /// A time as whole frames, halves up.
 fn frames_of(ms: u32, rate: u32) -> usize {
@@ -328,6 +407,34 @@ fn thinned(signal: &[f64], step: usize, top_hz: f64, rate: f64) -> Vec<f64> {
     kept
 }
 
+/// The energies of the two parts that meet when `moved` is read from 0 to `most`
+/// frames further on than `still`: first those of `still`, then those of
+/// `moved`.
+fn meeting(still: &[f64], moved: &[f64], most: usize) -> [Vec<f64>; 2] {
+    let mut sum = 0.0;
+    let mut up_to = Vec::with_capacity(still.len() + 1);
+    up_to.push(0.0);
+    for x in still {
+        sum += x * x;
+        up_to.push(sum);
+    }
+    let of_still = (0..most + 1)
+        .map(|shift| up_to[Ord::min(still.len(), moved.len().saturating_sub(shift))])
+        .collect();
+    let mut followed = moved[..Ord::min(moved.len(), still.len() + most)].to_vec();
+    followed.resize(still.len() + most, 0.0);
+    [of_still, energies(&followed, still.len(), most + 1)]
+}
+
+/// The largest value, 0 if there is none.
+fn largest(values: &[Vec<f64>; 2]) -> f64 {
+    let mut top = 0.0;
+    for value in values.iter().flatten() {
+        top = det::larger(top, *value);
+    }
+    top
+}
+
 /// The rough lag, and the step it was looked for in.
 fn rough_lag(
     a: &[f64],
@@ -347,13 +454,25 @@ fn rough_lag(
     let (a, b) = (ready(a)?, ready(b)?);
     let ring = cross_products(&a, &b);
     let reach = frames_of(config.reach_ms, rate) / step;
-    let up = Ord::min(reach, b.len() - 1) as i64;
-    let down = Ord::min(reach, a.len() - 1) as i64;
+    let up = Ord::min(reach, b.len() - 1);
+    let down = Ord::min(reach, a.len() - 1);
+    let [a_first, b_later] = meeting(&a, &b, up);
+    let [b_first, a_later] = meeting(&b, &a, down);
+    let (of_a, of_b) = ([a_first, a_later], [b_later, b_first]);
+    let (least_a, least_b) = (LEAST_SHARE * largest(&of_a), LEAST_SHARE * largest(&of_b));
     let mut best = 0;
     let mut top = 0.0;
-    for lag in (0..up + 1).chain(-down..0) {
+    for lag in (0..up as i64 + 1).chain(-(down as i64)..0) {
         let shift = lag.unsigned_abs() as usize;
-        let value = ring[if lag < 0 { ring.len() - shift } else { shift }].abs();
+        let (side, place, frames) = if lag < 0 {
+            (1, ring.len() - shift, Ord::min(b.len(), a.len() - shift))
+        } else {
+            (0, shift, Ord::min(a.len(), b.len() - shift))
+        };
+        let size = det::larger(of_a[side][shift], least_a).sqrt()
+            * det::larger(of_b[side][shift], least_b).sqrt();
+        let correlation = if size > 0.0 { ring[place] / size } else { 0.0 };
+        let value = correlation.abs() * frames as f64;
         if value > top {
             top = value;
             best = lag;
@@ -412,6 +531,12 @@ fn mean_coherence(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Opti
     }
 }
 
+/// What the sums of [`spectral::upright`] say.
+fn polarity([along, sizes]: [f64; 2]) -> Option<bool> {
+    let mean = if sizes > 0.0 { along / sizes } else { 0.0 };
+    (mean.abs() >= TOGETHER).then_some(mean < 0.0)
+}
+
 /// Finds how many frames `b` comes after `a`, whether it is turned over, and
 /// how much of the two is one signal. The method is described at the head of
 /// this module.
@@ -461,7 +586,7 @@ pub fn align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Result<Al
     let keep = frames_of(config.fine_reach_ms, rate).saturating_add(2 * step);
     let keep = Ord::min(keep, longest);
     let middle = from + (frames - span) / 2;
-    let whole = LagCurve::new(&fine_a, &fine_b, middle, span, rough, 2 * keep)
+    let whole = LagCurve::of_checked(&fine_a, &fine_b, middle, span, rough, 2 * keep)
         .peak(keep)
         .ok_or(DspError::NothingToAlign)?;
     let lag = whole.lag_frames;
@@ -472,6 +597,12 @@ pub fn align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Result<Al
     let block = Ord::max(frames_of(config.block_ms, rate), 1);
     let near = Ord::clamp(frames_of(config.block_reach_ms, rate), 1, longest);
     let silent = |stretch: &[f64]| stretch.iter().all(|&x| x == 0.0);
+    // Some 20 ms: long enough for the band, and too short for an echo.
+    let short = (rate as usize / 50).next_power_of_two();
+    let angles = |a: &[f64], b: &[f64]| {
+        spectral::upright(a, b, short, f64::from(rate), config.coherence_band_hz)
+    };
+    let mut together = [0.0; 2];
     let mut blocks = Vec::new();
     let mut first = from_a;
     // A last block of over a half; and one block, however short, if all that
@@ -479,23 +610,33 @@ pub fn align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Result<Al
     while blocks.is_empty() || first.saturating_add(block / 2) < end {
         let count = Ord::min(block, end - first);
         let stretch = &a[first..first + count];
-        let at_lag = |lag: i64| {
-            let place = usize::try_from(first as i64 + lag).ok()?;
-            b.get(place..place + count)
-        };
         let place = first - from_a + from_b;
-        let of_whole = &b[place..place + count];
-        let peak = if silent(stretch) || silent(of_whole) {
+        let peak = if silent(stretch) || silent(&b[place..place + count]) {
             None
         } else {
-            LagCurve::new(&fine_a, &fine_b, first, count, lag, 2 * near).peak(near)
+            LagCurve::of_checked(&fine_a, &fine_b, first, count, lag, 2 * near).peak(near)
         };
-        let own = peak.and_then(|peak| at_lag(peak.lag_frames));
+        // At its own lag the block can reach over an end of `b`; what meets is
+        // read.
+        let start = first as i64 + peak.map_or(lag, |peak| peak.lag_frames);
+        let from = Ord::min(usize::try_from(-start).unwrap_or(0), count);
+        let place = Ord::min(usize::try_from(start).unwrap_or(0), b.len());
+        let met = Ord::min(count - from, b.len() - place);
+        let (stretch, own) = (&stretch[from..from + met], &b[place..place + met]);
+        let of_block = if peak.is_some() {
+            angles(stretch, own)
+        } else {
+            [0.0; 2]
+        };
+        for (sum, own) in together.iter_mut().zip(of_block) {
+            *sum += own;
+        }
         blocks.push(BlockLag {
             first,
             frames: count,
             peak,
-            coherence: mean_coherence(stretch, own.unwrap_or(of_whole), rate, config),
+            inverted: polarity(of_block),
+            coherence: mean_coherence(stretch, own, rate, config),
         });
         first = first.saturating_add(block);
     }
@@ -505,15 +646,18 @@ pub fn align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Result<Al
         sum += figure;
         seen += 1.0;
     }
+    let (all_a, all_b) = (&a[from_a..end], &b[from_b..from_b + frames]);
     let coherence = if seen > 0.0 {
         sum / seen
     } else {
-        let of_b = &b[from_b..from_b + frames];
-        mean_coherence(&a[from_a..end], of_b, rate, config).unwrap_or(f64::NAN)
+        mean_coherence(all_a, all_b, rate, config).unwrap_or(f64::NAN)
     };
+    if together[1] == 0.0 {
+        together = angles(all_a, all_b);
+    }
     Ok(Alignment {
         lag_frames: lag,
-        inverted: whole.inverted,
+        inverted: polarity(together),
         envelope: whole.envelope,
         phase_turns: whole.phase_turns,
         coherence,

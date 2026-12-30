@@ -23,13 +23,20 @@ pub enum Wrong {
     RoughSearchOfThePositiveSide,
     ReachForgotten,
     SpanFromTheStart,
+    RoughLagOfTheLargestProduct,
+    RoughLagOfTheBestFit,
+    RoughSearchInTheSilence,
     PolarityNeverTold,
+    PolarityOfTheAngle,
+    PolarityOfMostBins,
+    PolarityFromTwoThirds,
     PolarityOfTheFileInEveryBlock,
     PhaseTheOtherWay,
     OneLagForAllBlocks,
     BlocksPlacedInTheSecond,
     LastBlockLeftOut,
     CoherenceAtTheLagOfTheFile,
+    BlockAtTheEndAtTheLagOfTheFile,
     CoherenceOfTheFirstBlock,
     CoherenceOfAllFrequencies,
     EnergyOfTheWholeSignal,
@@ -113,8 +120,56 @@ pub fn products(
         .collect()
 }
 
+/// The cosines of the angles between two signals over the band of the
+/// coherence, each times what the two share there, and what they share: added
+/// up. Segments of some 20 ms.
+fn cosines(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig, wrong: Wrong) -> (f64, f64) {
+    let mut segment = 1;
+    while segment < rate as usize / 50 {
+        segment *= 2;
+    }
+    let hop = (segment / 2).max(1);
+    let cross = spectral::cross(a, b, segment, hop);
+    let (of_a, of_b) = (
+        spectral::welch(a, segment, hop),
+        spectral::welch(b, segment, hop),
+    );
+    let (mut sum, mut all) = (0.0, 0.0);
+    for (k, [re, im]) in cross.iter().enumerate() {
+        let hz = k as f64 * f64::from(rate) / segment as f64;
+        let size = (of_a[k] * of_b[k]).sqrt();
+        if hz < config.coherence_band_hz.0 || hz >= config.coherence_band_hz.1 || size == 0.0 {
+            continue;
+        }
+        let shared = re.hypot(*im) / size;
+        let cosine = im.atan2(*re).cos();
+        if wrong == Wrong::PolarityOfMostBins {
+            sum += cosine.signum();
+            all += 1.0;
+        } else {
+            sum += shared * cosine;
+            all += shared;
+        }
+    }
+    (sum, all)
+}
+
+fn polarity((sum, all): (f64, f64), wrong: Wrong) -> Option<bool> {
+    let least = match wrong {
+        Wrong::PolarityOfMostBins => 0.0,
+        Wrong::PolarityFromTwoThirds => 2.0 / 3.0,
+        _ => 0.9,
+    };
+    match sum / all {
+        _ if wrong == Wrong::PolarityNeverTold => Some(false),
+        mean if mean >= least => Some(false),
+        mean if mean <= -least => Some(true),
+        _ => None,
+    }
+}
+
 /// The lag, whether it is turned over, the envelope and the phase.
-type Peak = (i64, bool, f64, f64);
+type Peak = (i64, Option<bool>, f64, f64);
 
 fn peak(values: &[f64], guess: i64, keep: usize, wrong: Wrong) -> Option<Peak> {
     if values.iter().all(|&x| x == 0.0) {
@@ -137,7 +192,7 @@ fn peak(values: &[f64], guess: i64, keep: usize, wrong: Wrong) -> Option<Peak> {
     let phase = im.atan2(re) / TAU;
     Some((
         guess + best as i64 - middle as i64,
-        re < 0.0 && wrong != Wrong::PolarityNeverTold,
+        Some(re < 0.0),
         re.hypot(im),
         if wrong == Wrong::PhaseTheOtherWay {
             -phase
@@ -185,13 +240,41 @@ fn rough_lag(
     } else {
         reach.min(thin_a.len() as i64 - 1)
     };
+    // The energy of each signal before each frame.
+    let before = |signal: &[f64]| -> Vec<f64> {
+        let mut sum = 0.0;
+        let sums = signal.iter().map(|x| {
+            sum += x * x;
+            sum
+        });
+        std::iter::once(0.0).chain(sums).collect()
+    };
+    let (sums_a, sums_b) = (before(&thin_a), before(&thin_b));
+    let meet = |lag: i64| {
+        let (from_a, from_b, frames) = common(thin_a.len(), thin_b.len(), lag);
+        let of_a = sums_a[from_a + frames] - sums_a[from_a];
+        let of_b = sums_b[from_b + frames] - sums_b[from_b];
+        (frames as f64, of_a, of_b)
+    };
+    // No part counts as softer than 120 dB under the loudest one.
+    let (mut least_a, mut least_b) = (0.0f64, 0.0f64);
+    if wrong != Wrong::RoughSearchInTheSilence {
+        for lag in -down..=up {
+            let (_, of_a, of_b) = meet(lag);
+            least_a = least_a.max(1e-12 * of_a);
+            least_b = least_b.max(1e-12 * of_b);
+        }
+    }
     let (mut best, mut top) = (0, 0.0);
     for lag in (0..=up).chain(-down..0) {
         let value = all[lag.rem_euclid(all.len() as i64) as usize];
-        let size = if wrong == Wrong::RoughSearchOfThePositiveSide {
-            value
-        } else {
-            value.abs()
+        let (frames, of_a, of_b) = meet(lag);
+        let fit = value.abs() / (of_a.max(least_a) * of_b.max(least_b)).max(1e-300).sqrt();
+        let size = match wrong {
+            Wrong::RoughSearchOfThePositiveSide if value < 0.0 => 0.0,
+            Wrong::RoughLagOfTheLargestProduct => value.abs(),
+            Wrong::RoughLagOfTheBestFit => fit,
+            _ => fit * frames,
         };
         if size > top {
             (best, top) = (lag, size);
@@ -227,8 +310,9 @@ pub fn align(
     };
     let keep = frames_of(config.fine_reach_ms, rate) + 2 * step;
     let values = products(&fine_a, &fine_b, first, span, rough, 2 * keep, wrong);
-    let nothing = (0, false, 0.0, 0.0);
-    let (mut lag, inverted, envelope, phase) = peak(&values, rough, keep, wrong).unwrap_or(nothing);
+    let nothing = (0, None, 0.0, 0.0);
+    let (mut lag, of_the_angle, envelope, phase) =
+        peak(&values, rough, keep, wrong).unwrap_or(nothing);
     if wrong == Wrong::RoughLagIsTheAnswer {
         lag = rough;
     }
@@ -248,6 +332,7 @@ pub fn align(
         starts.pop();
     }
     let mut blocks = Vec::new();
+    let mut together = (0.0, 0.0);
     for start in starts {
         let count = block.min(from + frames - start);
         let piece = &a[start..start + count];
@@ -269,15 +354,30 @@ pub fn align(
             if wrong == Wrong::OneLagForAllBlocks {
                 found.0 = lag;
             }
-            if wrong == Wrong::PolarityOfTheFileInEveryBlock {
-                found.1 = inverted;
-            }
         }
         let own = match found {
             Some(found) if wrong != Wrong::CoherenceAtTheLagOfTheFile => found.0,
             _ => lag,
         };
         let other = at_lag(own).unwrap_or(of_file);
+        // At its own lag the block can begin before `b` or go on after it.
+        let starts = (start as i64 + own).max(0);
+        let ends = (start as i64 + own + count as i64).min(b.len() as i64);
+        let (piece, other) = if wrong == Wrong::BlockAtTheEndAtTheLagOfTheFile {
+            (piece, other)
+        } else {
+            (
+                &a[(starts - own) as usize..(ends - own) as usize],
+                &b[starts as usize..ends as usize],
+            )
+        };
+        if let Some(found) = &mut found {
+            let own = cosines(piece, other, rate, config, wrong);
+            together = (together.0 + own.0, together.1 + own.1);
+            if wrong != Wrong::PolarityOfTheAngle {
+                found.1 = polarity(own, wrong);
+            }
+        }
         let segment = config.coherence_segment;
         let (low, high) = if wrong == Wrong::CoherenceOfAllFrequencies {
             (0.0, full)
@@ -304,6 +404,20 @@ pub fn align(
     }
     if wrong == Wrong::CommonSpanOfTheShorter {
         frames = a.len().min(b.len());
+    }
+    let inverted = if wrong == Wrong::PolarityOfTheAngle {
+        of_the_angle
+    } else {
+        if together.1 == 0.0 {
+            let (of_a, of_b) = (&a[from..from + frames], &b[from_b..from_b + frames]);
+            together = cosines(of_a, of_b, rate, config, wrong);
+        }
+        polarity(together, wrong)
+    };
+    if wrong == Wrong::PolarityOfTheFileInEveryBlock {
+        for block in &mut blocks {
+            block.peak = block.peak.map(|(lag, _, e, p)| (lag, inverted, e, p));
+        }
     }
     if wrong == Wrong::LagTheOtherWay {
         lag = -lag;

@@ -7,12 +7,15 @@ use super::{apart_real, larger, Check};
 use crate::common::checks::spread;
 use crate::hold;
 use soundkit_dsp::align::AlignConfig;
+use soundkit_dsp::iir::{butterworth, Band};
 use soundkit_dsp::{correlate, signal};
 use std::f64::consts::TAU;
 
 pub const CHECKS: &[Check] = &[
     ("align_finds_a_planted_delay", planted_delays),
+    ("align_finds_a_quiet_excerpt", quiet_excerpts),
     ("align_tells_an_inverted_channel", inverted_channel),
+    ("align_is_not_fooled_by_a_crossover", crossovers),
     ("align_stays_on_the_delay_of_a_turned_copy", turned_copies),
     ("align_follows_a_slow_clock", slow_clock),
     ("align_reads_each_block_on_its_own", blocks_apart),
@@ -75,7 +78,11 @@ fn planted_delays(s: &Subject) -> Result<String, String> {
             "{lag} frames planted, {} found",
             found.lag
         );
-        hold!(!found.inverted, "{lag} frames: read as inverted");
+        hold!(
+            found.inverted == Some(false),
+            "{lag} frames: inverted is {:?}",
+            found.inverted
+        );
         let shared = (a.len() - (-lag).max(0) as usize).min(b.len() - lag.max(0) as usize);
         hold!(
             found.frames == shared,
@@ -145,6 +152,50 @@ fn planted_delays(s: &Subject) -> Result<String, String> {
     ))
 }
 
+/// An excerpt that is far softer than the rest of the long signal. Where the
+/// long one is loud any product is larger than the one that is looked for.
+fn quiet_excerpts(s: &Subject) -> Result<String, String> {
+    let mut config = short_blocks();
+    config.coherence_segment = 1024;
+    let (from, to) = (100_000usize, 170_000usize);
+    let mut lowest = 1.0f64;
+    for down in [20.0, 40.0, 60.0, 90.0] {
+        let gain = 10f64.powf(-down / 20.0);
+        let mut a = signal::pink(44, 200_000);
+        for x in &mut a[from..to] {
+            *x *= gain;
+        }
+        // Before the soft part comes a pause without any sound, longer than
+        // the excerpt.
+        a[from - 60_000..from].fill(0.0);
+        let first = from + 10_000;
+        // The excerpt has been turned up again, and has a little noise.
+        let b: Vec<f64> = a[first..first + 40_000]
+            .iter()
+            .zip(signal::white(45, 40_000))
+            .map(|(x, e)| x / gain + 0.02 * e)
+            .collect();
+        for (one, two, lag) in [(&a, &b, -(first as i64)), (&b, &a, first as i64)] {
+            let found = read(s, one, two, RATE, &config)?;
+            hold!(
+                found.lag == lag && found.frames == 40_000,
+                "{down} dB softer: {} frames and not {lag}",
+                found.lag
+            );
+            hold!(
+                found.inverted == Some(false) && found.coherence > 0.9,
+                "{down} dB softer: inverted {:?}, coherence {}",
+                found.inverted,
+                found.coherence
+            );
+            lowest = lowest.min(found.envelope);
+        }
+    }
+    Ok(format!(
+        "20 to 90 dB under the rest, envelopes from {lowest:.3}"
+    ))
+}
+
 /// One channel of two turned over: each channel is aligned on its own, and the
 /// lag is the same.
 fn inverted_channel(s: &Subject) -> Result<String, String> {
@@ -159,7 +210,12 @@ fn inverted_channel(s: &Subject) -> Result<String, String> {
         one.lag,
         two.lag
     );
-    hold!(!one.inverted && two.inverted, "the wrong one is inverted");
+    hold!(
+        one.inverted == Some(false) && two.inverted == Some(true),
+        "the wrong one is inverted: {:?}, {:?}",
+        one.inverted,
+        two.inverted
+    );
     hold!(
         two.phase.abs() > 0.498 && two.envelope > 0.999 && two.coherence > 0.999,
         "turned by {}, envelope {}, coherence {}",
@@ -171,7 +227,7 @@ fn inverted_channel(s: &Subject) -> Result<String, String> {
         found
             .blocks
             .iter()
-            .all(|b| b.peak.is_some_and(|p| p.1 == turned))
+            .all(|b| b.peak.is_some_and(|p| p.1 == Some(turned)))
     };
     hold!(every(&one, false) && every(&two, true), "a block differs");
     // An echo behind it, weaker and the right way up. The copy is still the
@@ -182,16 +238,76 @@ fn inverted_channel(s: &Subject) -> Result<String, String> {
     }
     let three = read(s, &right, &with_echo, RATE, &config)?;
     hold!(
-        three.lag == 345 && three.inverted,
-        "with an echo: {} frames, inverted {}",
+        three.lag == 345 && three.inverted == Some(true),
+        "with an echo: {} frames, inverted {:?}",
         three.lag,
         three.inverted
     );
     Ok("the same lag, only the turned one says so, and an echo does not hide it".to_owned())
 }
 
+/// A signal through a crossover of Linkwitz and Riley whose two parts are added
+/// up again: every size stays and the phase turns once around, by a half at
+/// the corner. `order` is that of its Butterworth filters.
+pub fn crossed_over(signal: &[f64], order: usize, hz: f64, rate: f64) -> Vec<f64> {
+    let part = |band: Band| {
+        let mut part = signal.to_vec();
+        for _ in 0..2 {
+            butterworth(order, band, rate)
+                .expect("a corner in the range")
+                .process(&mut part);
+        }
+        part
+    };
+    let (low, high) = (part(Band::LowPass { hz }), part(Band::HighPass { hz }));
+    low.iter().zip(high).map(|(x, y)| x + y).collect()
+}
+
+/// Between the two filters of 24 dB an octave a signal keeps its polarity far
+/// from the corner and is upside down at it. The angle at one place cannot tell
+/// that from a channel that is turned over: the answer is right, or there is
+/// none.
+fn crossovers(s: &Subject) -> Result<String, String> {
+    let a = signal::pink(46, 96_000);
+    let mut config = AlignConfig::default();
+    config.block_ms = 1_000;
+    let (mut told, mut open) = (0, 0);
+    for hz in [80.0, 300.0, 600.0, 800.0, 1000.0, 1300.0, 2000.0, 9000.0] {
+        let passed = crossed_over(&a, 2, hz, 48_000.0);
+        let upright = read(s, &a, &late(&passed, 500, 1.0), 48_000, &config)?;
+        let turned = read(s, &a, &late(&passed, 500, -1.0), 48_000, &config)?;
+        for (found, inverted) in [(&upright, false), (&turned, true)] {
+            let own = found.blocks.iter().map(|b| b.peak.and_then(|p| p.1));
+            for said in own.chain([found.inverted]) {
+                match said {
+                    None => open += 1,
+                    Some(said) if said == inverted => told += 1,
+                    Some(said) => {
+                        return Err(format!("a corner at {hz} Hz: inverted is {said}"));
+                    }
+                }
+            }
+            let near = hz > 100.0 && hz < 9000.0;
+            hold!(
+                near || found.inverted == Some(inverted),
+                "a corner at {hz} Hz, far from the band: {:?}",
+                found.inverted
+            );
+        }
+        // Of two channels that went the same way one that is turned over still
+        // shows, by the half turn between them.
+        let apart = (upright.phase - turned.phase).abs();
+        hold!(
+            upright.lag == turned.lag && (apart - 0.5).abs() < 1e-9,
+            "a corner at {hz} Hz: {apart} turns between the channels"
+        );
+    }
+    Ok(format!("{told} answers are right, {open} stay open"))
+}
+
 /// Every frequency turned by the same angle and none delayed: the wave of the
-/// correlation moves, its envelope stays.
+/// correlation moves, its envelope stays. Neither upright nor turned over is
+/// right here, but for the last one.
 fn turned_copies(s: &Subject) -> Result<String, String> {
     let a = signal::pink(34, 96_000);
     let turned = correlate::analytic(&a);
@@ -199,13 +315,15 @@ fn turned_copies(s: &Subject) -> Result<String, String> {
     config.block_ms = 1_000;
     let mut worst = 0.0;
     for (turn, inverted) in [
-        (0.125, Some(false)),
-        (0.23, Some(false)),
+        (0.05, Some(false)),
+        (0.125, None),
+        (0.23, None),
         (0.25, None),
-        (0.27, Some(true)),
-        (-0.2, Some(false)),
-        (0.35, Some(true)),
-        (-0.4, Some(true)),
+        (0.27, None),
+        (-0.2, None),
+        (0.35, None),
+        (-0.4, None),
+        (-0.46, Some(true)),
     ] {
         let (sine, cosine) = (TAU * turn).sin_cos();
         // The real part of (x + i h) e^(i angle).
@@ -219,16 +337,14 @@ fn turned_copies(s: &Subject) -> Result<String, String> {
         let error = (found.phase - turn).abs();
         hold!(error < 0.005, "turned by {turn}: read as {}", found.phase);
         worst = larger(worst, error);
-        if let Some(inverted) = inverted {
-            hold!(
-                found.inverted == inverted,
-                "turned by {turn}: inverted is {}",
-                found.inverted
-            );
-        }
+        hold!(
+            found.inverted == inverted,
+            "turned by {turn}: inverted is {:?}",
+            found.inverted
+        );
     }
     Ok(format!(
-        "seven turns: the lag stays, the turn is read within {worst:.4}"
+        "nine turns: the lag stays, the turn is read within {worst:.4}"
     ))
 }
 
@@ -333,18 +449,23 @@ fn blocks_apart(s: &Subject) -> Result<String, String> {
     config.coherence_segment = 64;
     let found = read(s, &a, &b, RATE, &config)?;
     let right = [
-        Some((600, false)),
-        Some((600, true)),
+        Some((600, Some(false))),
+        Some((600, Some(true))),
         None,
-        Some((610, false)),
-        Some((610, false)),
+        Some((610, Some(false))),
+        Some((610, Some(false))),
     ];
-    let got: Vec<Option<(i64, bool)>> = found
+    let got: Vec<Option<(i64, Option<bool>)>> = found
         .blocks
         .iter()
         .map(|b| b.peak.map(|p| (p.0, p.1)))
         .collect();
     hold!(got == right, "the blocks read {got:?}");
+    hold!(
+        found.inverted.is_none(),
+        "one block of four is turned over, and the whole says {:?}",
+        found.inverted
+    );
     for (n, block) in found.blocks.iter().enumerate() {
         if n == 2 {
             hold!(block.coherence.is_none(), "silence has a coherence");
@@ -402,6 +523,25 @@ fn middle_of_a_long_one(s: &Subject) -> Result<String, String> {
     hold!(found.lag == 49, "{} frames and not 49", found.lag);
     let own = [Some(40), Some(40), Some(49), Some(40), Some(40)];
     hold!(lags(&found) == own, "the blocks read {:?}", lags(&found));
+    // Nine frames earlier in the middle, and either way round. At its own lag
+    // the last block goes on over the end of one signal, or the first one
+    // begins before its start: it is read there all the same, as far as it
+    // goes.
+    b[42_000..78_000].copy_from_slice(&a[42_000 - 31..78_000 - 31]);
+    config.coherence_segment = 64;
+    for (one, two, sign) in [(&a, &b, 1i64), (&b, &a, -1)] {
+        let found = read(s, one, two, RATE, &config)?;
+        hold!(found.lag == 31 * sign, "{} frames and not 31", found.lag);
+        for n in [0, 4] {
+            let block = &found.blocks[n];
+            let peak = block.peak.ok_or("a block without a lag")?;
+            let coherence = block.coherence.ok_or("a block without a coherence")?;
+            hold!(
+                peak.0 == 40 * sign && peak.1 == Some(false) && coherence > 0.98,
+                "block {n}: {peak:?}, coherence {coherence}"
+            );
+        }
+    }
     Ok("49 frames, where all but the middle has 40".to_owned())
 }
 
@@ -481,7 +621,7 @@ fn strangers(s: &Subject) -> Result<String, String> {
 fn same_reading(what: &str, a: &Read, b: &Read) -> Result<f64, String> {
     hold!(
         a.lag == b.lag && a.inverted == b.inverted && a.frames == b.frames,
-        "{what}: {} frames, inverted {}, {} shared; the plain form {}, {}, {}",
+        "{what}: {} frames, inverted {:?}, {} shared; the plain form {}, {:?}, {}",
         a.lag,
         a.inverted,
         a.frames,

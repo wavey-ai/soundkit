@@ -186,6 +186,36 @@ impl Averages {
     }
 }
 
+/// How the angles of a band of the cross spectrum lie, each bin over the powers
+/// of the two signals: the sum of the real parts and the sum of the sizes. The
+/// first over the second is 1 when every angle is 0 and -1 when every one is a
+/// half turn. A bin counts by how much of the two is one signal there; one in
+/// which a signal has nothing does not count. Both are 0 when no segment fits.
+///
+/// The bins are those that [`mean_of_band`] takes.
+pub(crate) fn upright(
+    a: &[f64],
+    b: &[f64],
+    segment: usize,
+    rate: f64,
+    (low_hz, high_hz): (f64, f64),
+) -> [f64; 2] {
+    let (mut along, mut sizes) = (0.0, 0.0);
+    let Some(found) = averages(a, b, segment, Ord::max(segment / 2, 1)) else {
+        return [0.0; 2];
+    };
+    for (k, [re, im]) in found.cross.into_iter().enumerate() {
+        let hz = k as f64 * rate / segment as f64;
+        let (a, b) = (found.power_a[k].sqrt(), found.power_b[k].sqrt());
+        if hz >= low_hz && hz < high_hz && a > 0.0 && b > 0.0 {
+            let bin = [re / a / b, im / a / b];
+            along += bin[0];
+            sizes += power(bin).sqrt();
+        }
+    }
+    [along, sizes]
+}
+
 /// How much of two signals is one and the same, bin by bin: 1 where one is
 /// the other through a fixed filter, near 0 where they share nothing. This is
 /// the magnitude-squared coherence, from segments that overlap by a half.

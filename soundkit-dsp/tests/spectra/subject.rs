@@ -1,7 +1,7 @@
 //! What the suite is run on: the functions as values, so that a wrong version
 //! can stand in the place of any of them.
 
-use soundkit_dsp::align::{align, AlignConfig, LagCurve, Peak};
+use soundkit_dsp::align::{align, AlignConfig, BlockLag, LagCurve};
 use soundkit_dsp::fft::{Complex, Dft, Fft};
 use soundkit_dsp::iir::{self, Band, Biquad, Sections, Shelf};
 use soundkit_dsp::{correlate, fir, spectral, stats, window, DspError};
@@ -10,7 +10,7 @@ use soundkit_dsp::{correlate, fir, spectral, stats, window, DspError};
 #[derive(Clone, Debug)]
 pub struct Read {
     pub lag: i64,
-    pub inverted: bool,
+    pub inverted: Option<bool>,
     pub envelope: f64,
     pub phase: f64,
     pub coherence: f64,
@@ -23,7 +23,7 @@ pub struct Read {
 pub struct BlockRead {
     pub first: usize,
     pub frames: usize,
-    pub peak: Option<(i64, bool, f64, f64)>,
+    pub peak: Option<(i64, Option<bool>, f64, f64)>,
     pub coherence: Option<f64>,
 }
 
@@ -73,13 +73,14 @@ pub struct Subject {
     pub sources: Vec<(&'static str, String)>,
 }
 
-fn block_peak(peak: &Peak) -> (i64, bool, f64, f64) {
-    (
+fn block_peak(block: &BlockLag) -> Option<(i64, Option<bool>, f64, f64)> {
+    let peak = block.peak?;
+    Some((
         peak.lag_frames,
-        peak.inverted,
+        block.inverted,
         peak.envelope,
         peak.phase_turns,
-    )
+    ))
 }
 
 fn real_align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Aligned {
@@ -97,7 +98,7 @@ fn real_align(a: &[f64], b: &[f64], rate: u32, config: &AlignConfig) -> Aligned 
             .map(|block| BlockRead {
                 first: block.first,
                 frames: block.frames,
-                peak: block.peak.as_ref().map(block_peak),
+                peak: block_peak(block),
                 coherence: block.coherence,
             })
             .collect(),
@@ -171,7 +172,7 @@ impl Subject {
             from_gains: fir::from_gains,
             align: real_align,
             lag_curve: |a, b, first, frames, guess, reach| {
-                let curve = LagCurve::new(a, b, first, frames, guess, reach);
+                let curve = LagCurve::new(a, b, first, frames, guess, reach).expect("it fits");
                 (0..=2 * reach as i64)
                     .map(|k| curve.at(guess - reach as i64 + k).expect("inside"))
                     .collect()

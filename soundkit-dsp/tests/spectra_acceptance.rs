@@ -250,12 +250,115 @@ fn align_takes_settings_of_any_size() {
     let found = align(&a[..13_000], &a[..13_000], 44_100, &config).expect("one signal with itself");
     assert_eq!(found.blocks[1].first, 221);
     for (first, guess) in [(0, i64::MAX), (0, i64::MIN), (usize::MAX, 0), (40_000, 7)] {
-        let curve = LagCurve::new(&a, &a, first, 100, guess, 3);
+        let curve = LagCurve::new(&a, &a, first, 100, guess, 3).expect("a short reach");
         assert!(curve.peak(3).is_none(), "from {first} round {guess}");
     }
-    let curve = LagCurve::new(&a, &a, 100, 5000, 0, 10);
+    let curve = LagCurve::new(&a, &a, 100, 5000, 0, 10).expect("a short reach");
     assert!(curve.at(-11).is_none() && curve.at(11).is_none());
     assert_eq!(curve.peak(usize::MAX).map(|peak| peak.lag_frames), Some(0));
+}
+
+/// How far a slow clock can go: 12 frames within what is read at once. With the
+/// settings of the method that is 17 parts in a million for a block. For 100
+/// the documentation names other settings.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "40 s at 48 kHz take long without optimisation"
+)]
+fn a_slow_clock_is_followed_as_far_as_it_says() {
+    let frames = 40 * 48_000;
+    // Many waves: a few steady ones are alike at many lags, and the rough search
+    // over 40 s finds another one when the clock has worn the right one down.
+    let waves = Waves::new(8, 1200, 100.0 / 48_000.0, 5_000.0 / 48_000.0);
+    let a = waves.at(0.0, 1.0, frames);
+    for (parts_in_a_million, follows) in [(17.0, true), (40.0, false), (100.0, false)] {
+        let slow = 1.0 + 1e-6 * parts_in_a_million;
+        let b = waves.at(-1000.0 / slow, 1.0 / slow, frames);
+        let off = |lag: i64, middle: f64| (lag as f64 - 1000.0 - middle * (slow - 1.0)).abs();
+        let mut config = AlignConfig::default();
+        let found = align(&a, &b, 48_000, &config).expect("two long signals");
+        let mut worst = 0.0f64;
+        for block in &found.blocks {
+            let peak = block.peak.expect("a block with sound");
+            let own = off(
+                peak.lag_frames,
+                block.first as f64 + block.frames as f64 / 2.0,
+            );
+            worst = worst.max(own);
+            // A lag that is wrong can be told from its envelope.
+            assert!(own < 2.0 || peak.envelope < 0.35, "{own} off: {peak:?}");
+        }
+        println!("{parts_in_a_million}: blocks of 15 s are off by up to {worst:.1} frames");
+        assert_eq!(worst < 1.0, follows);
+
+        config.span_ms = 2_000;
+        config.block_ms = 2_000;
+        config.block_reach_ms = 5;
+        let found = align(&a, &b, 48_000, &config).expect("two long signals");
+        assert!(off(found.lag_frames, found.frames as f64 / 2.0) < 1.0);
+        assert_eq!(found.inverted, Some(false));
+        assert_eq!(found.blocks.len(), 20);
+        for block in &found.blocks {
+            let peak = block.peak.expect("a block with sound");
+            let own = off(
+                peak.lag_frames,
+                block.first as f64 + block.frames as f64 / 2.0,
+            );
+            assert!(own < 1.0, "a block of 2 s is off by {own}");
+        }
+    }
+}
+
+/// A curve is refused and not built where it would take all memory, or would
+/// read a broken sample as silence.
+#[test]
+fn a_curve_of_lags_refuses_what_it_cannot_read() {
+    let (a, b) = (signal::white(53, 300), signal::white(54, 200));
+    let reach = |reach| LagCurve::new(&a, &b, 0, 300, 0, reach).map(|curve| curve.at(0));
+    assert!(reach(600).is_ok_and(|value| value.is_some()));
+    for far in [602, usize::MAX / 2, usize::MAX] {
+        assert!(
+            matches!(reach(far), Err(DspError::Setting { name: "reach", .. })),
+            "a reach of {far}"
+        );
+    }
+    for broken in [f64::NAN, f64::INFINITY, -1e10] {
+        let mut with = b.clone();
+        with[7] = broken;
+        let found = LagCurve::new(&a, &with, 0, 300, 0, 3).map(|_| ());
+        assert_eq!(
+            found,
+            Err(DspError::Sample {
+                signal: 1,
+                frame: 7
+            })
+        );
+        let found = LagCurve::new(&with, &a, 0, 300, 0, 3).map(|_| ());
+        assert_eq!(
+            found,
+            Err(DspError::Sample {
+                signal: 0,
+                frame: 7
+            })
+        );
+    }
+    assert!(LagCurve::new(&[], &[], 0, 0, 0, 0).is_ok_and(|curve| curve.peak(5).is_none()));
+}
+
+/// The defaults as the documentation states them.
+#[test]
+fn the_settings_of_the_alignment_are_those_that_are_stated() {
+    let config = AlignConfig::default();
+    assert_eq!(
+        (config.reach_ms, config.fine_reach_ms, config.span_ms),
+        (120_000, 4, 120_000)
+    );
+    assert_eq!((config.block_ms, config.block_reach_ms), (15_000, 2));
+    assert_eq!(config.rough_band_hz, (150.0, 1500.0));
+    assert_eq!(config.fine_band_hz, (1000.0, 4000.0));
+    assert_eq!(config.coherence_band_hz, (250.0, 4000.0));
+    assert_eq!(config.coherence_segment, 8192);
 }
 
 /// The messages say what to do, in whole sentences without a debug name.
@@ -311,7 +414,7 @@ fn align_reads_long_signals_with_its_own_settings() {
             let first = (-lag).max(0) as f64;
             let middle = lag_at(first + found.frames as f64 / 2.0);
             assert!((found.lag_frames as f64 - middle).abs() < 1.0);
-            assert_eq!(found.inverted, sign < 0.0);
+            assert_eq!(found.inverted, Some(sign < 0.0));
             // 40 s less the lag, in blocks of 15 s: the third is over half of
             // one.
             assert_eq!(found.blocks.len(), 3);
@@ -325,7 +428,7 @@ fn align_reads_long_signals_with_its_own_settings() {
                     block.coherence.unwrap_or(f64::NAN)
                 );
                 assert!((peak.lag_frames as f64 - right).abs() < 1.0);
-                assert_eq!(peak.inverted, sign < 0.0);
+                assert_eq!(block.inverted, Some(sign < 0.0));
             }
             assert!(found.coherence > 0.95, "{}", found.coherence);
         }
