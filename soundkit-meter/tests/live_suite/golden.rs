@@ -1,11 +1,13 @@
-//! The golden file of the live figures and of the bins.
+//! The golden file of the live figures and of the bins, on signals that are the same bits
+//! on every machine.
 
 use super::checks::jumps;
 use super::subject::{binned, Subject};
 use super::Check;
-use crate::loudness_suite::signals::{interleave, staircase, uneven_staircase};
+use crate::loudness_suite::signals::{interleave, uneven_staircase};
+use soundkit_dsp::det;
 use soundkit_dsp::golden::{compare, line};
-use soundkit_dsp::signal::white;
+use soundkit_dsp::signal::{sine, white};
 use soundkit_meter::LoudnessConfig;
 
 pub const CHECKS: &[Check] = &[("golden_live", |s| {
@@ -47,7 +49,11 @@ fn results(s: &Subject) -> Result<Vec<(String, Vec<f64>)>, String> {
         all.push((format!("{rate} Hz, series"), part.numbers()));
     }
     let config = binned(&LoudnessConfig::mono(8_000));
-    let levels = staircase(8_000, &uneven_staircase());
+    let mut levels = sine(1_000, 1, 8_000, 1.0, 0.0, 2_400_000);
+    for (part, (db, _)) in levels.chunks_mut(24_000).zip(uneven_staircase()) {
+        let size = det::gain_from_db(db);
+        part.iter_mut().for_each(|x| *x *= size);
+    }
     all.push((
         "bins, levels".to_owned(),
         s.read(&config, &levels)?.0.numbers(),

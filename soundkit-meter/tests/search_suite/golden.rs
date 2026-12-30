@@ -4,6 +4,7 @@
 use super::signals::{up_and_down, PROFILES};
 use super::subject::Subject;
 use super::Check;
+use soundkit_dsp::det;
 use soundkit_dsp::golden::{compare, line};
 use soundkit_dsp::signal::{band_noise, ebu_3341, impulses, pink, sine, white};
 use soundkit_meter::Profile;
@@ -60,7 +61,8 @@ fn results(s: &Subject) -> Result<Vec<(String, Vec<f64>)>, String> {
         let rows: Vec<(f64, f64)> = (0..60)
             .map(|i| {
                 let i = f64::from(i);
-                (60.0 + 24.0 * i + 0.125 * (i % 8.0), 0.995f64.powf(60.0 - i))
+                let size = det::pow(0.995, 60.0 - i);
+                (60.0 + 24.0 * i + 0.125 * (i % 8.0), size)
             })
             .collect();
         add(

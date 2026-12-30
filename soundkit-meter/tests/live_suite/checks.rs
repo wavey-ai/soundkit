@@ -8,6 +8,7 @@ use crate::hold;
 use crate::loudness_suite::signals::{
     frames, in_band, interleave, power, size, staircase, tone, twice, uneven_staircase,
 };
+use soundkit_dsp::det;
 use soundkit_dsp::signal::{sine, white};
 use soundkit_meter::{k_reference_gain, KDesign, LoudnessConfig, Position};
 use std::rc::Rc;
@@ -202,7 +203,9 @@ fn bursts(s: &Subject) -> Result<String, String> {
     ))
 }
 
-/// A signal that is hard to follow: noise whose level jumps every 170 ms, and a tone.
+/// A signal that is hard to follow: noise whose level jumps every 170 ms, and a tone. It
+/// is in the golden file, so its powers are not those of the standard library, whose last
+/// bit differs between machines.
 pub fn jumps(seed: u64, rate: u32, seconds: f64) -> Vec<f64> {
     let count = frames(rate, seconds);
     let levels = white(seed + 1_000, 1_000);
@@ -213,7 +216,7 @@ pub fn jumps(seed: u64, rate: u32, seconds: f64) -> Vec<f64> {
         .enumerate()
         .map(|(n, (x, tone))| {
             let level = levels[(n as f64 / long) as usize];
-            x * 10f64.powf(1.6 * level - 1.6) + tone
+            x * det::pow(10.0, 1.6 * level - 1.6) + tone
         })
         .collect()
 }
