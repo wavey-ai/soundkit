@@ -4,7 +4,7 @@
 a grid of four points a sample. Step 2 adds
 
 - the **searched true peak**, its time, the content above the flat band, whether the
-  signal lies inside the band, and an error only when it does: `src/search.rs`,
+  signal lies inside the band, and an error only when it does and when it is known: `src/search.rs`,
   `src/residual.rs`, `src/true_peak.rs`;
 - **momentary and short-term loudness**, their series and their maxima:
   `src/sliding.rs`, `src/loudness.rs`;
@@ -15,14 +15,20 @@ Nothing that step 1 computes has changed. Its six golden files pass untouched, a
 rows of the comparison with ffmpeg have the same figures for the grid and for ffmpeg as on
 29 December, digit for digit.
 
+On the same day an attack looked for what is wrong here. It found nine things, all of them
+real; see *What the attack found*. The figures of the meters are the same bits as before it,
+but for the stated error and for what a snapshot states.
+
 ## In short
 
 | Measured | Found | Asked |
 |---|---|---|
 | True peak inside the flat band, 117 signals for `Standard` and 155 for `Wide` | -0.000034 to +0.000026 dB | 0.001 dB |
+| The worst that a wave built against the bound does, 10 s at 48 kHz | 0.00131 dB low, 0.00204 stated | not over what is stated |
 | 17 of them at 11 rates from 1 Hz to 4.29 GHz | the same bits | the same bits |
 | Time of the peak, where there is one crest | within 0.001 of a sample | 0.01 |
-| Values of the curve that the search asks for, steady tones | at most 5.19 a sample | 12 |
+| The same for flat crests, tones at 0.02, 0.005 and 0.002 turns a sample | within 0.002, 0.039 and 0.113 of a sample | 0.01, **not met** |
+| Values of the curve that the search asks for, 13 steady tones in 4 phases | at most 7.51 a sample | 12 |
 | EBU Tech 3341, cases 15 to 23, at 8 kHz and six rates, both profiles | all inside | +0.2 and -0.4 dB |
 | EBU Tech 3341, cases 9 to 14, all parts, at six rates | all inside, 0 to +0.040 LU | 0.1 LU |
 | Live figures against a second meter, 591 moments | within 1e-13 LU | |
@@ -41,8 +47,33 @@ halved, up to seven times, and each half is asked again. The curve in between co
 a table of 127 rows of 16 taps, which is never interpolated.
 
 **What is stated.** `in_band` says whether what the first filter does not carry is at most
-2.5e-5 of the peak. Only then is there an error, `error_db`, of 0.001 dB. Otherwise it is
-`None`: for a signal with content up to half the rate no meter can give a bound.
+2.5e-5 of the peak. Only then is there an error, `error_db`. Otherwise it is `None`: with
+more than that no small error can be stated.
+
+The error is worked out for each signal. What lies above the band can add up in one place,
+and the most that it comes to grows with the logarithm of the length. So the bound is the
+largest size that was read above the band, times `0.4 + 2/pi ln(w N)`, for `N` samples and a
+flat band that ends `w` turns a sample under half the rate; `src/residual.rs` holds the
+derivation. To that 4e-5 are added for the search and the ripple of the filters. It is
+0.0004 dB with nothing above the band. A wave at half the rate that is turned round in its
+middle comes close to the bound:
+
+| Such a wave, 2.4e-5 of the peak | `Standard`, too low by | stated | `Wide`, too low by | stated |
+|---|---:|---:|---:|---:|
+| 1,600 frames | 0.00055 dB | 0.00115 dB | 0.00035 dB | 0.00092 dB |
+| 96,000 frames | 0.00109 dB | 0.00178 dB | 0.00089 dB | 0.00148 dB |
+| 480,000 frames | 0.00131 dB | 0.00204 dB | 0.00110 dB | 0.00173 dB |
+
+So 0.001 dB holds for signals inside the band and not for every signal that `in_band` lets
+pass.
+
+**While a signal goes on**, `snapshot()` gives a lower bound of the true peak, and `in_band`
+and `error_db` are `None`: the filters hold samples that nothing has looked at. They are known
+again after 166 frames of silence with `Standard` and 782 with `Wide`, and at the end always.
+
+**When it stands.** The time is one at which the curve is within 2.5e-5 of its peak. A sharp
+crest is that high for some thousandths of a sample. A flat one is so for `0.0011 / f` of a
+sample to either side, with `f` turns a sample: 0.05 at 1 kHz and 0.5 at 100 Hz, at 48 kHz.
 
 Errors in dB on signals whose peak is a formula: bursts in four bands, impulses to 0.907,
 0.95 and 0.98 of half the rate, noise, and steady tones at 12 fractions of the rate, with
@@ -60,14 +91,16 @@ crests at 13 places between two samples:
   of what the figure says it is, and 0.0012 of a sample.
 - **What is let pass**: 52 signals for each profile with content above the band that is just
   small enough to count as nothing are within 0.00005 dB.
+- **Between two low ends**: 128 bursts for each profile from the end of the flat band to half
+  the rate, whose crests are up to 1.080 times the larger of the two points of the grid beside
+  them: within 0.00007 dB.
 - **Near the ends**, with 8 peaks in front of the first sample and 6 behind the last among
   them: within 3.4e-6 of the size.
 
-The search asks for at most 5.19 values of the curve a sample for steady tones and 0.02 for
-one level. Counted once and not held by a test: 5.51 for a sine clipped at two thirds of its
-size and 0.01 or less for noise, pink noise and both of them clipped. A second bound, from all
-16 points around a gap, is what keeps one level cheap: without it such a signal could ask
-for 508 values a sample.
+The search asks for at most 7.51 values of the curve a sample on the steady tones tried, for
+the one at 8/49 of the rate, and 0.02 for one level. The attack looked at many more signals and
+found 7.47 at the most. A second bound, from all 16 points around a gap, is what keeps one level
+cheap: without it such a signal could ask for 508 values a sample.
 
 ## Momentary and short-term loudness
 
@@ -85,6 +118,12 @@ every 100 ms, `None` where there is none yet, and never the same one twice.
 - A burst as long as the window reads the same at 8 starts between two steps, to 1.4e-14 LU.
   On the grid of 100 ms alone it falls by up to 0.58 LU for 400 ms.
 
+**`None` is not the same as zeros.** The standard measures the signal behind the K-weighting,
+and that rings on. After a tone of -23 LUFS the first 400 ms of nothing but zeros read -63.9
+LUFS and the first 3 s -72.7. From there it falls by about 2,000 dB a second, and `None` comes
+some 1.5 s after the sound and the length of the window. A display needs a lowest value of its
+own.
+
 **EBU Tech 3341**, cases 9 to 14, played in pieces of 10 ms and read after each, all 20
 parts of cases 10 and 13, at 44.1, 48, 88.2, 96, 176.4 and 192 kHz: every reading is inside
 0.1 LU, from 0 to +0.040. The document gives round numbers; a tone that it calls -23.0
@@ -95,6 +134,19 @@ the sum and the count in each. Over ten hours of noise that jumps over 70 dB: in
 loudness 0.00014 LU and the ends of the range 0.00032 LU from the exact ones, 3.2 MB in
 all, and not one byte more after the first hour. `Exact` holds 5.8 MB by then. The live
 figures are the same bits with both.
+
+**The gate cuts one bin**, and all that lies in it counts on one side. So the result is that of
+the exact rule with a gate moved by less than 0.00106 LU. Mostly that changes next to nothing.
+But where a part of the signal stays within a bin of the gate there is no bound at all. Two
+signals made for that, with a quiet part that rises by 0.0004 dB just at the gate:
+
+| | `Exact` | `Histogram` |
+|---|---:|---:|
+| Integrated loudness | -27.67 LUFS | -23.18 LUFS |
+| Lower end of the range | -44.70 LUFS | -23.00 LUFS |
+
+The rule of the standard jumps there by itself. The test holds that the figures are those of
+some gate in the same bin.
 
 ## Plain levels
 
@@ -110,12 +162,12 @@ right answer**, except one that changes nothing but last bits and is caught by t
 
 | Part | Wrong versions | Caught |
 |---|---:|---:|
-| True peak | 41 | 41 |
-| Live figures and bins | 29 | 29 |
-| Plain levels | 17 | 17 |
+| True peak | 48 | 48 |
+| Live figures and bins | 36 | 36 |
+| Plain levels | 18 | 18 |
 | Sources of the peak meter (fused sums, float `max`, standard logarithm) | 5 | 5 |
 
-**True peak**, 41:
+**True peak**, 48:
 
 | Wrong version | Caught by |
 |---|---|
@@ -160,8 +212,15 @@ right answer**, except one that changes nothing but last bits and is caught by t
 | `EdgeOfTheOtherProfile` | the_plain_form_to_the_bit, the_same_bits_at_every_rate |
 | `EdgeInPartsOfTheRate` | the_plain_form_to_the_bit, the_same_bits_at_every_rate |
 | `LevelOfTheGrid` | channels_are_independent, the_plain_form_to_the_bit and 1 more |
+| `QuickBoundOfTheWrongFrequency` | a_crest_between_two_low_ends_is_found |
+| `MoreLetPass` | content_above_the_band_is_told |
+| `SnapshotClaimsToKnow` | a_snapshot_states_only_what_is_known |
+| `KnownAtTheEndOnly` | a_snapshot_states_only_what_is_known |
+| `ErrorOfAThousandthAlways` | the_plain_form_to_the_bit, one_channel_outside_the_band_is_enough, the_stated_error_holds_at_any_length |
+| `ErrorWithoutTheLength` | the_plain_form_to_the_bit, the_stated_error_holds_at_any_length |
+| `ErrorOfTheFirstChannel` | one_channel_outside_the_band_is_enough |
 
-**Live figures and bins**, 29:
+**Live figures and bins**, 36:
 
 | Wrong version | Caught by |
 |---|---|
@@ -194,8 +253,15 @@ right answer**, except one that changes nothing but last bits and is caught by t
 | `BinsEndAtPlusFiveAndCountThere` | bins_read_as_every_value, bins_far_over_full_scale |
 | `BinsPercentileOneLow` | bins_read_as_every_value |
 | `BinsForgetTheBreak` | bins_keep_the_last_minute |
+| `LargestWithoutTheBlocks` | a_block_between_steps_counts |
+| `WindowsOfAMillionFramesAtMost` | a_window_is_whole_at_384_khz |
+| `SnapshotForgetsTheEndOfTheBins` | a_snapshot_says_what_the_end_would |
+| `SnapshotForgetsTheEndOfTheRange` | a_snapshot_says_what_the_end_would |
+| `SnapshotShowsTheMaximumOfBefore` | a_snapshot_says_what_the_end_would |
+| `BinsCountTheValuesUnderTheGate` | bins_read_as_every_value |
+| `StoreAlwaysExact` | bins_read_as_every_value, a_snapshot_says_what_the_end_would |
 
-**Plain levels**, 17:
+**Plain levels**, 18:
 
 | Wrong version | Caught by |
 |---|---|
@@ -216,6 +282,11 @@ right answer**, except one that changes nothing but last bits and is caught by t
 | `MiddleOfTheFirstTwoOfMany` | middle_and_sides |
 | `EachCallAnew` | any_split_reads_the_same |
 | `NotANumberLetThrough` | bad_calls_are_refused |
+| `RefusedCallCountsInPart` | a_refused_call_leaves_no_trace |
+
+The tables name the first checks of a list and are of the first run; the new checks catch some of
+the older wrong versions as well.
+
 Three things came up on the way:
 
 - A wrong bound (0.4535 of the rate for 0.5465) is **not** seen on any signal inside the
@@ -228,10 +299,14 @@ Three things came up on the way:
 ## Beside ffmpeg
 
 ffmpeg 9.1 is the rival here and nothing else: it runs in ignored tests, on signals made
-in the test whose right answer is a formula. "Best settings" are the ones that a search
-found, 256 values a sample from the longest filter (`aresample`, `filter_size=512`,
-`kaiser_beta=12`) and `astats`. A row is a win or a loss when the two worst errors are more
-than 0.001 dB apart.
+in the test. The right answer is a formula, or the curve through the samples where that is
+not the same. "Best settings" are the ones that a search found, 256 values a sample from a
+filter of 512 taps (`aresample`, `filter_size=512`, `kaiser_beta=12`) and `astats`. **There is no
+longest filter in ffmpeg**: `filter_size` goes up to 2^31 - 1. Inside the band a longer one
+changes nothing. Above it a longer one is mostly nearer, so the hard rows have a column for
+4,096 taps. There silence is put around the file by hand, because the longer the filter, the
+longer the files that it gives no reading for. A row is a win or a loss when the two worst errors
+are more than 0.001 dB apart.
 
 ### True peak, the 24 rows of step 1
 
@@ -276,24 +351,44 @@ The 16 losses of `Standard` are the rows with content to 0.49 of the rate. It is
 
 Each was run at 48 and 96 kHz with the same figures at both.
 
-| Signals | In band by `Wide` | `Wide` | `Standard` | ffmpeg, defaults | ffmpeg, best settings | `Wide` against defaults / best |
-|---|---|---:|---:|---:|---:|---|
-| 18 tones, crest half way between two places of the search or between two of ffmpeg's 256 | 18 of 18 | -0.00003 | -0.00004 | -0.42503 | -0.00010 | win / tie |
-| 4 rows of impulses, the highest value of the grid far from the peak | 4 of 4 | -0.00000 | -0.00000 | -0.05995 | -0.00000 | win / tie |
-| 9 tones at 0.493, 0.496 and 0.499 of the rate | 0 of 9 | -0.00305 | -0.00305 | +0.04085 | -0.00305 | win / tie |
-| 9 bursts from 0.47, 0.49 and 0.495 to 0.4999 | 0 of 9 | -1.16298 | -1.22656 | -1.25995 | -1.14788 | win / **loss** |
-| 12 times white noise, a third of it clipped | 0 of 12 | +0.24859 | -0.67656 | -1.36084 | +0.18798 | win / **loss** |
-| 4 patterns of full scale, up and down in turn, turned round once | 0 of 4 | -2.64856 | -5.20311 | -6.95582 | -2.25811 | win / **loss** |
-| 4 square waves of full scale | 0 of 4 | -1.51364 | -2.46300 | -3.03523 | -1.35086 | win / **loss** |
+| Signals | In band by `Wide` | `Wide` | `Standard` | ffmpeg, defaults | ffmpeg, 512 taps | ffmpeg, 4,096 taps, silence around | `Wide` against defaults / 512 / 4,096 |
+|---|---|---:|---:|---:|---:|---:|---|
+| 18 tones, crest half way between two places of the search or between two of ffmpeg's 256 | 18 of 18 | -0.00003 | -0.00004 | -0.42503 | -0.00010 | -0.00010 | win / tie / tie |
+| 4 rows of impulses, the highest value of the grid far from the peak | 4 of 4 | -0.00000 | -0.00000 | -0.05995 | -0.00000 | -0.00000 | win / tie / tie |
+| 9 tones at 0.493, 0.496 and 0.499 of the rate | 0 of 9 | -1.19465 | -1.19465 | -1.23142 | -1.19465 | -0.43867 | win / tie / **loss** |
+| 9 bursts from 0.47, 0.49 and 0.495 to 0.4999 | 0 of 9 | -1.16445 | -1.22656 | -1.26012 | -1.14935 | -0.00745 | win / **loss** / **loss** |
+| 12 times white noise, a third of it clipped | 0 of 12 | +0.24859 | -0.67656 | -1.36084 | +0.18798 | +0.00709 | win / **loss** / **loss** |
+| 4 patterns of full scale, up and down in turn, turned round once | 0 of 4 | -2.64856 | -5.20311 | -6.95582 | -2.25811 | -0.17725 | win / **loss** / **loss** |
+| 4 square waves of full scale | 0 of 4 | -1.51364 | -2.46300 | -3.03523 | -1.35086 | -0.24548 | win / **loss** / **loss** |
 
-Against the best settings that is 3 ties and **4 losses**, by 0.015 to 0.39 dB. All four are
-signals with content up to half the rate, where both programs are far off because each
-filter must end somewhere, and ffmpeg's is the longer one. This crate says `in_band: false`
-and states no error on every one of them; ffmpeg says nothing.
+Against 512 taps that is 3 ties and **4 losses**, by 0.015 to 0.39 dB. Against 4,096 taps it is 2
+ties and **5 losses**, by 0.24 to 2.47 dB. All five are signals with content up to half the rate.
+**On those ffmpeg with a long filter, set by hand and with silence put around the file, is far
+better than this crate.** This crate says `in_band: Some(false)` and states no error on every one
+of them; ffmpeg says nothing.
+
+In the first run of this table the tones read -0.00305 and the bursts -1.16298. Their right
+answers were wrong: a tone at 0.499 of the rate with its fades is not the tone without an end, and
+a burst that is cut off is not the whole burst. They are taken from the samples now, and the tones
+at 0.499 went from what looked like a tie near zero to 1.19 dB off for both programs. The other
+right answers of these tables agree with the samples within 0.0002 dB, 0.00011 at the most.
+
+How far the length of the filter goes, one signal of each kind and the seven signals to 0.49 of
+the rate that the settings were found with, 256 values a sample, silence around:
+
+| Taps | The seven, to 0.49 | Burst to 0.4999 | Tone at 0.496 | Clipped noise | Up and down | Square wave |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 | -0.00016 | -1.20950 | -0.00339 | +0.08206 | -4.40747 | -0.00613 |
+| 512 | -0.00015 | -0.60070 | -0.00339 | -0.14665 | -2.25811 | -0.00113 |
+| 1,024 | -0.00015 | -0.08257 | +0.02801 | -0.07410 | -1.35476 | +0.00096 |
+| 4,096 | -0.00015 | -0.00091 | +0.00327 | -0.00669 | -0.17725 | +0.00007 |
+| 16,384 | -0.00015 | -0.00002 | +0.00035 | -0.00043 | -0.01183 | +0.00000 |
+| soundkit, `Standard` | -0.00168 | -1.21016 | -0.00339 | +0.18515 | -5.20311 | -0.00982 |
+| soundkit, `Wide` | +0.00002 | -1.02754 | -0.00339 | -0.17852 | -2.64856 | -0.00287 |
 
 ### Ends of a file
 
-`dbtp()` is right to 0.0001 dB on every file of 1 to 2,000 frames. The best settings of
+On these nine files of 0 to 2,000 frames `dbtp()` is right to 0.0001 dB. The best settings of
 ffmpeg give no reading for files of 1, 10 and 30 frames, and read 0.064 dB too high where the
 crest stands 3.4 samples behind the start, unless silence is put around the file by hand. Its
 defaults read up to 54 dB low where the crest stands 5.4 samples before the end.
@@ -361,15 +456,17 @@ Run on an Apple M4 with macOS 27.2.1, rustc 1.100.0 (0ef1bc386, 2026-11-09), Nod
 |---|---|---|
 | `cargo fmt --check` | clean | clean |
 | `cargo clippy --all-targets --all-features --no-deps -- -D warnings` | clean | clean |
-| `cargo test --all-features`, debug | 16 passed, 0 failed, 1 ignored | 68 passed, 0 failed, 44 ignored |
-| `cargo test --all-features --release` | 16 passed, 0 failed, 1 ignored | 68 passed, 0 failed, 44 ignored |
-| `cargo test --release --features testing --tests`, `x86_64-apple-darwin` | 16 passed, 0 failed, 1 ignored | 61 passed, 0 failed, 9 ignored |
-| the same on `wasm32-wasip1`, in Node's own WASI | 15 passed, 0 failed, 2 ignored | 60 passed, 0 failed, 10 ignored |
+| `cargo test --all-features`, debug | 16 passed, 0 failed, 1 ignored | 72 passed, 0 failed, 44 ignored |
+| `cargo test --all-features --release` | 16 passed, 0 failed, 1 ignored | 72 passed, 0 failed, 44 ignored |
+| `cargo test --release --features testing --tests`, `x86_64-apple-darwin` | 16 passed, 0 failed, 1 ignored | 64 passed, 0 failed, 9 ignored |
+| the same on `wasm32-wasip1`, in Node's own WASI | 15 passed, 0 failed, 2 ignored | 63 passed, 0 failed, 10 ignored |
 | `cargo tree -e normal` | nothing | `soundkit-dsp` only |
 | `cargo build --target wasm32-unknown-unknown --release` | builds | builds |
 | `cargo doc --no-deps` with warnings as errors | clean | clean |
 
-All ten golden files hold the same bytes on arm64, x86-64 and wasm32. **The x86-64 runs went
+The table is of the repaired code. The source rule found one method there that its list did not
+know, which was added to the list: it is a method of this crate. All ten golden files hold the same
+bytes on arm64, x86-64 and wasm32. **The x86-64 runs went
 through Rosetta 2 on the same Mac; no real x86-64 processor was used.** Every wrong version is
 also caught on x86-64 and wasm32. Without optimisation the suites take a part of the signals.
 
@@ -387,17 +484,35 @@ gives since then are, for those nine, the ones that x86-64 had given before.
 | `golden/range.tsv` | 12 | `30ea30b5c8e0c38eb1637232cd481dff2e942ec70e541c314eea28c5d611a6ec` |
 | `golden/true_peak.tsv` | 16 | `d10e4f5897c486116ad6fb48ab85a5bcf954676e49fef10a0dcd85faff66c2f6` |
 | `golden/true_peak_design.tsv` | 3 | `7e5bd9b6afc71272d961f2e72d24cd57039c580106c7c1ad90e98d7d0dfddc49` |
-| `golden/search.tsv` | 14 | `e29b4e3f6449a36ebebc1382dd41c11e274558a7d1646a5d9db676f3cd7d0119` |
+| `golden/search.tsv` | 14 | `f144c7b3d252d46df7247bfc147eb23808c002f3a162d323cd2cc6ba027fc5e1` |
 | `golden/search_design.tsv` | 5 | `cc96c9a14e7aa713b40af93b782ebd03408ae875eca9f10bb16d11340c461054` |
 | `golden/live.tsv` | 20 | `2c4ce0e70cba1192b1ca5b200432be9da899775ae0637e5111cdc420321ce509` |
 | `golden/level.tsv` | 4 | `2a0f6458fb2254c3e3bad2f7c9ef0c2ae763549d1df4c28ad0226b5e33b0fc8d` |
 
+In `golden/search.tsv` 4 of the 14 digests changed with the repair, those that hold the stated
+error of a signal inside the band. With 0.001 dB put back in its place the file as it was before
+still passed.
+
 The six files of step 1 and the seven of `soundkit-dsp` have the bytes that they had.
 
-Of the 44 ignored tests 35 start ffmpeg. All were run in release and passed, and every one of
-the 121 lines of the loudness and range tables of 29 December came out again, digit for digit.
+Of the 44 ignored tests 35 start ffmpeg. All were run in release and passed on the repaired code,
+and every row of the loudness and range tables of 29 December came out again, digit for digit.
 Seven print the golden files. The two long ones of step 1, which find the stored filters again
 and try every check on every fault, were not run again: nothing that they look at has changed.
+
+## What the attack found
+
+| Finding | Real | What was done |
+|---|---|---|
+| "The longest filter" of ffmpeg was not the longest; with 4,096 taps it is far nearer on the hard rows | yes | a search up to 16,384 taps, a column for 4,096 in the hard rows, the claims taken back |
+| A snapshot said `in_band: true` and 0.001 dB before the filters had looked at the last samples | yes | `None` until it is known |
+| 0.001 dB was stated for signals that are 0.0013 dB low | yes | the error is worked out from the content and the length |
+| The right answers for tones and bursts near half the rate were those of formulas for signals that go on for ever, up to 1.19 dB off | yes | they come from the samples; a test without ffmpeg holds all right answers of these tables to that, within 0.0002 dB |
+| Nine wrong lines in the sources passed all tests, and two more were caught by stored bits only | yes | known answers for all eleven; with the wrong versions for the two rows above there are 15 new ones |
+| `Store::Histogram` had a bound in its documentation that it does not hold | yes | the documentation says what holds, and a test holds that |
+| The time of a low crest is up to a quarter of a sample off | yes | documented and tested, not changed |
+| Zeros are not `None` | yes | documented and tested |
+| Some numbers claimed more than was tried | yes | corrected here |
 
 ## Where the interface is not what was planned
 
@@ -411,6 +526,12 @@ and try every check on every fault, were not run again: nothing that they look a
   only from about six hours on. For that its bins are 0.001 LU wide and not 0.1.
 - `LevelMeter::new` returns a `Result`: no channels and more than 65,535 are refused.
 - The inequality is of 1937, not 1938.
+- `in_band` is an `Option<bool>`, `None` in a snapshot while the filters hold samples.
+- `error_db` is worked out for each signal and can be over 0.001 dB, up to about 0.003 dB for
+  minutes of the worst signal that `in_band` lets pass.
+- The time of a flat crest is not within 0.01 of a sample. The design asked for that everywhere.
+  A parabola through the last places would mend it, and would change stored figures. It was
+  left, and the documentation says what the time means.
 
 ## What was not done
 
@@ -421,10 +542,9 @@ and try every check on every fault, were not run again: nothing that they look a
 - Cases 7 and 8 of EBU Tech 3341 and 5 and 6 of Tech 3342 are recorded programmes. They are
   not here and were not run.
 - No recorded music at all: every signal is made in the tests.
-- How far the search goes has no proven limit for every signal. The most seen is 5.51 values a
+- How far the search goes has no proven limit for every signal. The most seen is 7.51 values a
   sample.
-- In four of the seven hard families the longest filter of ffmpeg comes closer to the curve
-  through the samples than `Wide`. A third, longer filter was not built. It would come closer
-  as well, but no filter reads such signals right, and this meter says so.
-- Nobody else has tried to break these meters yet. In step 1 that found eleven wrong versions
-  that the suite let pass.
+- A third, longer filter was not built. ffmpeg with 4,096 taps is far nearer to the curve on
+  content up to half the rate, and it could be had here in the same way. This meter says
+  `in_band: false` there, and reads low or high.
+- The attack ran once, before these repairs. Nobody has attacked the repairs.
