@@ -32,6 +32,7 @@ pub enum Fault {
     SearchResultAlone,
     OneBestForAllChannels,
     TapsOfTheSearchInSinglePrecision,
+    QuickBoundOfTheWrongFrequency,
     // The place.
     DelayLeftInThePlace,
     PlaceOnTheGridOnly,
@@ -58,10 +59,17 @@ pub enum Fault {
     EdgeOfTheOtherProfile,
     EdgeInPartsOfTheRate,
     LevelOfTheGrid,
+    MoreLetPass,
+    // What is stated, and when.
+    SnapshotClaimsToKnow,
+    KnownAtTheEndOnly,
+    ErrorOfAThousandthAlways,
+    ErrorWithoutTheLength,
+    ErrorOfTheFirstChannel,
 }
 
 impl Fault {
-    pub const ALL: [Fault; 41] = {
+    pub const ALL: [Fault; 48] = {
         use Fault::*;
         [
             NoRefinement,
@@ -82,6 +90,7 @@ impl Fault {
             SearchResultAlone,
             OneBestForAllChannels,
             TapsOfTheSearchInSinglePrecision,
+            QuickBoundOfTheWrongFrequency,
             DelayLeftInThePlace,
             PlaceOnTheGridOnly,
             PlaceBeforeTheStartCut,
@@ -105,6 +114,12 @@ impl Fault {
             EdgeOfTheOtherProfile,
             EdgeInPartsOfTheRate,
             LevelOfTheGrid,
+            MoreLetPass,
+            SnapshotClaimsToKnow,
+            KnownAtTheEndOnly,
+            ErrorOfAThousandthAlways,
+            ErrorWithoutTheLength,
+            ErrorOfTheFirstChannel,
         ]
     };
 
@@ -146,8 +161,9 @@ struct Channel {
     sample: Top,
     between: Top,
     curve: Top,
-    /// The number of the first sample that is not zero.
+    /// The numbers of the first and the last sample that is not zero.
     first: Option<i64>,
+    last: i64,
     above_band: f64,
     values: u64,
     /// Gaps searched in the block of 4,096 samples that is going on.
@@ -170,6 +186,7 @@ pub struct Model {
     edge: f64,
     channels: Vec<Channel>,
     frames: u64,
+    is_finished: bool,
 }
 
 fn half_way_taps(half: usize) -> Vec<f64> {
@@ -268,6 +285,7 @@ impl Model {
             },
             channels: vec![channel; config.channels],
             frames: 0,
+            is_finished: false,
         })
     }
 
@@ -376,6 +394,13 @@ impl Model {
             }
             _ => {}
         }
+        if self.is(Fault::QuickBoundOfTheWrongFrequency) {
+            // How far a wave at the end of the flat band can rise over the larger end.
+            let flat = numbers_of(self.config.profile).1;
+            if high / (PI * flat / 4.0).cos() <= state.curve.size {
+                return;
+            }
+        }
         if !self.is(Fault::SecondBoundLeftOut) {
             let level = 0.5 * (a + b);
             let away: Vec<f64> = points.iter().map(|point| (point - level).abs()).collect();
@@ -413,8 +438,9 @@ impl Model {
         state.samples.push(sample);
         let newest = (state.samples.len() - taps) as i64 - 1;
         state.sample.see(sample.abs(), 512 * newest);
-        if sample != 0.0 && state.first.is_none() {
-            state.first = Some(newest);
+        if sample != 0.0 {
+            state.first = state.first.or(Some(newest));
+            state.last = newest;
         }
 
         // Half way behind the sample in the middle of the row.
@@ -530,6 +556,33 @@ impl Model {
             above_band: state.above_band,
         }
     }
+
+    /// Whether silence has followed for as long as the first filter rings there and
+    /// back, or nothing was ever heard.
+    fn knows_all(&self, state: &Channel) -> bool {
+        let newest = (state.samples.len() - 2 * self.half) as i64 - 1;
+        state.first.is_none() || newest - state.last >= 4 * self.half as i64 - 2
+    }
+
+    /// The most by which a peak can be off, by the formula in the source of the meter.
+    fn error_db(&self, state: &Channel, peak: f64) -> f64 {
+        if self.is(Fault::ErrorOfAThousandthAlways) {
+            return 0.001;
+        }
+        let mut moved = 0.0;
+        if let Some(first) = state.first {
+            let below = 0.5 - numbers_of(self.config.profile).1;
+            let samples = state.last - first + 4 * self.half as i64;
+            let (_, nearest) = det::sin_cos_turns(0.5 * below * self.stride as f64);
+            let mut sum = 0.4 + 2.0 / PI * det::ln(below * samples as f64);
+            if self.is(Fault::ErrorWithoutTheLength) {
+                sum = 1.0;
+            }
+            moved = state.above_band / nearest * sum;
+        }
+        let share = if peak > 0.0 { moved / peak } else { 0.0 };
+        -20.0 * det::log10(1.0 - (4e-5 + share))
+    }
 }
 
 impl Meter for Model {
@@ -565,13 +618,36 @@ impl Meter for Model {
             } else {
                 c.peak
             };
-            c.above_band <= 2.5e-5 * whole
+            let share = if self.is(Fault::MoreLetPass) {
+                2.9e-5
+            } else {
+                2.5e-5
+            };
+            c.above_band <= share * whole
         };
-        let in_band = match self.fault {
+        let is_clean = match self.fault {
             Some(Fault::AlwaysInsideTheBand) => true,
             Some(Fault::FirstChannelDecides) => is_clean(&channels[0]),
             _ => channels.iter().all(is_clean),
         };
+        let is_known = match self.fault {
+            Some(Fault::SnapshotClaimsToKnow) => true,
+            Some(Fault::KnownAtTheEndOnly) => self.is_finished,
+            _ => self.channels.iter().all(|state| self.knows_all(state)),
+        };
+        let in_band = is_known.then_some(is_clean);
+        let heard = Ord::min(
+            channels.len(),
+            if self.is(Fault::ErrorOfTheFirstChannel) {
+                1
+            } else {
+                usize::MAX
+            },
+        );
+        let errors = self.channels.iter().zip(&channels).take(heard);
+        let most = errors.map(|(state, c)| self.error_db(state, c.peak));
+        let most = most.fold(0.0, f64::max);
+        let is_stated = in_band == Some(true) || self.is(Fault::ErrorAlwaysStated);
         let profile = match (self.fault, self.config.profile) {
             (Some(Fault::EdgeOfTheOtherProfile), Profile::Wide) => Profile::Standard,
             (Some(Fault::EdgeOfTheOtherProfile), Profile::Standard) => Profile::Wide,
@@ -590,7 +666,7 @@ impl Meter for Model {
             dbtp: det::db_from_power(peaks.fold(0.0, f64::max)).map(|db| 2.0 * db),
             flat_to_hz: numbers_of(profile).1 * rate,
             in_band,
-            error_db: (in_band || self.is(Fault::ErrorAlwaysStated)).then_some(0.001),
+            error_db: is_stated.then_some(most),
             channels,
         }
     }
@@ -630,6 +706,7 @@ impl Meter for Model {
             _ => 1_000,
         };
         self.take(&vec![0.0; silence * self.config.channels], true);
+        self.is_finished = true;
         self.snapshot()
     }
 }

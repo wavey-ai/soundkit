@@ -21,9 +21,15 @@
 //! within **0.001 dB** of the true peak, over or under, at every rate. The
 //! largest error found is a thirtieth of that.
 //!
-//! A signal with content above that band has no such bound, and no meter can give
-//! one: the curve through samples that go up and down in turn, with one of them
-//! left out, rises higher the longer they do it. There the figure is still exactly
+//! No signal has quite nothing there: its ends, its rounding and its dither leave
+//! something. That can add up in one place, and what it can come to grows slowly with
+//! the length of the signal. So the error that the meter states,
+//! [`TruePeak::error_db`], is worked out for each signal from what it has read above
+//! the band and from the length: `residual.rs` holds the bound and where it comes from.
+//!
+//! With more content than that above the band no small error can be stated: the curve
+//! through samples that go up and down in turn, with one of them left out, rises higher
+//! the longer they do it. There the figure is still exactly
 //! what the sentence above says. Against the curve of the samples without any
 //! filter it can be off either way. So the meter looks whether there is such
 //! content. [`ChannelPeak::above_band_peak`] is its largest size,
@@ -76,14 +82,14 @@ const BLOCK: usize = 256;
 /// Times are counted in this part of a sample: 128 places in each of four gaps.
 const SAMPLE: i64 = 4 * PLACES as i64;
 
-/// The error that is stated for a signal inside the flat band, in dB.
-const ERROR_DB: f64 = 0.001;
-/// Content above the flat band counts as nothing up to this share of the true
+/// Content above the flat band counts as next to nothing up to this share of the true
 /// peak, 92 dB under it. The ripple of the filter leaves 4e-6 of a signal inside the
-/// band, and 9e-6 of a tone at its very end. A wave above the band moves the curve by
-/// at most twice the size that is read of it, which is 0.0005 dB here. Many waves can
-/// add up to more in theory; no signal made for that came over 0.0001 dB.
+/// band, and 9e-6 of a tone at its very end.
 const NEXT_TO_NOTHING: f64 = 2.5e-5;
+/// The part of the stated error that has nothing to do with content above the band, as a
+/// share of the true peak: 1.6e-5 that the search can leave, and the ripple of three
+/// filters inside the band. The largest error found is 4e-6.
+const ALWAYS_OFF: f64 = 4e-5;
 
 /// How far up the meter hears.
 ///
@@ -172,6 +178,12 @@ pub struct ChannelPeak {
     /// The curve starts to ring before the first sample. A peak that stands there
     /// has `frame` 0 and a fraction **under zero**.
     ///
+    /// **How exact it is.** The curve there is within 2.5e-5 of its peak, or 0.0002 dB. That
+    /// is a promise about the height. A flat crest is that high over some width, so this can
+    /// stand beside the very top: by up to `0.0011 / f` of a frame for a crest like that of a
+    /// sine with `f` turns a frame. That is 0.05 of a frame at 1 kHz and half a frame at
+    /// 100 Hz, at 48 kHz.
+    ///
     /// Where the curve is equally high at several places, this is one of them.
     pub fraction: f64,
     /// The largest size of what the first filter does not carry: content above the
@@ -203,10 +215,17 @@ pub struct TruePeak {
     /// Whether the signal lies inside the flat band in every channel: what is above
     /// it is at most 1/40,000 of the true peak, 92 dB under it.
     ///
+    /// `None` when it is not known yet, see [`TruePeakMeter::snapshot`]. At the end of a
+    /// signal it always is.
+    ///
     /// A signal that begins or ends with a jump has content above any band.
-    pub in_band: bool,
-    /// The most by which a true peak can be off, in dB, over or under: 0.001 when
-    /// `in_band`. `None` when not, because then there is no bound.
+    pub in_band: Option<bool>,
+    /// The most by which a true peak can be off, in dB, over or under, when `in_band` is
+    /// `Some(true)`. Otherwise `None`.
+    ///
+    /// It is worked out from the content above the band and the length of the signal. It is
+    /// 0.0004 dB with nothing above the band, and 0.003 dB for five minutes at 48 kHz with
+    /// as much as `in_band` lets pass.
     pub error_db: Option<f64>,
     /// The crate that measured, with its version.
     pub version: &'static str,
@@ -255,6 +274,8 @@ struct Filters {
     search: Search,
     /// One sample in this many is read for content above the flat band.
     stride: i64,
+    /// How far under half the rate that band ends, in turns a sample.
+    below: f64,
 }
 
 impl Filters {
@@ -266,6 +287,7 @@ impl Filters {
             // the grid is a quarter of a sample.
             search: Search::new((1.0 - profile.flat_to()) / 4.0),
             stride: profile.stride(),
+            below: 0.5 - profile.flat_to(),
         }
     }
 
@@ -429,6 +451,21 @@ impl Channel {
             above_band_peak: self.above_band.largest,
         }
     }
+
+    /// Whether the filters hold nothing but zeros, so that silence would change nothing.
+    fn is_at_rest(&self) -> bool {
+        let held = [&self.samples, &self.half_way, &self.doubled, &self.grid];
+        held.into_iter().flatten().all(|value| *value == 0.0)
+    }
+
+    /// The most by which `peak` can be off in dB. The content above the band moves it by
+    /// a small part of itself.
+    fn error_db(&self, filters: &Filters, peak: f64) -> f64 {
+        let (taps, stride) = (filters.first.len(), filters.stride);
+        let moved = self.above_band.most_moved(filters.below, stride, taps);
+        let share = if peak > 0.0 { moved / peak } else { 0.0 };
+        -20.0 * det::log10(1.0 - (ALWAYS_OFF + share))
+    }
 }
 
 /// The largest size of a signal and of the curve between its samples, for each
@@ -450,6 +487,8 @@ impl Channel {
 /// assert_eq!(so_far.channels[0].sample_peak, 0.5);
 /// assert!(so_far.channels[0].grid4_peak > 0.707);
 /// assert!(so_far.channels[0].true_peak >= so_far.channels[0].grid4_peak);
+/// // The filters still hold the last samples, so nothing is stated about the error.
+/// assert_eq!(so_far.error_db, None);
 /// # Ok::<(), soundkit_meter::MeterError>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -534,14 +573,28 @@ impl TruePeakMeter {
     /// frames ([`Profile::Wide`]) not all points of the grid have been made yet, and
     /// the search is two frames further back. Content above the flat band is known
     /// but for the last 83 or 391 frames.
+    ///
+    /// So while a signal goes on, the true peak is **a lower bound**: a crest among the last
+    /// frames can be some decibels higher. `in_band` and `error_db` are `None` then. They
+    /// are known before the first sound, and again when 166 or 782 frames of silence have
+    /// gone by.
     pub fn snapshot(&self) -> TruePeak {
         let channels: Vec<ChannelPeak> = self.channels.iter().map(Channel::peak).collect();
-        let in_band = channels.iter().all(ChannelPeak::in_band);
+        let is_known = self.channels.iter().all(Channel::is_at_rest);
+        let in_band = is_known.then(|| channels.iter().all(ChannelPeak::in_band));
+        let error_db = (in_band == Some(true)).then(|| {
+            let mut most = 0.0;
+            for (channel, found) in self.channels.iter().zip(&channels) {
+                let error = channel.error_db(&self.filters, found.true_peak);
+                most = det::larger(most, error);
+            }
+            most
+        });
         TruePeak {
             channels,
             flat_to_hz: self.flat_to_hz,
             in_band,
-            error_db: in_band.then_some(ERROR_DB),
+            error_db,
             version: crate::VERSION,
         }
     }
@@ -606,6 +659,33 @@ mod tests {
             channel: 1,
         };
         assert_eq!(error, expected);
+    }
+
+    /// The peak has its right time there too, and nothing else changes.
+    #[test]
+    fn a_peak_is_placed_in_64_bits() {
+        for profile in [Profile::Standard, Profile::Wide] {
+            let config = TruePeakConfig {
+                profile,
+                ..TruePeakConfig::new(192_000, 1)
+            };
+            let start = TruePeakMeter::new(&config).unwrap();
+            // Whole strides, so that the same samples are read above the band.
+            let far = 1i64 << 40;
+            let mut late = start.clone();
+            late.channels[0].next = far;
+            let [found, expected] = [late, start].map(|mut meter| {
+                let mut signal = [0.0; 1_000];
+                signal[600..604].copy_from_slice(&[0.7, 1.0, 0.9, -0.2]);
+                meter.push_interleaved_f64(&signal).unwrap();
+                meter.finish()
+            });
+            let mut moved = expected.clone();
+            moved.channels[0].frame += far as u64;
+            assert_eq!(found, moved);
+            assert_eq!(expected.channels[0].frame, 601);
+            assert!(expected.channels[0].fraction > 0.0);
+        }
     }
 
     /// The flush is as long as the filters ring and no longer: more silence

@@ -27,7 +27,8 @@ impl Peaks {
 pub struct Reading {
     pub channels: Vec<Peaks>,
     pub flat_to_hz: f64,
-    pub in_band: bool,
+    /// `None` when the meter says that it does not know yet.
+    pub in_band: Option<bool>,
     pub error_db: Option<f64>,
     pub dbtp: Option<f64>,
 }
@@ -35,7 +36,8 @@ pub struct Reading {
 impl Reading {
     /// Every number, a missing one as two zeros.
     pub fn numbers(&self) -> Vec<f64> {
-        let mut all = vec![self.flat_to_hz, f64::from(u8::from(self.in_band))];
+        let in_band = self.in_band.map_or(-1.0, |is| f64::from(u8::from(is)));
+        let mut all = vec![self.flat_to_hz, in_band];
         for level in [self.error_db, self.dbtp] {
             all.extend(level.map_or([0.0, 0.0], |level| [1.0, level]));
         }

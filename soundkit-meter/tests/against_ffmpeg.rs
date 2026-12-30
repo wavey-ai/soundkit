@@ -1055,7 +1055,7 @@ fn grid_bound(top: f64) -> f64 {
     -20.0 * (std::f64::consts::FRAC_PI_4 * top).cos().log10()
 }
 
-/// The largest error that this crate states for a true peak, in dB.
+/// The largest error that this crate may state for a signal as short as these, in dB.
 const PROMISED: f64 = 0.001;
 
 fn our_peak(samples: &[f64], rate: u32, profile: Profile) -> TruePeak {
@@ -1084,18 +1084,19 @@ fn peaks(title: &str, rates: &[u32], signals: impl Fn(u32) -> Vec<Known>) {
                 let name = &signal.name;
                 let is_inside = signal.top + signal.fades <= flat;
                 if is_inside {
-                    assert!(peak.in_band, "{name}, {profile:?}: said to be outside");
+                    let is_said = peak.in_band == Some(true);
+                    assert!(is_said, "{name}, {profile:?}: said to be outside");
                     let lowest = -grid_bound(signal.top) - 1e-4;
                     let on_grid = error(on_grid);
                     assert!((lowest..=1e-4).contains(&on_grid), "{name}: {on_grid}");
                 }
                 if let Some(most) = peak.error_db {
-                    assert!(most == PROMISED, "{name}, {profile:?}: {most}");
+                    assert!(most <= PROMISED, "{name}, {profile:?}: {most}");
                     let error = error(found);
                     assert!(error.abs() <= most, "{name}, {profile:?}: {error}");
                 }
                 if profile == Profile::Wide {
-                    stated += usize::from(peak.in_band);
+                    stated += usize::from(peak.in_band == Some(true));
                     grid.add(on_grid, signal.peak_db);
                 }
             }
@@ -1443,7 +1444,7 @@ fn true_peak_of_short_files_and_at_their_ends() {
             name.to_owned(),
             show(&[right], 4),
             show(&[ours], 4),
-            if peak.in_band { "yes" } else { "no" }.to_owned(),
+            if peak.in_band == Some(true) { "yes" } else { "no" }.to_owned(),
             show(&read[..1], 1),
             show(&read[1..2], 4),
             show(&read[2..], 4),

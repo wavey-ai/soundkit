@@ -1,17 +1,20 @@
 //! The size and the place of the true peak of signals inside the flat band. The
 //! right answers are formulas.
 
+use super::curves::impulse;
 use super::signals::{db, edge, in_band, rising_train, three_impulses, PROFILES};
 use super::subject::{Reading, Subject};
 use super::{Check, FULL};
 use crate::hold;
 use soundkit_dsp::signal::{ebu_3341, sine};
 use soundkit_meter::Profile;
+use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 pub const CHECKS: &[Check] = &[
     ("in_band_peaks_are_right", in_band_peaks),
     ("the_peak_stands_where_it_says", places),
+    ("a_flat_crest_is_placed_within_its_width", flat_crests),
     ("rows_of_impulses", rows_of_impulses),
     ("the_search_stays_small", work),
     ("the_same_bits_at_every_rate", every_rate),
@@ -47,8 +50,12 @@ fn in_band_peaks(s: &Subject) -> Result<String, String> {
             );
             let share = c.above_band / known.curve.peak;
             hold!(
-                r.in_band && r.error_db == Some(0.001),
+                r.in_band == Some(true) && r.error_db.is_some_and(|most| most <= PROMISED),
                 "{profile:?}, {name} is inside the band: {r:?}"
+            );
+            hold!(
+                Some(db(1.0 + error).abs()) <= r.error_db,
+                "{profile:?}, {name}: off by more than is stated, {r:?}"
             );
             under = under.min(db(1.0 + error));
             over = over.max(db(1.0 + error));
@@ -101,6 +108,38 @@ fn places(s: &Subject) -> Result<String, String> {
         lines.push(format!(
             "{profile:?}: within {farthest:.5} of a sample; the curve is {lowest:.1e} under \
              its peak there"
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// A crest of a low tone is within 2.5e-5 of its peak over some width, and the meter may
+/// name any time in there. The width is that of the documentation: `0.0011 / f` of a sample
+/// to either side for `f` turns a sample.
+fn flat_crests(s: &Subject) -> Result<String, String> {
+    let mut lines = Vec::new();
+    for turns in [0.02, 0.005, 0.002] {
+        let width = (2.0f64 * 2.5e-5).sqrt() / (2.0 * PI * turns);
+        let mut farthest = 0.0f64;
+        for late in 0..32 {
+            let half = (1.5 / turns).round() * 4.0;
+            let crest = half + f64::from(late) / 32.0;
+            let curve =
+                |t: f64| impulse(turns / 4.0, t - crest) * (2.0 * PI * turns * (t - crest)).cos();
+            let signal: Vec<f64> = (0..2 * half as usize).map(|n| curve(n as f64)).collect();
+            for profile in PROFILES {
+                let c = s.read(&signal, 1, profile)?.channels[0];
+                let gap = (c.time() - crest).abs();
+                hold!(
+                    curve(c.time()) >= 1.0 - OWN && gap <= width,
+                    "{profile:?}, {turns} turns, crest at {crest}: found at {}",
+                    c.time()
+                );
+                farthest = farthest.max(gap);
+            }
+        }
+        lines.push(format!(
+            "{turns} turns a sample: within {farthest:.3} of a sample, and {width:.3} is the width"
         ));
     }
     Ok(lines.join("\n"))
@@ -162,7 +201,11 @@ fn work(s: &Subject) -> Result<String, String> {
     let mut lines = Vec::new();
     for profile in PROFILES {
         let mut most = (0.0f64, 0, 1);
-        let phases = if FULL { &[0.0, 0.1, 0.23][..] } else { &[0.1] };
+        let phases = if FULL {
+            &[0.0, 0.1, 0.388, 0.23][..]
+        } else {
+            &[0.1, 0.388]
+        };
         for (p, q) in [
             (1, 2_400),
             (1, 100),
@@ -176,6 +219,8 @@ fn work(s: &Subject) -> Result<String, String> {
             (5, 12),
             (4, 9),
             (9, 20),
+            // With the phase 0.388 the most that somebody found who looked for it.
+            (8, 49),
         ] {
             for phase in phases {
                 let tone = sine(p, q, 1, 1.0, *phase, FRAMES);

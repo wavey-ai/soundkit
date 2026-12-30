@@ -340,3 +340,21 @@ pub fn with_a_wave_at_half_the_rate(edge: f64, size: f64) -> Curve {
             + size * (PI * (time - 800.0)).cos() * fade(time, 600.0, frames)
     })
 }
+
+/// An impulse in the band with its crest of 1 half way between two samples, and under it
+/// a wave at half the rate that is turned round once, just there. At that place every
+/// sample of the wave adds to the curve. Gives the size of the curve there.
+pub fn a_wave_turned_round(frames: usize, size: f64) -> (Vec<f64>, f64) {
+    let half = frames / 2;
+    let signal = (0..2 * half)
+        .map(|n| {
+            // How many samples lie between this one and the crest.
+            let between = if n < half { half - 1 - n } else { n - half };
+            let sign = if between.is_multiple_of(2) { 1.0 } else { -1.0 };
+            impulse(0.4, n as f64 - (half as f64 - 0.5)) + size * sign
+        })
+        .collect();
+    // sin(pi u) / (pi u) at u = 1/2, 3/2 ... on both sides.
+    let sum: f64 = (0..half).map(|n| 1.0 / (n as f64 + 0.5)).sum();
+    (signal, 1.0 + size * (2.0 / PI) * sum)
+}

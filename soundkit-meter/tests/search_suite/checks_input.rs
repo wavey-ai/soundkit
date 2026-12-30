@@ -36,7 +36,7 @@ fn silence(s: &Subject) -> Result<String, String> {
             );
             // Nothing lies above the band, and 0 is right.
             hold!(
-                r.in_band && r.error_db == Some(0.001),
+                r.in_band == Some(true) && r.error_db.is_some_and(|most| most <= 0.001),
                 "silence is inside the band: {r:?}"
             );
         }
@@ -51,7 +51,7 @@ fn silence(s: &Subject) -> Result<String, String> {
                 let sizes = [c.sample, c.grid4, c.peak];
                 hold!(sizes == [f64::abs(size); 3], "one sample of {size}: {r:?}");
                 hold!(
-                    c.time() == frame as f64 && !r.in_band,
+                    c.time() == frame as f64 && r.in_band == Some(false),
                     "one sample at {frame}: {r:?}"
                 );
             }
