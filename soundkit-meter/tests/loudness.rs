@@ -250,18 +250,16 @@ fn all_stored_filters_are_found_again() {
 }
 
 /// No maths of the standard library, no fused operation and no order of the
-/// compiler's own in the files of the loudness meter.
+/// compiler's own in any source file of the crate.
 #[test]
 #[cfg_attr(
     target_os = "wasi",
     ignore = "reads the source folder, which a sandbox may hide"
 )]
 fn the_sources_keep_the_rule() {
-    let own = ["loudness.rs", "k_weighting.rs", "range.rs", "position.rs"];
     let found = soundkit_dsp::source_rules::check_crate(env!("CARGO_MANIFEST_DIR"), &[]).unwrap();
     let mut breaches: Vec<String> = found
         .iter()
-        .filter(|(file, _)| own.iter().any(|name| file.ends_with(name)))
         .map(|(file, breach)| format!("{file}: {breach}"))
         .collect();
     // The coefficients that the example prints must be the same everywhere too.

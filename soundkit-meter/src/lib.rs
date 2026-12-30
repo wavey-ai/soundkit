@@ -16,6 +16,4 @@ pub mod true_peak;
 mod true_peak_design;
 
 pub use error::{MeterError, LARGEST_SAMPLE};
-// A module that has nothing public yet would warn here.
-#[allow(unused_imports)]
 pub use {k_weighting::*, loudness::*, position::*, range::*, true_peak::*};
