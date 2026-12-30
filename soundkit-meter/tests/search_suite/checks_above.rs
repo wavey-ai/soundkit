@@ -139,7 +139,8 @@ fn bursts_up_to_the_end(profile: Profile) -> Vec<Burst> {
             signal,
         }
     };
-    (0..128).map(burst).collect()
+    let places = if FULL { 0..128 } else { 96..112 };
+    places.map(burst).collect()
 }
 
 /// The content above the band against the reference, at the samples that are read;

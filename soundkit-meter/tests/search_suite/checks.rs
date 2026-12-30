@@ -118,7 +118,8 @@ fn places(s: &Subject) -> Result<String, String> {
 /// to either side for `f` turns a sample.
 fn flat_crests(s: &Subject) -> Result<String, String> {
     let mut lines = Vec::new();
-    for turns in [0.02, 0.005, 0.002] {
+    let all = [0.02, 0.005, 0.002];
+    for turns in all[..if FULL { 3 } else { 1 }].iter().copied() {
         let width = (2.0f64 * 2.5e-5).sqrt() / (2.0 * PI * turns);
         let mut farthest = 0.0f64;
         for late in 0..32 {
