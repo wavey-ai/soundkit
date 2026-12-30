@@ -214,9 +214,19 @@ fn root(z: Complex) -> Complex {
 /// taken; the corners must lie over 0 Hz and under half the rate, the lower one
 /// first.
 ///
-/// The coefficients are `f64`. A corner far under the rate leaves them few
-/// digits for it: the gain near such a corner is off by about
-/// `2e-16 * order / tan(pi hz / rate)^2`.
+/// The coefficients are `f64`. A corner near 0 Hz or near half the rate leaves
+/// them few digits for it, and so does a narrow band. At a corner the gain is
+/// off by at most about
+///
+/// - `2e-16 * order * (1 / t^2 + t^2)` for a low-pass and a high-pass, with
+///   `t = tan(pi hz / rate)`: 5e-10 for the fourth order at 20 Hz and 48 kHz;
+/// - `1e-15 * order / (w s)` for a band-pass, with the width `w` as an angle,
+///   `2 pi (high - low) / rate`, and `s` for the smaller one of the sines of
+///   `2 pi low / rate` and `2 pi high / rate`: 2e-9 for the fourth order from
+///   1,000 to 1,000.1 Hz.
+///
+/// Most designs are 10 times better, and these come from some 28,000 that
+/// were tried, not from a proof.
 pub fn butterworth(order: usize, band: Band, rate: f64) -> Result<Sections, DspError> {
     if order == 0 || order > HIGHEST_ORDER {
         return Err(DspError::Setting {

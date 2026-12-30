@@ -14,6 +14,7 @@ use std::f64::consts::{PI, TAU};
 pub const CHECKS: &[Check] = &[
     ("butterworth_has_its_edge_and_its_order", butterworth_order),
     ("butterworth_is_its_formula_everywhere", butterworth_formula),
+    ("butterworth_is_as_exact_as_it_says", butterworth_exact),
     ("butterworth_is_stable", butterworth_stable),
     ("bell_has_its_gain_and_its_width", bell_shape),
     ("shelf_has_its_two_levels", shelf_shape),
@@ -194,6 +195,59 @@ fn butterworth_formula(s: &Subject) -> Result<String, String> {
     }
     Ok(format!(
         "seven filters at 399 frequencies each: largest error {worst:.1e} of the pass band"
+    ))
+}
+
+/// What the documentation says of the error at the corners, for corners down to
+/// 0.1 Hz from either end of the range and for bands down to 0.01 Hz.
+fn butterworth_exact(s: &Subject) -> Result<String, String> {
+    let rate = 48_000.0;
+    let gain = |order: usize, band: Band, hz: f64| -> Result<f64, String> {
+        let biquads = (s.butterworth)(order, band, rate).map_err(|e| e.to_string())?;
+        let (re, im) = Sections::new(&biquads).gain_at(hz, rate);
+        Ok((re.hypot(im) - 0.5f64.sqrt()).abs())
+    };
+    let count = 1_500;
+    let orders = spread(140, count, 1.0, 65.0);
+    let (near, widths) = (spread(141, count, -1.0, 4.0), spread(142, count, -2.0, 4.0));
+    let mut worst = [0.0f64; 2];
+    for n in 0..count {
+        let order = orders[n] as usize;
+        let from_the_end = 10f64.powf(near[n]);
+        let hz = if n % 2 == 0 {
+            from_the_end
+        } else {
+            0.5 * rate - from_the_end
+        };
+        let t = warped(hz, rate);
+        let stated = 2e-16 * order as f64 * (1.0 / (t * t) + t * t);
+        for band in [Band::LowPass { hz }, Band::HighPass { hz }] {
+            let error = gain(order, band, hz)?;
+            worst[0] = larger(worst[0], error / stated);
+            hold!(
+                error <= stated + 1e-15,
+                "order {order}, {band:?}: off by {error:e}, stated {stated:e}"
+            );
+        }
+        let (low_hz, high_hz) = (hz + 1.0, hz + 1.0 + 10f64.powf(widths[n]));
+        if high_hz > 0.5 * rate - 1.0 {
+            continue;
+        }
+        let angle = |hz: f64| TAU * hz / rate;
+        let sine = angle(low_hz).sin().min(angle(high_hz).sin());
+        let stated = 1e-15 * order as f64 / (angle(high_hz - low_hz) * sine);
+        for hz in [low_hz, high_hz] {
+            let error = gain(order, Band::BandPass { low_hz, high_hz }, hz)?;
+            worst[1] = larger(worst[1], error / stated);
+            hold!(
+                error <= stated + 1e-15,
+                "order {order}, {low_hz} to {high_hz} Hz: off by {error:e}, stated {stated:e}"
+            );
+        }
+    }
+    Ok(format!(
+        "{count} corners: at most {:.2} of what is stated, and {:.2} for a band",
+        worst[0], worst[1]
     ))
 }
 
