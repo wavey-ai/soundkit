@@ -8,10 +8,11 @@ mod loudness_suite;
 mod design_k;
 
 use loudness_suite::checks::{agree, alike_at};
+use loudness_suite::checks_channels::{heard_and_unheard, tone_of_997_hz};
 use loudness_suite::checks_filters::STORED;
 use loudness_suite::ebu::play;
-use loudness_suite::model::{Model, Rules};
-use loudness_suite::signals::{in_band, size, twice};
+use loudness_suite::model::{right, Model, Rules};
+use loudness_suite::signals::{frames, in_band, size, twice};
 use loudness_suite::subject::{reading, Meter, Subject};
 use loudness_suite::{suite, FULL};
 use soundkit_dsp::rng::uniform;
@@ -133,6 +134,55 @@ fn a_signal_in_the_band_reads_alike_at_every_higher_rate() {
         &[96_000]
     };
     println!("{}", alike_at(&Subject::real(), rates, 5.0).unwrap());
+}
+
+/// 3.072 MHz, the highest rate, has a low-pass of 9,601 taps. The suite goes to 768
+/// kHz. Without optimisation this one would take minutes.
+#[test]
+fn ultrasound_is_left_out_at_the_highest_rate() {
+    if !FULL {
+        return;
+    }
+    let rate = 3_072_000;
+    let signal = heard_and_unheard(rate, 0.5);
+    let found = Subject::real()
+        .read(&LoudnessConfig::mono(rate), &signal)
+        .unwrap();
+    assert_eq!(found.blocks, 2);
+    let gap = tone_of_997_hz(&found).unwrap();
+    println!(
+        "997 Hz beside 30 kHz at {rate} Hz: {gap:+.6} LU off, and {:+.6} dB stated",
+        found.k_error_db
+    );
+}
+
+/// A tone of 20 Hz that starts at its crest makes the high-pass swing, which the
+/// steady level leaves out. The meter reads what the signal holds: more than that
+/// level, and the same as the reference.
+#[test]
+fn a_low_tone_that_starts_at_its_crest() {
+    let steady = -0.691 + 10.0 * (0.5 * k_reference_gain(20.0)).log10();
+    let cases: &[(u32, f64)] = if FULL {
+        &[(48_000, 40.0), (192_000, 20.0)]
+    } else {
+        &[(48_000, 5.0)]
+    };
+    for &(rate, seconds) in cases {
+        let config = LoudnessConfig::mono(rate);
+        let [zero, crest] = [0.0, 0.25].map(|turns| {
+            let signal = sine(20, 1, rate, 1.0, turns, frames(rate, seconds));
+            let found = Subject::real().read(&config, &signal).unwrap();
+            if rate == 48_000 {
+                agree("20 Hz", &found, &right(&config, &signal), 1e-9).unwrap();
+            }
+            found.integrated.unwrap() - steady
+        });
+        println!("20 Hz at {rate} Hz for {seconds} s: {zero:+.5} LU from zero, {crest:+.5} from the crest");
+        if FULL {
+            assert!(zero.abs() < 2e-4, "{zero}");
+            assert!((1e-3..2.5e-3).contains(&crest), "{crest}");
+        }
+    }
 }
 
 /// Counts what a thread holds, so that tests beside this one do not matter.

@@ -4,13 +4,13 @@
 
 mod loudness_suite;
 
-use loudness_suite::model::{Index, LowPass, Model, Rules};
+use loudness_suite::model::{Index, LowPass, Model, Rules, Wiring};
 use loudness_suite::subject::{Meter, Reading, Subject};
 use loudness_suite::{suite, FULL};
 use soundkit_dsp::iir::Biquad;
 use soundkit_meter::{
     k_weighting, low_pass_24_khz, positions_from_mask, KDesign, LoudnessConfig, LoudnessMeter,
-    MeterError, Position, Range,
+    MeterError, Position, Range, LARGEST_WEIGHT,
 };
 use std::rc::Rc;
 
@@ -27,12 +27,22 @@ enum Fault {
     LowPassDelayNotCompensated,
     LowPassTailNotFlushed,
     LowPassOf96KHzAt192KHz,
+    LowPassLeftOutOver384KHz,
+    LowPassCutTo2048Taps,
+    LowPassOnTheFirstChannelOnly,
+    SecondChannelReadsTheFirstOver48KHz,
     // Channels.
     SurroundWeightOne,
     LfeCounted,
     BackPairOf71AsSurrounds,
     MonoCountedTwice,
     ChannelsAddedBeforeTheFilter,
+    ChannelsAfterTheEighthLeftOut,
+    SeparateChannelsReadTheSecond,
+    SeparateLengthsOfTwoCompared,
+    SinglePrecisionReadsTheFirst,
+    BadSampleSeenInTwoChannelsOnly,
+    HugeWeightTaken,
     // Blocks.
     HopOf200Ms,
     PartialLastBlockCounted,
@@ -58,7 +68,7 @@ enum Fault {
     RangeAfterAddedSilence,
 }
 
-const ALL: [Fault; 34] = {
+const ALL: [Fault; 44] = {
     use Fault::*;
     [
         HighPassLeftOut,
@@ -70,11 +80,21 @@ const ALL: [Fault; 34] = {
         LowPassDelayNotCompensated,
         LowPassTailNotFlushed,
         LowPassOf96KHzAt192KHz,
+        LowPassLeftOutOver384KHz,
+        LowPassCutTo2048Taps,
+        LowPassOnTheFirstChannelOnly,
+        SecondChannelReadsTheFirstOver48KHz,
         SurroundWeightOne,
         LfeCounted,
         BackPairOf71AsSurrounds,
         MonoCountedTwice,
         ChannelsAddedBeforeTheFilter,
+        ChannelsAfterTheEighthLeftOut,
+        SeparateChannelsReadTheSecond,
+        SeparateLengthsOfTwoCompared,
+        SinglePrecisionReadsTheFirst,
+        BadSampleSeenInTwoChannelsOnly,
+        HugeWeightTaken,
         HopOf200Ms,
         PartialLastBlockCounted,
         StepsRoundedDown,
@@ -207,6 +227,22 @@ fn faulty(fault: Fault) -> Vec<(&'static str, Subject)> {
             };
             return vec![("low_pass_24_khz", s), ("the meter", meter_with(rules))];
         }
+        Fault::LowPassLeftOutOver384KHz => {
+            rules.low_pass = LowPass::LeftOutOver384KHz;
+            s.low_pass = |rate| low_pass_24_khz(rate).filter(|_| rate <= 384_000);
+            return vec![("low_pass_24_khz", s), ("the meter", meter_with(rules))];
+        }
+        Fault::LowPassCutTo2048Taps => {
+            rules.low_pass = LowPass::CutTo2048Taps;
+            s.low_pass = |rate| {
+                let mut taps = low_pass_24_khz(rate)?;
+                taps.iter_mut().skip(2_048).for_each(|tap| *tap = 0.0);
+                Some(taps)
+            };
+            return vec![("low_pass_24_khz", s), ("the meter", meter_with(rules))];
+        }
+        Fault::LowPassOnTheFirstChannelOnly => rules.wiring = Wiring::LowPassOnTheFirstOnly,
+        Fault::SecondChannelReadsTheFirstOver48KHz => rules.wiring = Wiring::SecondReadsTheFirst,
         Fault::SurroundWeightOne => {
             rules.weight = |position| match position {
                 Position::LeftSurround | Position::RightSurround => 1.0,
@@ -232,6 +268,24 @@ fn faulty(fault: Fault) -> Vec<(&'static str, Subject)> {
         }
         Fault::MonoCountedTwice => rules.mono_twice = true,
         Fault::ChannelsAddedBeforeTheFilter => rules.channels_added_first = true,
+        Fault::ChannelsAfterTheEighthLeftOut => rules.wiring = Wiring::EightAtMost,
+        Fault::SeparateChannelsReadTheSecond => rules.wiring = Wiring::SeparateReadTheSecond,
+        Fault::SeparateLengthsOfTwoCompared => rules.wiring = Wiring::SeparateLengthsOfTwo,
+        Fault::SinglePrecisionReadsTheFirst => rules.wiring = Wiring::SinglePrecisionReadsTheFirst,
+        Fault::BadSampleSeenInTwoChannelsOnly => rules.wiring = Wiring::BadSamplesOfTwo,
+        Fault::HugeWeightTaken => {
+            // Taken without a word, and measured with the largest that is good.
+            s.meter = Rc::new(|config| {
+                let mut config = config.clone();
+                for position in &mut config.positions {
+                    if position.weight() > LARGEST_WEIGHT && position.weight().is_finite() {
+                        *position = Position::Weight(LARGEST_WEIGHT);
+                    }
+                }
+                (Subject::real().meter)(&config)
+            });
+            return vec![("the meter", s)];
+        }
         Fault::HopOf200Ms => rules.hop = 2,
         Fault::PartialLastBlockCounted => rules.partial_block = true,
         Fault::StepsRoundedDown => rules.steps_rounded_down = true,

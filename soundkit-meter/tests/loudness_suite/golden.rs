@@ -88,7 +88,9 @@ fn k_weighting(s: &Subject) -> Results {
             .filter_map(|&rate| (s.k_top_error_db)(rate))
             .collect(),
     ));
-    for rate in [50_000, 88_200, 96_000, 176_400, 192_000, 384_000] {
+    for rate in [
+        50_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 3_072_000,
+    ] {
         let taps = (s.low_pass)(rate).unwrap_or_default();
         all.push((format!("low-pass {rate}"), taps));
     }
@@ -98,13 +100,17 @@ fn k_weighting(s: &Subject) -> Results {
 /// Noise that changes its level against a tone.
 fn pair(rate: u32, seconds: f64) -> [Vec<f64>; 2] {
     let tone = tone_exact(rate, seconds);
-    let noise = (0..tone.len())
+    [noise(rate, 7, tone.len()), tone]
+}
+
+/// Noise that changes its level four times in 0.8 s, another for each stream.
+fn noise(rate: u32, stream: u64, frames: usize) -> Vec<f64> {
+    (0..frames)
         .map(|n| {
             let level = [0.5, 0.0625, 0.25, 0.01][n * 5 / rate as usize % 4];
-            level * (2.0 * uniform(u64::from(rate), 7, n as u64) - 1.0)
+            level * (2.0 * uniform(u64::from(rate), stream, n as u64) - 1.0)
         })
-        .collect();
-    [noise, tone]
+        .collect()
 }
 
 /// A tone of the base crate alone: the inputs must be the same bits everywhere
@@ -144,12 +150,16 @@ fn loudness(s: &Subject) -> Results {
         &six,
     );
     for (rate, seconds) in [(88_200, 3.1), (96_000, 3.1), (192_000, 0.8)] {
-        let [noise, _] = pair(rate, seconds);
+        let [left, _] = pair(rate, seconds);
         for ultrasound in [Ultrasound::LeftOut, Ultrasound::Counted] {
             let mut config = LoudnessConfig::mono(rate);
             config.ultrasound = ultrasound;
-            read(format!("mono {rate} {ultrasound:?}"), &config, &noise);
+            read(format!("mono {rate} {ultrasound:?}"), &config, &left);
         }
+        // Other noise in the other channel.
+        let signal = interleave(&[&left, &noise(rate, 8, left.len())]);
+        let name = format!("stereo {rate} LeftOut");
+        read(name, &LoudnessConfig::stereo(rate), &signal);
     }
     // The gates on made-up powers.
     let powers: Vec<f64> = (0..2000).map(|n| uniform(468, 0, n) * 1e-5).collect();

@@ -62,18 +62,18 @@ fn db(gain: f64) -> f64 {
     20.0 * gain.log10()
 }
 
-fn scaled(signal: &[f64], gain: f64) -> Vec<f64> {
+pub fn scaled(signal: &[f64], gain: f64) -> Vec<f64> {
     signal.iter().map(|x| gain * x).collect()
 }
 
 /// Channels of one length as interleaved frames.
-fn interleaved(channels: &[Vec<f64>]) -> Vec<f64> {
+pub fn interleaved(channels: &[Vec<f64>]) -> Vec<f64> {
     (0..channels[0].len())
         .flat_map(|n| channels.iter().map(move |channel| channel[n]))
         .collect()
 }
 
-fn same(what: &str, a: &Reading, b: &Reading) -> Result<(), String> {
+pub fn same(what: &str, a: &Reading, b: &Reading) -> Result<(), String> {
     hold!(a.bits() == b.bits(), "{what}: {a:?} and not {b:?}");
     Ok(())
 }

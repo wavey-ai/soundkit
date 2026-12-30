@@ -20,6 +20,10 @@ pub enum Fault {
     PeakOfTheChannelSum,
     StartTreatedAsPeriodic,
     ChannelsMixedUp,
+    // Channels after the first ones.
+    ChannelsAfterTheEighthLeftOut,
+    SinglePrecisionReadsTheFirst,
+    BadSampleSeenInTwoChannelsOnly,
     // The filters and the grid.
     FewerPointsAtHighRates,
     ProfilesSwapped,
@@ -54,7 +58,7 @@ pub enum Fault {
 }
 
 impl Fault {
-    pub const ALL: [Fault; 33] = {
+    pub const ALL: [Fault; 36] = {
         use Fault::*;
         [
             SecondStageLeftOut,
@@ -64,6 +68,9 @@ impl Fault {
             PeakOfTheChannelSum,
             StartTreatedAsPeriodic,
             ChannelsMixedUp,
+            ChannelsAfterTheEighthLeftOut,
+            SinglePrecisionReadsTheFirst,
+            BadSampleSeenInTwoChannelsOnly,
             FewerPointsAtHighRates,
             ProfilesSwapped,
             SamplesLeftOut,
@@ -330,6 +337,9 @@ impl Model {
         }
         for frame in frames.chunks_exact(channels) {
             for (channel, &sample) in frame.iter().enumerate() {
+                if self.is(Fault::ChannelsAfterTheEighthLeftOut) && channel >= 8 {
+                    break;
+                }
                 self.step(channel, sample);
             }
             if let Some(sum) = &mut self.sum {
@@ -353,7 +363,10 @@ impl Model {
                 channels,
             });
         }
-        let bad = frames.iter().position(|sample| {
+        let bad = frames.iter().enumerate().position(|(place, sample)| {
+            if self.is(Fault::BadSampleSeenInTwoChannelsOnly) && place % channels > 1 {
+                return false;
+            }
             let huge = sample.abs() > LARGEST_SAMPLE && !self.is(Fault::HugeSampleLetThrough);
             huge || (sample.is_nan() && !self.is(Fault::NotANumberLetThrough))
         });
@@ -423,7 +436,12 @@ impl Meter for Model {
     }
 
     fn push_f32(&mut self, frames: &[f32]) -> Result<(), MeterError> {
-        let exact: Vec<f64> = frames.iter().copied().map(f64::from).collect();
+        let mut exact: Vec<f64> = frames.iter().copied().map(f64::from).collect();
+        if self.is(Fault::SinglePrecisionReadsTheFirst) && self.samples.len() > 2 {
+            for frame in exact.chunks_exact_mut(self.samples.len()) {
+                frame.fill(frame[0]);
+            }
+        }
         self.push(&exact)
     }
 

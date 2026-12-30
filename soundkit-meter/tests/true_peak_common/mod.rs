@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod checks;
+pub mod checks_channels;
 pub mod curves;
 pub mod golden;
 pub mod model;
@@ -17,6 +18,7 @@ pub type Check = (&'static str, fn(&Subject) -> Result<String, String>);
 /// The whole suite.
 pub fn suite() -> Vec<Check> {
     let mut all = checks::CHECKS.to_vec();
+    all.extend_from_slice(checks_channels::CHECKS);
     all.extend_from_slice(golden::CHECKS);
     all
 }

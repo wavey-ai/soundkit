@@ -298,7 +298,9 @@ fn low_pass(s: &Subject) -> Result<String, String> {
         largest = largest.max(error);
     }
     let mut report = vec![format!("96 kHz: 301 taps within {largest:.1e} of Table 6")];
-    for rate in [48_048, 50_000, 88_200, 96_000, 176_400, 192_000, 384_000] {
+    for rate in [
+        48_048, 50_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 3_072_000,
+    ] {
         let taps = (s.low_pass)(rate).ok_or("no low-pass")?;
         let model = model::low_pass(rate);
         hold!(taps.len() == model.len(), "{rate} Hz: {} taps", taps.len());

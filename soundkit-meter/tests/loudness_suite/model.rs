@@ -32,6 +32,30 @@ pub enum LowPass {
     NotFlushed,
     /// The taps of 96 kHz at every rate.
     CutoffOf96KHz,
+    /// None over 384 kHz.
+    LeftOutOver384KHz,
+    /// The first 2,048 taps and no more.
+    CutTo2048Taps,
+}
+
+/// What reaches which channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wiring {
+    Right,
+    /// The low-pass runs on the first channel. The others are only delayed.
+    LowPassOnTheFirstOnly,
+    /// Over 48 kHz the second channel gets the samples of the first.
+    SecondReadsTheFirst,
+    /// No channel after the eighth is measured.
+    EightAtMost,
+    /// Of separate channels, all after the second get the samples of the second.
+    SeparateReadTheSecond,
+    /// Only the lengths of the first two separate channels are compared.
+    SeparateLengthsOfTwo,
+    /// In single precision, more than two channels all get the samples of the first.
+    SinglePrecisionReadsTheFirst,
+    /// Bad samples are looked for in the first two channels only.
+    BadSamplesOfTwo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +81,7 @@ pub struct RangeRules {
 pub struct Rules {
     pub filters: fn(u32, KDesign) -> Vec<Biquad>,
     pub low_pass: LowPass,
+    pub wiring: Wiring,
     pub weight: fn(Position) -> f64,
     pub mono_twice: bool,
     pub channels_added_first: bool,
@@ -86,6 +111,7 @@ impl Rules {
         Rules {
             filters: |rate, design| k_weighting(rate, design).expect("a rate with filters"),
             low_pass: LowPass::Right,
+            wiring: Wiring::Right,
             weight: Position::weight,
             mono_twice: false,
             channels_added_first: false,
@@ -282,6 +308,12 @@ impl Model {
             _ if open => vec![],
             LowPass::LeftOut => vec![],
             LowPass::CutoffOf96KHz => low_pass(96_000),
+            LowPass::LeftOutOver384KHz if rate > 384_000 => vec![],
+            LowPass::CutTo2048Taps => {
+                let mut taps = low_pass(rate);
+                taps.iter_mut().skip(2_048).for_each(|tap| *tap = 0.0);
+                taps
+            }
             _ => low_pass(rate),
         };
         let mut weights: Vec<f64> = config
@@ -345,9 +377,18 @@ impl Model {
             0.0
         };
         let early = self.early > 0;
+        let wiring = self.rules.wiring;
+        let second_reads_first = wiring == Wiring::SecondReadsTheFirst && !self.taps.is_empty();
         for (channel, track) in self.tracks.iter_mut().enumerate() {
+            if wiring == Wiring::EightAtMost && channel >= 8 {
+                break;
+            }
             let mut x = if !self.rules.channels_added_first {
-                frame[channel]
+                frame[if second_reads_first && channel == 1 {
+                    0
+                } else {
+                    channel
+                }]
             } else if channel == 0 {
                 first
             } else {
@@ -365,7 +406,11 @@ impl Model {
                 if early {
                     continue;
                 }
-                x = self.taps.iter().zip(&track.line).map(|(t, x)| t * x).sum();
+                x = if wiring == Wiring::LowPassOnTheFirstOnly && channel > 0 {
+                    track.line[self.taps.len() / 2]
+                } else {
+                    self.taps.iter().zip(&track.line).map(|(t, x)| t * x).sum()
+                };
             }
             for (q, past) in self.filters.iter().zip(&mut track.past) {
                 x = step(q, past, x);
@@ -462,7 +507,12 @@ impl Meter for Model {
         }
         // A NaN is not within the limit either.
         let within = |x: &f64| (-LARGEST_SAMPLE..=LARGEST_SAMPLE).contains(x);
-        if let Some(at) = frames.iter().position(|x| !within(x)) {
+        let seen = |at: usize| self.rules.wiring != Wiring::BadSamplesOfTwo || at % channels < 2;
+        let bad = frames
+            .iter()
+            .enumerate()
+            .position(|(at, x)| seen(at) && !within(x));
+        if let Some(at) = bad {
             return Err(MeterError::Sample {
                 frame: self.frames + (at / channels) as u64,
                 channel: at % channels,
@@ -481,7 +531,12 @@ impl Meter for Model {
     }
 
     fn push_f32(&mut self, frames: &[f32]) -> Result<(), MeterError> {
-        let wide: Vec<f64> = frames.iter().map(|&x| f64::from(x)).collect();
+        let mut wide: Vec<f64> = frames.iter().map(|&x| f64::from(x)).collect();
+        if self.rules.wiring == Wiring::SinglePrecisionReadsTheFirst && self.channels > 2 {
+            for frame in wide.chunks_exact_mut(self.channels) {
+                frame.fill(frame[0]);
+            }
+        }
         self.push(&wide)
     }
 
@@ -492,7 +547,11 @@ impl Meter for Model {
                 channels: self.channels,
             });
         }
-        for (channel, samples) in channels.iter().enumerate() {
+        let compared = match self.rules.wiring {
+            Wiring::SeparateLengthsOfTwo => 2,
+            _ => channels.len(),
+        };
+        for (channel, samples) in channels.iter().enumerate().take(compared) {
             if samples.len() != channels[0].len() {
                 return Err(MeterError::ChannelLength {
                     channel,
@@ -501,7 +560,16 @@ impl Meter for Model {
                 });
             }
         }
-        self.push(&super::signals::interleave(channels))
+        let mut channels = channels.to_vec();
+        if self.rules.wiring == Wiring::SeparateReadTheSecond && channels.len() > 2 {
+            let second = channels[1];
+            channels[2..].fill(second);
+        }
+        if self.rules.wiring == Wiring::SeparateLengthsOfTwo {
+            let shortest = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+            channels.iter_mut().for_each(|c| *c = &c[..shortest]);
+        }
+        self.push(&super::signals::interleave(&channels))
     }
 
     fn snapshot(&self) -> Reading {

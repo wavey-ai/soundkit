@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod checks;
+pub mod checks_channels;
 pub mod checks_filters;
 pub mod checks_range;
 pub mod ebu;
@@ -22,6 +23,7 @@ pub fn suite() -> Vec<Check> {
     let mut all = checks_filters::CHECKS.to_vec();
     all.extend_from_slice(checks_range::CHECKS);
     all.extend_from_slice(checks::CHECKS);
+    all.extend_from_slice(checks_channels::CHECKS);
     all.extend_from_slice(golden::CHECKS);
     all
 }
