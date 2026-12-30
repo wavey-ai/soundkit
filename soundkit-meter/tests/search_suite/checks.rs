@@ -3,7 +3,7 @@
 
 use super::signals::{db, edge, in_band, rising_train, three_impulses, PROFILES};
 use super::subject::{Reading, Subject};
-use super::Check;
+use super::{Check, FULL};
 use crate::hold;
 use soundkit_dsp::signal::{ebu_3341, sine};
 use soundkit_meter::Profile;
@@ -158,10 +158,11 @@ pub fn values_for_each_sample(
 /// The search must not ask for more than a few values. The hardest signals are those
 /// that are nearly at their peak all the time.
 fn work(s: &Subject) -> Result<String, String> {
-    const FRAMES: usize = 20_000;
+    const FRAMES: usize = if FULL { 20_000 } else { 5_000 };
     let mut lines = Vec::new();
     for profile in PROFILES {
         let mut most = (0.0f64, 0, 1);
+        let phases = if FULL { &[0.0, 0.1, 0.23][..] } else { &[0.1] };
         for (p, q) in [
             (1, 2_400),
             (1, 100),
@@ -176,8 +177,8 @@ fn work(s: &Subject) -> Result<String, String> {
             (4, 9),
             (9, 20),
         ] {
-            for phase in [0.0, 0.1, 0.23] {
-                let tone = sine(p, q, 1, 1.0, phase, FRAMES);
+            for phase in phases {
+                let tone = sine(p, q, 1, 1.0, *phase, FRAMES);
                 let count = values_for_each_sample(s, profile, &tone)?;
                 hold!(
                     count <= 12.0,
@@ -190,7 +191,7 @@ fn work(s: &Subject) -> Result<String, String> {
         }
         // One level for a long time, after a rise that has no crest of its own.
         let level: Vec<f64> = (0..FRAMES)
-            .map(|n| 0.5 * (n as f64 / 4_000.0).min(1.0))
+            .map(|n| 0.5 * (5.0 * n as f64 / FRAMES as f64).min(1.0))
             .collect();
         let count = values_for_each_sample(s, profile, &level)?;
         hold!(
@@ -227,7 +228,7 @@ fn every_rate(s: &Subject) -> Result<String, String> {
         for known in in_band(profile).iter().step_by(17) {
             let name = &known.curve.name;
             let first = s.read_at(48_000, &known.signal, 1, profile)?;
-            for rate in RATES {
+            for rate in RATES.into_iter().step_by(if FULL { 1 } else { 5 }) {
                 let r = s.read_at(rate, &known.signal, 1, profile)?;
                 let flat = edge(profile) * f64::from(rate);
                 hold!(

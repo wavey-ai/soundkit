@@ -4,7 +4,7 @@
 use super::model::Model;
 use super::signals::{clipped_noise, in_band, interleaved, reference, scaled, PROFILES};
 use super::subject::{Peaks, Reading, Subject};
-use super::Check;
+use super::{Check, FULL};
 use crate::hold;
 use soundkit_dsp::signal::{impulses, white};
 use soundkit_meter::Profile;
@@ -121,7 +121,8 @@ fn ends(s: &Subject) -> Result<String, String> {
                 signals.push((0..n).map(|n| (-by).powi(n)).collect());
             }
         }
-        for from_end in [0.125, 0.7, 1.4, 3.3, 5.6, 9.3] {
+        let places = [0.7, 5.6, 9.3, 0.125, 1.4, 3.3];
+        for from_end in places.into_iter().take(if FULL { 6 } else { 2 }) {
             for centre in [from_end, 149.0 - from_end] {
                 signals.push(impulses(0.45, &[(centre, 1.0)], 150));
             }
@@ -166,7 +167,7 @@ fn ends(s: &Subject) -> Result<String, String> {
 
 fn gain_and_time(s: &Subject) -> Result<String, String> {
     for profile in PROFILES {
-        for seed in 0..4 {
+        for seed in 0..if FULL { 4 } else { 1 } {
             let signal = clipped_noise(40 + seed, 500);
             let r = s.read(&signal, 1, profile)?;
             let c = r.channels[0];
@@ -217,12 +218,16 @@ fn splits(s: &Subject) -> Result<String, String> {
     ]);
     let narrow: Vec<f32> = signal.iter().map(|x| *x as f32).collect();
     let exact: Vec<f64> = narrow.iter().copied().map(f64::from).collect();
-    let sizes = [1, 2, 3, 47, 255, 256, 257, 1_000];
+    let sizes: &[usize] = if FULL {
+        &[1, 2, 3, 47, 255, 256, 257, 1_000]
+    } else {
+        &[1, 47, 257]
+    };
     for profile in PROFILES {
         let whole = s.read(&signal, 3, profile)?;
         let of_narrow = s.read(&exact, 3, profile)?;
         let mut middle: Option<Reading> = None;
-        for size in sizes {
+        for &size in sizes {
             let mut meter = s.meter(48_000, 3, profile)?;
             let mut other = s.meter(48_000, 3, profile)?;
             let mut taken = 0;
@@ -257,7 +262,12 @@ fn channels(s: &Subject) -> Result<String, String> {
         let own: Vec<Vec<f64>> = [3usize, 7, 11, 15, 19, 23, 27, 31, 35, 39]
             .into_iter()
             .enumerate()
-            .map(|(place, n)| scaled(&known[n].signal[..600], 0.5f64.powi(place as i32 % 4)))
+            .map(|(place, n)| {
+                scaled(
+                    &known[n % known.len()].signal[..600],
+                    0.5f64.powi(place as i32 % 4),
+                )
+            })
             .collect();
         for count in [2, 5, 10] {
             for turn in [0, 1] {

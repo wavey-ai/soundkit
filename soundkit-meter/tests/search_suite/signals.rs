@@ -2,6 +2,7 @@
 
 use super::curves::{burst, fade, impulse, noise, sine, train, Curve};
 use super::reference::{numbers_of, Reference, Top};
+use super::FULL;
 use soundkit_dsp::rng::uniform;
 use soundkit_dsp::signal::white;
 use soundkit_meter::Profile;
@@ -101,7 +102,8 @@ pub fn in_band(profile: Profile) -> &'static [Known] {
 fn make_in_band(edge: f64) -> Vec<Known> {
     let mut one_crest: Vec<Curve> = Vec::new();
     let bands = [(0.0, edge), (0.2, 0.26), (0.38, 0.4), (edge - 0.012, edge)];
-    for (n, offset) in OFFSETS.into_iter().enumerate() {
+    let is_taken = |(n, _): &(usize, f64)| FULL || [0, 3, 7, 8].contains(n);
+    for (n, offset) in OFFSETS.into_iter().enumerate().filter(is_taken) {
         for (low, high) in bands {
             // Long enough that what is cut off at the ends is under 1e-5: a cut has
             // content above any band.
@@ -138,7 +140,8 @@ fn make_in_band(edge: f64) -> Vec<Known> {
         (49, 100),
     ] {
         let turns = f64::from(p) / f64::from(q);
-        for offset in [0.0, 0.125, 0.5, 0.0625, 0.1875, 1.0 / 1024.0] {
+        let offsets = [0.125, 0.0, 0.5, 0.0625, 0.1875, 1.0 / 1024.0];
+        for offset in &offsets[..if FULL { 6 } else { 1 }] {
             if turns <= edge - 0.01 {
                 others.push(sine(p, q, 800.0 + offset));
             } else if turns <= edge {

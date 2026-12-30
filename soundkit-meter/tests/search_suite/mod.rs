@@ -19,6 +19,9 @@ use subject::Subject;
 /// A check: its name, and what it finds. `Ok` holds a line for the report.
 pub type Check = (&'static str, fn(&Subject) -> Result<String, String>);
 
+/// Built without optimisation the checks take a part of the signals.
+pub const FULL: bool = !cfg!(debug_assertions);
+
 /// The whole suite.
 pub fn suite() -> Vec<Check> {
     let mut all = checks_input::CHECKS.to_vec();
