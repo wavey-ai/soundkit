@@ -546,6 +546,17 @@ fn equal_keys_keep_their_order(s: &Subject) -> Result<String, String> {
             || format!("{chroma:?}: {best:?} and then {next:?}"),
         )?;
     }
+    // A difference that is no rounding decides: a millionth more of the key that comes later.
+    for minor in [false, true] {
+        let mut later = if minor { s.minor } else { s.major };
+        later.rotate_right(7);
+        let chroma: [f64; 12] =
+            std::array::from_fn(|i| f64::from(u8::from(matches!(i % 6, 1 | 2))) + 1e-6 * later[i]);
+        let (best, next) = (s.key)(&chroma).ok_or("no key")?;
+        ensure(best.minor != minor || best.tonic == 7, || {
+            format!("a millionth more of 7: {best:?} and then {next:?}")
+        })?;
+    }
     Ok("62 rows that two keys and more fit alike".to_owned())
 }
 

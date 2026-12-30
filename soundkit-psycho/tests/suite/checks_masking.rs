@@ -682,8 +682,11 @@ fn the_ends_count_from_50_db_on(s: &Subject) -> Result<String, String> {
     let noise = at_bin(middle(12), 1e-4, reference.len());
     let found = ratio_of(s, &reference, &plus(&reference, &noise), &config())?;
     // Frame 19 is the last that holds a part of the loud tone.
-    ensure(found.frames == 20, || {
-        format!("{} frames count and not 20", found.frames)
+    ensure(found.frames == 20 && found.frames_left_out == 10, || {
+        format!(
+            "{} frames count and not 20, {} do not",
+            found.frames, found.frames_left_out
+        )
     })?;
     // The other way round frame 10 is the first that does, and the last one counts too.
     let back: Vec<f64> = reference.iter().rev().copied().collect();

@@ -504,8 +504,13 @@ fn one_band(
         }
     };
     // The frames whose five and whose four hops lie all on one side of every change.
+    let wide = match fault {
+        Some(Fault::EdgesOfThree) => 3,
+        Some(Fault::EdgesOfEight) => 8,
+        _ => 4,
+    };
     let deep_in = |flags: &[bool], n: usize| {
-        (n.saturating_sub(4)..(n + 5).min(flags.len())).all(|i| flags[i])
+        (n.saturating_sub(wide)..(n + wide + 1).min(flags.len())).all(|i| flags[i])
     };
     let side = |flags: &[bool]| -> (u64, Option<f64>) {
         let values = of(&all, flags);

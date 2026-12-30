@@ -42,7 +42,15 @@ pub const CHECKS: &[Check] = &[
         "what_is_taken_away_has_no_depth",
         what_is_taken_away_has_no_depth,
     ),
+    (
+        "the_window_lets_130_db_through",
+        the_window_lets_130_db_through,
+    ),
     ("a_few_frames_are_no_depth", a_few_frames_are_no_depth),
+    (
+        "the_edges_are_four_frames_wide",
+        the_edges_are_four_frames_wide,
+    ),
     (
         "the_floor_is_that_of_the_loud_twentieth",
         the_floor_is_that_of_the_loud_twentieth,
@@ -453,6 +461,30 @@ fn a_filter_is_as_deep_as_its_curve(s: &Subject) -> Result<String, String> {
     Ok(format!("{} dB from 600 Hz to 8 kHz", shown.join(", ")))
 }
 
+/// A tone that goes away beside another one reads as a cut down to what the window lets
+/// through of that one, 130 dB and more an octave away, and one that comes as so much more.
+fn the_window_lets_130_db_through(s: &Subject) -> Result<String, String> {
+    let count = samples(4.0);
+    let mut config = headphones();
+    config.high_hz = 9500.0;
+    let (low, high) = (tone(2410, 0.25, count), tone(4800, 0.25, count));
+    let half = samples(2.0);
+    let both: Vec<f64> = low.iter().zip(&high).map(|(a, b)| a + b).collect();
+    let late: Vec<f64> = (0..count)
+        .map(|n| if n < half { both[n] } else { low[n] })
+        .collect();
+    let keys = flags(&config, count, |t| t >= 2.0);
+    let of = |with: &[f64], without: &[f64]| -> Result<f64, String> {
+        let (with, without) = (stereo(with, with), stereo(without, without));
+        let found = changed(s, &with, &without, &config, &keys)?;
+        some("on", band_at(&found.ears[0], 4800.0).on_db)
+    };
+    let (gone, come) = (of(&late, &both)?, of(&both, &low)?);
+    near("gone", gone, -130.0, 10.0)?;
+    near("come", come, 130.0, 10.0)?;
+    Ok(format!("{gone:.1} and {come:.1} dB"))
+}
+
 /// A move after which nothing is left has no depth in dB. The few frames at its edge that
 /// still hold some of the loud part must not stand for it.
 fn what_is_taken_away_has_no_depth(s: &Subject) -> Result<String, String> {
@@ -555,6 +587,13 @@ fn what_is_taken_away_has_no_depth(s: &Subject) -> Result<String, String> {
         6.0206,
         1e-6,
     )?;
+    // From nothing to nothing is no step.
+    let nothing = vec![0.0; 2 * count];
+    let found = changed(s, &nothing, &stereo(&noise, &noise), &config, &keys)?;
+    let band = band_at(&found.ears[0], 1500.0);
+    ensure(band.steps == 0 && band.gone, || {
+        format!("{} steps from nothing to nothing", band.steps)
+    })?;
     Ok("nothing left, for all the time, a quarter and three quarters".to_owned())
 }
 
@@ -617,6 +656,45 @@ fn a_few_frames_are_no_depth(s: &Subject) -> Result<String, String> {
         near("a third", some("depth", band.depth_db)?, -12.0412, 0.01)?;
     }
     Ok("a cut in soft parts has no depth".to_owned())
+}
+
+/// Four frames next to a change hold some of the other side. Eleven such frames count here,
+/// and as many or one more that lie between them.
+fn the_edges_are_four_frames_wide(s: &Subject) -> Result<String, String> {
+    let config = headphones();
+    let hop = config.hop();
+    let hops = 124;
+    let noise = white(84, hops * hop);
+    let loud = |n: usize| (0..20).contains(&(n / hop)) || (60..80).contains(&(n / hop));
+    // On where the middle of a frame is not in a loud part.
+    let on: Vec<bool> = (0..config.frames_in(hops * hop))
+        .map(|n| !loud((n + 2) * hop))
+        .collect();
+    for (burst, right) in [(4, None), (5, Some(-12.0412))] {
+        // The burst starts seven frames after the last change. Its first and its last hop reach
+        // six frames further on together, and it counts in seven more than it has hops.
+        let without: Vec<f64> = (0..hops * hop)
+            .flat_map(|n| {
+                let heard = loud(n) || (89..89 + burst).contains(&(n / hop));
+                [noise[n] * if heard { 1.0 } else { 0.001 }; 2]
+            })
+            .collect();
+        let with: Vec<f64> = (0..hops * hop)
+            .flat_map(|n| [without[2 * n] * if loud(n) { 1.0 } else { 0.25 }; 2])
+            .collect();
+        let found = changed(s, &with, &without, &config, &Keys::Flags(on.clone()))?;
+        for band in &found.ears[0] {
+            ensure(band.frames_on == 18 + burst as u64, || {
+                format!("{} frames for a burst of {burst}", band.frames_on)
+            })?;
+            match (band.depth_db, right) {
+                (None, None) => {}
+                (Some(depth), Some(right)) => near("the depth", depth, right, 1e-4)?,
+                (depth, _) => return Err(format!("a burst of {burst} hops: {depth:?}")),
+            }
+        }
+    }
+    Ok("11 frames between 11 at the edges say nothing, 12 do".to_owned())
 }
 
 /// The floor lies 40 dB under the 95th percentile of the version without the move.

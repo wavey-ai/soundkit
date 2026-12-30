@@ -32,7 +32,7 @@ faults! {
     ContourEndsRunOn WeightsTurned WeightsOfAmplitude WeightsAgainstThePhon
     RoexNotNormalised RoexSumsToOne RoexOneSided RoexErbOfTheBin RoexExponentialOnly
     RoexCentresOverHertz RoexLastLeftOut KeysRotated KeyWithoutTheMeans KeyTurnedTheOtherWay
-    KeyMajorOnly KeyForSilence KeysByRounding;
+    KeyMajorOnly KeyForSilence KeysByRounding KeysAlikeByAThousandth;
     /// Masking, frame by frame, and the ratio of a noise to it.
     MASKING:
     SpreadingTurned SpreadingWithoutItsShift OffsetsSwapped BandsCountedFromOne
@@ -44,7 +44,7 @@ faults! {
     BandsUpToAnyFrequency LastBandLeftOut
     ForwardFedWithTheQuiet
     MaskOfTheTest RatioOfSums MeanOfDecibels QuietFramesCount PausesLeftOut
-    EndsAt48Decibels EndsAt45Decibels GateByTheTest
+    EndsAt48Decibels EndsAt45Decibels OnlyTheFrontLeftOut GateByTheTest
     DisturbedByTheMean DisturbedFromZero DifferenceOfPowers;
     /// Speakers, the head and the levels at the ears.
     LISTENING:
@@ -58,7 +58,8 @@ faults! {
     DepthOfOnOnly DepthOfMeans WithAndWithoutSwapped StepOfHalfASecond StepOverTheRamp
     StepWithItsSign LargestStepIsTheMaximum MedianStepIsTheMean NotSmoothed SmoothedToTheEnds
     NothingGated GateOfTheLoudest GateOfBothSides GateByTheOther GateOfTheNinetieth
-    GoneFramesSkipped EdgesWillDo LargestWithoutItsSign EnvelopeOfLines EnvelopeAtTheStart
+    GoneFramesSkipped EdgesWillDo EdgesOfThree EdgesOfEight
+    LargestWithoutItsSign EnvelopeOfLines EnvelopeAtTheStart
     PlaceForgotten EveryMoveIsAChange ChangeFromFourTenths FewFramesWillDo OnFromAHalf;
 }
 
@@ -701,7 +702,11 @@ fn ratio(
         band_db: bands.map(level),
         disturbed_share: (frames > 0).then(|| disturbed as f64 / frames as f64),
         frames: frames as u64,
-        frames_left_out: (masks.len() - frames) as u64,
+        frames_left_out: if is(Fault::OnlyTheFrontLeftOut) {
+            counted.first().map_or(0, |first| *first as u64)
+        } else {
+            (masks.len() - frames) as u64
+        },
     })
 }
 
@@ -755,10 +760,10 @@ fn key(chroma: &[f64; 12], fault: Option<Fault>) -> Option<(Fit, Fit)> {
             });
         }
     }
-    let alike = if is(Fault::KeysByRounding) {
-        0.0
-    } else {
-        1e-12
+    let alike = match fault {
+        Some(Fault::KeysByRounding) => 0.0,
+        Some(Fault::KeysAlikeByAThousandth) => 1e-3,
+        _ => 1e-12,
     };
     let mut best = || {
         let highest = fits.iter().map(|fit| fit.correlation).fold(-1.0, f64::max);

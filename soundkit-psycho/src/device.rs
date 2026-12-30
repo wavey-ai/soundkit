@@ -33,8 +33,9 @@
 //!   from 6.3 dB weaker at 20 cm to 7.5 dB stronger at 32 cm. Read more than one
 //!   distance before anything is made of a figure there.
 //! - Frames of 85 ms, smoothed over five, show no transient.
-//! - **A sound that the move adds where there was none is in no figure**, since there is
-//!   nothing to hold it against. [`noise_to_mask`](crate::masking::noise_to_mask) finds it.
+//! - **A sound that the move adds where there was none has nothing to be held against.** Beside
+//!   other sounds it is held against what the window lets through and reads as some 130 dB; in
+//!   silence it is in no figure. [`noise_to_mask`](crate::masking::noise_to_mask) finds it.
 //! - Nothing is masked here, and the threshold in quiet is not looked at: a change in a band
 //!   that is inaudible counts like any other.
 //!
@@ -304,7 +305,7 @@ pub enum Bands {
     /// Plain sums of the bins in a band one ERB wide. The edges are sharp, but the window
     /// spreads a tone over some four bins of 12 Hz: one that lies on an edge has a part of its
     /// power on either side, half and half at worst. Under some 200 Hz a band is not much wider
-    /// than a tone, so that most tones there lie in two bands.
+    /// than a tone, so that this is common there.
     Rectangular,
     /// The ear's own filters, [`RoexBank`]. They overlap, so a strong band shows in its
     /// neighbours, as in the ear.
@@ -746,8 +747,8 @@ fn wet_at(points: &[EnvelopePoint], frame: i64) -> f64 {
 /// frame in which it leaves nothing at all lies under every other one: where the median falls
 /// on such a frame there is no figure, and `gone` says so.
 ///
-/// Where the version without the move has nothing, there is nothing to compare. A sound that
-/// the move adds in such a place is in no figure.
+/// Where the version without the move is silent there is nothing to compare, so a sound that
+/// the move adds to silence is in no figure.
 ///
 /// There is no figure either when only the edges of a time count. Frames within four of a
 /// change hold some of either side. If the rest of the time is for the most part too soft to
