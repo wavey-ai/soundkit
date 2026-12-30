@@ -13,6 +13,17 @@ use true_peak_common::{is_about_bits, suite};
 fn faulty(fault: Fault, spelling: usize) -> Subject {
     let mut subject = Subject::real();
     let (file, old, new) = match fault {
+        Fault::FusedSumInTheSource if spelling == 1 => (
+            "search.rs",
+            "let value = dot(&TAPS.rows[middle], points);",
+            "let mut value = 0.0f64; for (tap, x) in TAPS.rows[middle].iter().zip(points) \
+             { value = tap.mul_add(*x, value); }",
+        ),
+        Fault::FusedSumInTheSource if spelling == 2 => (
+            "residual.rs",
+            "let back = dot(taps, half_way);",
+            "let back: f64 = taps.iter().zip(half_way).map(|(tap, x)| tap * x).sum();",
+        ),
         Fault::FusedSumInTheSource => (
             "true_peak.rs",
             "let between = dot(&filters.first, window);",
@@ -26,8 +37,8 @@ fn faulty(fault: Fault, spelling: usize) -> Subject {
         ),
         Fault::FloatMaxInTheSource => (
             "true_peak.rs",
-            "det::larger(self.between_peak, between.abs())",
-            "self.between_peak.max(between.abs())",
+            "det::larger(self.sample.size, self.between.size)",
+            "self.sample.size.max(self.between.size)",
         ),
         _ => {
             subject.make = Rc::new(move |config: &TruePeakConfig| {

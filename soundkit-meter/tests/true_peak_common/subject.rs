@@ -87,6 +87,8 @@ impl Subject {
                     "true_peak_design.rs",
                     include_str!("../../src/true_peak_design.rs"),
                 ),
+                ("search.rs", include_str!("../../src/search.rs")),
+                ("residual.rs", include_str!("../../src/residual.rs")),
             ]
             .map(|(name, text)| (name, text.to_owned()))
             .to_vec(),

@@ -80,8 +80,9 @@ pub fn same(what: &str, a: &Reading, b: &Reading) -> Result<(), String> {
 
 fn sources_keep_the_rule(s: &Subject) -> Result<String, String> {
     for (name, text) in &s.sources {
-        // `take` and its like are on the list or defined in the files.
-        let found = source_rules::check(text);
+        // `take` and its like are on the list or defined in the files. These two are
+        // defined in another of them.
+        let found = source_rules::check_with(text, &["see", "look"]);
         let found: Vec<String> = found.iter().map(ToString::to_string).collect();
         hold!(found.is_empty(), "{name}: {}", found.join("; "));
     }

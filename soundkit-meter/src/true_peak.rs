@@ -1,18 +1,40 @@
 //! True peak.
 //!
 //! Between two samples the curve that they stand for can rise higher than
-//! either. This meter computes three more values in every gap, at 1/4, 1/2 and
-//! 3/4 of it, and reports the largest size among them and the samples: the
-//! figure that ITU-R BS.1770-6 (12/2026), Annex 2, describes. The wording of
-//! that annex is the one of BS.1770-5. EBU Tech 3341 (version 4, November
-//! 2023), section 2.6, sets the tolerances, and the tests hold the meter to
-//! them.
+//! either. This meter gives three figures for that, from the plainest to the
+//! right one:
 //!
-//! # What the figure can miss
+//! - [`ChannelPeak::sample_peak`], the largest sample;
+//! - [`ChannelPeak::grid4_peak`], the largest value on a grid of four points a
+//!   sample: the figure that ITU-R BS.1770-6 (12/2026), Annex 2, describes. The
+//!   wording of that annex is the one of BS.1770-5;
+//! - [`ChannelPeak::true_peak`], **the largest absolute value of the continuous
+//!   curve through the samples after the meter's first filter, which is flat to
+//!   [`TruePeak::flat_to_hz`]**, and where it stands.
 //!
-//! A crest that falls between two of the points is read too low. For a signal
-//! with nothing above `f` times its rate, inside the flat band of the
-//! [`Profile`], the reading is at most
+//! EBU Tech 3341 (version 4, November 2023), section 2.6, sets the tolerances,
+//! and the tests hold the meter to them.
+//!
+//! # What the true peak can miss
+//!
+//! For a signal with nothing above the flat band of the [`Profile`] the figure is
+//! within **0.001 dB** of the true peak, over or under, at every rate. The
+//! largest error found is a thirtieth of that.
+//!
+//! A signal with content above that band has no such bound, and no meter can give
+//! one: the curve through samples that go up and down in turn, with one of them
+//! left out, rises higher the longer they do it. There the figure is still exactly
+//! what the sentence above says. Against the curve of the samples without any
+//! filter it can be off either way. So the meter looks whether there is such
+//! content. [`ChannelPeak::above_band_peak`] is its largest size,
+//! [`TruePeak::in_band`] says whether it is small enough to leave the figure alone,
+//! and only then does [`TruePeak::error_db`] state an error.
+//!
+//! # What the grid can miss
+//!
+//! A crest that falls between two points of the grid is read too low by
+//! `grid4_peak`. For a signal with nothing above `f` times its rate, inside the
+//! flat band, that reading is at most
 //!
 //! ```text
 //! -20 log10(cos(pi f / 4)) dB
@@ -31,8 +53,16 @@
 //! sets the band, see [`Profile`]. The second has 20 taps. All sums go through
 //! [`soundkit_dsp::kernel::dot`] over the whole row of taps, with zeros where
 //! the signal has not started or has ended.
+//!
+//! On that grid a search follows that knows how high the curve can rise in each
+//! gap, from the highest frequency that the first filter lets through. It leaves
+//! every gap that cannot hold the peak, and halves the others until they cannot
+//! either. This is no search around the highest points of the grid: the peak need
+//! not lie next to one of them.
 
 use crate::error::{MeterError, LARGEST_SAMPLE};
+use crate::residual::Residual;
+use crate::search::{Highest, Search, PLACES, REACH};
 use crate::true_peak_design::{
     half_way_taps, SECOND_HALF_LENGTH, STANDARD_HALF_LENGTH, WIDE_HALF_LENGTH,
 };
@@ -44,6 +74,18 @@ const MOST_CHANNELS: usize = 65_535;
 /// The frames that are worked on at a time. It bounds the work space and has
 /// no influence on any result.
 const BLOCK: usize = 256;
+
+/// Times are counted in this part of a sample: 128 places in each of four gaps.
+const SAMPLE: i64 = 4 * PLACES as i64;
+
+/// The error that is stated for a signal inside the flat band, in dB.
+const ERROR_DB: f64 = 0.001;
+/// Content above the flat band counts as nothing up to this share of the true
+/// peak, 92 dB under it. The ripple of the filter leaves 4e-6 of a signal inside the
+/// band, and 9e-6 of a tone at its very end. A wave above the band moves the curve by
+/// at most twice the size that is read of it, which is 0.0005 dB here. Many waves can
+/// add up to more in theory; no signal made for that came over 0.0001 dB.
+const NEXT_TO_NOTHING: f64 = 2.5e-5;
 
 /// How far up the meter hears.
 ///
@@ -65,6 +107,23 @@ impl Profile {
         match self {
             Self::Standard => STANDARD_HALF_LENGTH,
             Self::Wide => WIDE_HALF_LENGTH,
+        }
+    }
+
+    /// The end of the flat band in parts of the rate. What the first filter leaves
+    /// ends as far over half the rate as this lies under it.
+    fn flat_to(self) -> f64 {
+        match self {
+            Self::Standard => 0.4535,
+            Self::Wide => 0.49,
+        }
+    }
+
+    /// Content above the flat band is read at one sample in this many.
+    fn stride(self) -> i64 {
+        match self {
+            Self::Standard => 4,
+            Self::Wide => 16,
         }
     }
 }
@@ -92,7 +151,8 @@ impl TruePeakConfig {
     }
 }
 
-/// The peaks of one channel, as factors of full scale. They can be over 1.
+/// The peaks of one channel, as factors of full scale. They can be over 1. Each
+/// is at least as large as the one before it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ChannelPeak {
@@ -101,6 +161,32 @@ pub struct ChannelPeak {
     /// The largest size at four times the rate, the samples included: what a
     /// meter after BS.1770 reports as true peak. Never under `sample_peak`.
     pub grid4_peak: f64,
+    /// The largest size of the curve between and at the samples. Never under
+    /// `grid4_peak`.
+    pub true_peak: f64,
+    /// The frame at which the true peak stands or which it follows, counted from 0.
+    /// Zero for silence. The curve rings on for a moment, so this can lie a little
+    /// behind the last frame.
+    pub frame: u64,
+    /// How far behind that frame the true peak stands, in frames: from 0 up to but
+    /// not 1, in steps of 1/512. `frame + fraction` is its time.
+    ///
+    /// The curve starts to ring before the first sample. A peak that stands there
+    /// has `frame` 0 and a fraction **under zero**.
+    ///
+    /// Where the curve is equally high at several places, this is one of them.
+    pub fraction: f64,
+    /// The largest size of the content that lies above the flat band, which the
+    /// curve holds only in part or not at all. It is read at some of the samples
+    /// and can be up to a fifth larger between them.
+    pub above_band_peak: f64,
+}
+
+impl ChannelPeak {
+    /// Whether the content above the flat band is too small to matter.
+    fn in_band(&self) -> bool {
+        self.above_band_peak <= NEXT_TO_NOTHING * self.true_peak
+    }
 }
 
 /// What a [`TruePeakMeter`] has found.
@@ -113,13 +199,30 @@ pub struct ChannelPeak {
 pub struct TruePeak {
     /// One entry for each channel, in their order.
     pub channels: Vec<ChannelPeak>,
+    /// The end of the flat band in hertz. The true peak is that of the content up
+    /// to here.
+    pub flat_to_hz: f64,
+    /// Whether the signal lies inside the flat band in every channel: what is above
+    /// it is at most 1/40,000 of the true peak, 92 dB under it.
+    ///
+    /// A signal that begins or ends with a jump has content above any band.
+    pub in_band: bool,
+    /// The most by which a true peak can be off, in dB, over or under: 0.001 when
+    /// `in_band`. `None` when not, because then there is no bound.
+    pub error_db: Option<f64>,
     /// The crate that measured, with its version.
     pub version: &'static str,
 }
 
 impl TruePeak {
-    /// The largest [`ChannelPeak::grid4_peak`] of all channels in dBTP, which
-    /// is dB relative to full scale. `None` for silence.
+    /// The largest [`ChannelPeak::true_peak`] of all channels in dBTP, which is dB
+    /// relative to full scale. `None` for silence.
+    pub fn dbtp(&self) -> Option<f64> {
+        level(self.channels.iter().map(|channel| channel.true_peak))
+    }
+
+    /// The largest [`ChannelPeak::grid4_peak`] of all channels in dBTP. `None` for
+    /// silence.
     ///
     /// BS.1770-6 gives the unit dBTP to meters that work at 192 kHz or more.
     /// For a signal under 48 kHz four times its rate is less than that; the
@@ -146,18 +249,38 @@ fn level(peaks: impl Iterator<Item = f64>) -> Option<f64> {
     det::db_from_power(largest).map(|db| 2.0 * db)
 }
 
-/// The filters, each as the taps of its half-way phase.
+/// The filters, each as the taps of its half-way phase, and the search.
 #[derive(Clone, Debug)]
 struct Filters {
     first: Vec<f64>,
     second: Vec<f64>,
+    search: Search,
+    /// One sample in this many is read for content above the flat band.
+    stride: i64,
 }
 
 impl Filters {
-    /// The frames of silence after which no value is left that the last sample
-    /// has a part in.
+    fn new(profile: Profile) -> Self {
+        Self {
+            first: half_way_taps(profile.half_length()),
+            second: half_way_taps(SECOND_HALF_LENGTH),
+            // The first filter closes at `1 - flat_to` turns a sample. A step of
+            // the grid is a quarter of a sample.
+            search: Search::new((1.0 - profile.flat_to()) / 4.0),
+            stride: profile.stride(),
+        }
+    }
+
+    /// The frames of silence after which no value of the grid is left that the last
+    /// sample has a part in.
     fn ringing(&self) -> usize {
         self.first.len() + self.second.len() / 2 - 1
+    }
+
+    /// The same for all that is measured. The way through the first filter and back
+    /// takes longest, and the search needs two frames more than the grid.
+    fn silence(&self) -> usize {
+        Ord::max(self.ringing() + 2, 2 * self.first.len() - 2)
     }
 }
 
@@ -166,68 +289,152 @@ impl Filters {
 struct Channel {
     /// The last samples, one fewer than the first filter has taps.
     samples: Vec<f64>,
+    /// The last values half way between two samples, as many.
+    half_way: Vec<f64>,
     /// The last values at twice the rate, one fewer than the second has.
     doubled: Vec<f64>,
-    sample_peak: f64,
-    /// The largest size of a value that is not a sample.
-    between_peak: f64,
+    /// The last points of the grid, one fewer than the search looks at.
+    grid: Vec<f64>,
+    /// The number of the next sample.
+    next: i64,
+    /// The largest sample.
+    sample: Highest,
+    /// The largest value of the grid that is not a sample.
+    between: Highest,
+    /// What the search has found. It goes over the grid in the order of time and
+    /// knows of no value ahead of it, so it finds the same however the signal is
+    /// cut.
+    curve: Highest,
+    above_band: Residual,
+    /// How many values of the curve the search has asked for.
+    #[cfg(any(test, feature = "testing"))]
+    curve_values: u64,
 }
 
 /// Space for one block of one channel, history first.
 #[derive(Clone, Debug, Default)]
 struct Work {
     samples: Vec<f64>,
+    half_way: Vec<f64>,
     doubled: Vec<f64>,
+    grid: Vec<f64>,
+}
+
+/// Puts the history in front of a block.
+fn begin(work: &mut Vec<f64>, history: &[f64]) {
+    work.clear();
+    work.extend_from_slice(history);
+}
+
+/// Keeps the end of a block as the history of the next.
+fn keep(work: &[f64], history: &mut [f64]) {
+    history.copy_from_slice(&work[work.len() - history.len()..]);
 }
 
 impl Channel {
     fn new(filters: &Filters) -> Self {
         Self {
             samples: vec![0.0; filters.first.len() - 1],
+            half_way: vec![0.0; filters.first.len() - 1],
             doubled: vec![0.0; filters.second.len() - 1],
-            sample_peak: 0.0,
-            between_peak: 0.0,
+            grid: vec![0.0; REACH - 1],
+            next: 0,
+            sample: Highest::default(),
+            between: Highest::default(),
+            curve: Highest::default(),
+            above_band: Residual::default(),
+            #[cfg(any(test, feature = "testing"))]
+            curve_values: 0,
         }
     }
 
-    /// Runs the next samples through both filters.
+    /// Runs the next samples through both filters and the search.
     fn take(&mut self, filters: &Filters, work: &mut Work, next: impl Iterator<Item = f64>) {
-        work.samples.clear();
-        work.samples.extend_from_slice(&self.samples);
+        begin(&mut work.samples, &self.samples);
         work.samples.extend(next);
-        work.doubled.clear();
-        work.doubled.extend_from_slice(&self.doubled);
-        for sample in &work.samples[self.samples.len()..] {
-            self.sample_peak = det::larger(self.sample_peak, sample.abs());
+        begin(&mut work.half_way, &self.half_way);
+        begin(&mut work.doubled, &self.doubled);
+        begin(&mut work.grid, &self.grid);
+        let samples = self.next..;
+        for (number, sample) in samples.zip(&work.samples[self.samples.len()..]) {
+            self.sample.see(sample.abs(), SAMPLE * number);
+            self.above_band.see(*sample, number);
         }
+
+        // The windows below are counted by the number of their last sample.
         let half = filters.first.len() / 2;
-        for window in work.samples.windows(filters.first.len()) {
+        let windows = (self.next..).zip(work.samples.windows(filters.first.len()));
+        for (number, window) in windows {
             // Between the two samples in the middle, behind the left one.
             let between = dot(&filters.first, window);
-            self.between_peak = det::larger(self.between_peak, between.abs());
+            let left = number - half as i64;
+            self.between.see(between.abs(), SAMPLE * left + SAMPLE / 2);
+            work.half_way.push(between);
             work.doubled.push(window[half - 1]);
             work.doubled.push(between);
         }
+        // The first sample of a window has all values half way around it now.
+        let windows = work.samples.windows(filters.first.len());
+        let windows = windows.zip(work.half_way.windows(filters.first.len()));
+        for (number, (window, half_way)) in (self.next..).zip(windows) {
+            let first = number - filters.first.len() as i64 + 1;
+            let above_band = &mut self.above_band;
+            above_band.read(first, filters.stride, window[0], &filters.first, half_way);
+        }
+
+        // The time of the last point in a window at twice the rate, which moves on
+        // by half a sample at a time.
+        let mut time = SAMPLE * (self.next - half as i64);
+        let to_middle = filters.second.len() / 2;
         for window in work.doubled.windows(filters.second.len()) {
             let between = dot(&filters.second, window);
-            self.between_peak = det::larger(self.between_peak, between.abs());
+            let left = time - to_middle as i64 * (SAMPLE / 2);
+            self.between.see(between.abs(), left + SAMPLE / 4);
+            work.grid.push(window[to_middle - 1]);
+            work.grid.push(between);
+            time += SAMPLE / 2;
         }
-        let old = work.samples.len() - self.samples.len();
-        self.samples.copy_from_slice(&work.samples[old..]);
-        let old = work.doubled.len() - self.doubled.len();
-        self.doubled.copy_from_slice(&work.doubled[old..]);
+
+        // The same for the last point in a window of the grid.
+        let mut time = SAMPLE * (self.next - half as i64) - to_middle as i64 * (SAMPLE / 2);
+        for window in work.grid.windows(REACH) {
+            self.curve.see(window[REACH - 1].abs(), time);
+            let gap = time - (REACH / 2) as i64 * (SAMPLE / 4);
+            let _values = filters.search.look(window, gap, &mut self.curve);
+            #[cfg(any(test, feature = "testing"))]
+            {
+                self.curve_values += _values;
+            }
+            time += SAMPLE / 4;
+        }
+
+        self.next += (work.samples.len() - self.samples.len()) as i64;
+        keep(&work.samples, &mut self.samples);
+        keep(&work.half_way, &mut self.half_way);
+        keep(&work.doubled, &mut self.doubled);
+        keep(&work.grid, &mut self.grid);
     }
 
     fn peak(&self) -> ChannelPeak {
+        // While the signal goes on, samples and points of the grid are known that
+        // the search has not come to.
+        let mut highest = self.curve;
+        highest.see(self.between.size, self.between.at);
+        highest.see(self.sample.size, self.sample.at);
+        let frame = Ord::max(highest.at, 0) / SAMPLE;
         ChannelPeak {
-            sample_peak: self.sample_peak,
-            grid4_peak: det::larger(self.sample_peak, self.between_peak),
+            sample_peak: self.sample.size,
+            grid4_peak: det::larger(self.sample.size, self.between.size),
+            true_peak: highest.size,
+            frame: frame as u64,
+            fraction: (highest.at - SAMPLE * frame) as f64 / SAMPLE as f64,
+            above_band_peak: self.above_band.largest,
         }
     }
 }
 
 /// The largest size of a signal and of the curve between its samples, for each
-/// channel on its own. The [module](self) states what the figure can miss.
+/// channel on its own. The [module](self) states what the figures can miss.
 ///
 /// The signal comes in pieces of any length. How it is cut has no influence:
 /// the results are the same bits. The meter keeps the last few hundred samples
@@ -244,6 +451,7 @@ impl Channel {
 /// let so_far = meter.snapshot();
 /// assert_eq!(so_far.channels[0].sample_peak, 0.5);
 /// assert!(so_far.channels[0].grid4_peak > 0.707);
+/// assert!(so_far.channels[0].true_peak >= so_far.channels[0].grid4_peak);
 /// # Ok::<(), soundkit_meter::MeterError>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -251,6 +459,7 @@ pub struct TruePeakMeter {
     filters: Filters,
     channels: Vec<Channel>,
     frames: u64,
+    flat_to_hz: f64,
     work: Work,
 }
 
@@ -267,14 +476,12 @@ impl TruePeakMeter {
                 channels: config.channels,
             });
         }
-        let filters = Filters {
-            first: half_way_taps(config.profile.half_length()),
-            second: half_way_taps(SECOND_HALF_LENGTH),
-        };
+        let filters = Filters::new(config.profile);
         Ok(Self {
             channels: vec![Channel::new(&filters); config.channels],
             filters,
             frames: 0,
+            flat_to_hz: config.profile.flat_to() * f64::from(config.rate),
             work: Work::default(),
         })
     }
@@ -326,23 +533,41 @@ impl TruePeakMeter {
     ///
     /// Every sample taken counts. The values between the samples need samples
     /// on both sides, so among the last 46 frames ([`Profile::Standard`]) or 200
-    /// frames ([`Profile::Wide`]) not all of them have been made yet.
+    /// frames ([`Profile::Wide`]) not all points of the grid have been made yet, and
+    /// the search is two frames further back. Content above the flat band is known
+    /// but for the last 83 or 391 frames.
     pub fn snapshot(&self) -> TruePeak {
+        let channels: Vec<ChannelPeak> = self.channels.iter().map(Channel::peak).collect();
+        let in_band = channels.iter().all(ChannelPeak::in_band);
         TruePeak {
-            channels: self.channels.iter().map(Channel::peak).collect(),
+            channels,
+            flat_to_hz: self.flat_to_hz,
+            in_band,
+            error_db: in_band.then_some(ERROR_DB),
             version: crate::VERSION,
         }
     }
 
     /// The result of the whole signal. Behind it the meter hears silence until
-    /// both filters have come to rest, so the last samples count like all
+    /// all filters have come to rest, so the last samples count like all
     /// others.
     pub fn finish(mut self) -> TruePeak {
         for channel in &mut self.channels {
-            let silence = core::iter::repeat_n(0.0, self.filters.ringing());
+            let silence = core::iter::repeat_n(0.0, self.filters.silence());
             channel.take(&self.filters, &mut self.work, silence);
         }
         self.snapshot()
+    }
+
+    /// How many values of the curve the search has computed so far, in all channels.
+    /// Only with the feature `testing`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn curve_values(&self) -> u64 {
+        let mut all = 0;
+        for channel in &self.channels {
+            all += channel.curve_values;
+        }
+        all
     }
 }
 
@@ -400,12 +625,32 @@ mod tests {
                 let mut meter = meter.clone();
                 meter.push_interleaved_f64(&[1.0]).unwrap();
                 meter.push_interleaved_f64(&vec![0.0; silence]).unwrap();
-                meter.channels[0].between_peak = 0.0;
+                meter.channels[0].between = Highest::default();
                 meter.push_interleaved_f64(&[0.0]).unwrap();
-                meter.channels[0].between_peak
+                meter.channels[0].between.size
             };
             assert!(heard_after(ringing - 1) > 0.0);
             assert_eq!(heard_after(ringing), 0.0);
+
+            // The same for all that is measured, wherever the samples that are read
+            // for content above the band fall.
+            let after = |before: usize, silence: usize| {
+                let mut meter = meter.clone();
+                let mut signal = vec![1e-3; before];
+                signal.push(1.0);
+                signal.resize(before + 1 + silence, 0.0);
+                meter.push_interleaved_f64(&signal).unwrap();
+                meter.snapshot()
+            };
+            let silence = meter.filters.silence();
+            let mut is_short = false;
+            for before in 0..16 {
+                let right = after(before, silence + 1_000);
+                assert_eq!(after(before, silence), right);
+                assert_eq!(after(before, 0).channels[0].sample_peak, 1.0);
+                is_short |= after(before, silence / 4) != right;
+            }
+            assert!(is_short);
         }
     }
 }

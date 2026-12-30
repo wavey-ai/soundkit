@@ -11,19 +11,27 @@ pub struct Curve {
     pub top: f64,
     /// The largest size of the curve, at any time.
     pub peak: f64,
-    formula: Box<dyn Fn(f64) -> f64>,
+    /// A time at which it has that size.
+    pub crest: f64,
+    formula: Box<dyn Fn(f64) -> f64 + Send + Sync>,
 }
 
 impl Curve {
-    fn new(name: String, frames: usize, top: f64, formula: impl Fn(f64) -> f64 + 'static) -> Self {
+    pub fn new(
+        name: String,
+        frames: usize,
+        top: f64,
+        formula: impl Fn(f64) -> f64 + Send + Sync + 'static,
+    ) -> Self {
         let mut curve = Self {
             name,
             frames,
             top,
             peak: 0.0,
+            crest: 0.0,
             formula: Box::new(formula),
         };
-        curve.peak = curve.search();
+        (curve.peak, curve.crest) = curve.search();
         curve
     }
 
@@ -45,13 +53,13 @@ impl Curve {
     /// The true peak: 32 points a sample, then the golden section around every
     /// one that can lie next to it. The points miss at most
     /// `1 - cos(pi / 64)`, 0.12%.
-    fn search(&self) -> f64 {
+    fn search(&self) -> (f64, f64) {
         const STEPS: usize = 32;
         let points: Vec<f64> = (0..STEPS * self.frames)
             .map(|n| self.at(n as f64 / STEPS as f64).abs())
             .collect();
         let top = points.iter().copied().fold(0.0, f64::max);
-        let mut best = top;
+        let mut best = (0.0, 0.0);
         for (n, &point) in points.iter().enumerate() {
             if point < 0.998 * top {
                 continue;
@@ -66,7 +74,12 @@ impl Curve {
                     low = a;
                 }
             }
-            best = best.max(self.at(0.5 * (low + high) / STEPS as f64).abs());
+            for place in [0.5 * (low + high), n as f64] {
+                let time = place / STEPS as f64;
+                if self.at(time).abs() > best.0 {
+                    best = (self.at(time).abs(), time);
+                }
+            }
         }
         best
     }
@@ -96,7 +109,7 @@ pub fn burst(low: f64, high: f64, centre: f64, size: f64, frames: usize) -> Curv
     });
     // All its waves meet at the centre, so that is the largest it can be.
     assert!((curve.peak - size.abs()).abs() < 1e-12, "{}", curve.name);
-    curve.peak = size.abs();
+    (curve.peak, curve.crest) = (size.abs(), centre);
     curve
 }
 
@@ -114,7 +127,7 @@ pub fn train(name: &str, edge: f64, hits: &[(f64, f64)], frames: usize) -> Curve
 /// the end. Four derivatives are zero where it joins the level parts. A fade
 /// with a kink there, such as half a cosine wave, would itself put 1e-5 of the
 /// signal outside the band.
-fn fade(time: f64, edge: f64, frames: usize) -> f64 {
+pub fn fade(time: f64, edge: f64, frames: usize) -> f64 {
     let t = (time.min(frames as f64 - 1.0 - time) / edge).clamp(0.0, 1.0);
     t.powi(5) * (126.0 - 420.0 * t + 540.0 * t * t - 315.0 * t.powi(3) + 70.0 * t.powi(4))
 }

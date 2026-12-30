@@ -109,6 +109,11 @@ impl Fault {
                 "samples of the neighbour after a call",
                 "doubled samples of the neighbour after a call",
             ],
+            Fault::FusedSumInTheSource => &[
+                "in the filter",
+                "in the search",
+                "in another order above the band",
+            ],
             _ => &[""],
         }
     }
