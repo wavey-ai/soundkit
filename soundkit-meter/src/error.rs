@@ -7,6 +7,9 @@ use core::fmt;
 /// infinity, and infinity less infinity is not a number.
 pub const LARGEST_SAMPLE: f64 = 4_294_967_296.0;
 
+/// As many channels as a WAV header can state.
+pub(crate) const MOST_CHANNELS: usize = 65_535;
+
 /// What a meter refuses. After an error in a sample the meter has taken
 /// nothing of the call that failed.
 #[derive(Clone, Copy, Debug, PartialEq)]

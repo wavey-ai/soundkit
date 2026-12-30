@@ -6,7 +6,7 @@
 //! away along in a second number (A. Neumaier, 1974), so they are as good after ten
 //! hours as after a second, and right to about the last digit.
 
-use crate::error::{MeterError, LARGEST_SAMPLE};
+use crate::error::{MeterError, LARGEST_SAMPLE, MOST_CHANNELS};
 use soundkit_dsp::det;
 
 /// The level of one row of samples. All are factors of full scale, or of its square.
@@ -142,9 +142,9 @@ pub struct LevelMeter {
 }
 
 impl LevelMeter {
-    /// A meter for this number of channels, at least one.
+    /// A meter for this number of channels, from 1 to 65,535.
     pub fn new(channels: usize) -> Result<Self, MeterError> {
-        if channels == 0 {
+        if !(1..=MOST_CHANNELS).contains(&channels) {
             return Err(MeterError::Channels { channels });
         }
         Ok(Self {

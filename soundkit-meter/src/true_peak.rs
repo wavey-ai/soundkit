@@ -60,7 +60,7 @@
 //! either. This is no search around the highest points of the grid: the peak need
 //! not lie next to one of them.
 
-use crate::error::{MeterError, LARGEST_SAMPLE};
+use crate::error::{MeterError, LARGEST_SAMPLE, MOST_CHANNELS};
 use crate::residual::Residual;
 use crate::search::{Highest, Search, PLACES, REACH};
 use crate::true_peak_design::{
@@ -69,8 +69,6 @@ use crate::true_peak_design::{
 use soundkit_dsp::det;
 use soundkit_dsp::kernel::dot;
 
-/// As many channels as a WAV header can state.
-const MOST_CHANNELS: usize = 65_535;
 /// The frames that are worked on at a time. It bounds the work space and has
 /// no influence on any result.
 const BLOCK: usize = 256;
@@ -151,8 +149,8 @@ impl TruePeakConfig {
     }
 }
 
-/// The peaks of one channel, as factors of full scale. They can be over 1. Each
-/// is at least as large as the one before it.
+/// The peaks of one channel, as factors of full scale. They can be over 1, and
+/// `sample_peak <= grid4_peak <= true_peak` always holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ChannelPeak {
@@ -176,9 +174,9 @@ pub struct ChannelPeak {
     ///
     /// Where the curve is equally high at several places, this is one of them.
     pub fraction: f64,
-    /// The largest size of the content that lies above the flat band, which the
-    /// curve holds only in part or not at all. It is read at some of the samples
-    /// and can be up to a fifth larger between them.
+    /// The largest size of what the first filter does not carry: content above the
+    /// flat band, all of it at half the rate and less towards the band. It is read
+    /// at some of the samples and can be up to a fifth larger between them.
     pub above_band_peak: f64,
 }
 

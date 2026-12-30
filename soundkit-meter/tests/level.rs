@@ -355,7 +355,9 @@ const CHECKS: &[Check] = &[
             is(&format!("{bad}: {found:?}"), found == Err(right))?;
         }
         is("half a frame", s.read(2, &[&[0.0; 3]]).is_err())?;
-        is("no channels", s.read(0, &[]).is_err())
+        is("no channels", s.read(0, &[]).is_err())?;
+        is("too many channels", s.read(65_536, &[]).is_err())?;
+        is("as many as there can be", s.read(65_535, &[]).is_ok())
     }),
 ];
 
