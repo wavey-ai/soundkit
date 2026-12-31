@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cutting;
 mod error;
 mod histogram;
 pub mod k_weighting;
@@ -21,7 +22,7 @@ pub mod true_peak;
 mod true_peak_design;
 
 pub use error::{MeterError, LARGEST_SAMPLE};
-pub use {k_weighting::*, level::*, loudness::*, position::*, range::*, true_peak::*};
+pub use {cutting::*, k_weighting::*, level::*, loudness::*, position::*, range::*, true_peak::*};
 
 /// What every result names as its source.
 const VERSION: &str = concat!("soundkit-meter ", env!("CARGO_PKG_VERSION"));

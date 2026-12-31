@@ -1,5 +1,6 @@
 //! The base of SoundKit's measuring crates: maths with the same bits on every
-//! machine, a dot product with one written order, windows, filters, random
+//! machine, a dot product with one written order, windows, filters, Fourier
+//! transforms, averaged spectra, correlation, alignment, percentiles, random
 //! numbers and test signals.
 //!
 //! The crate has no dependency, starts no thread and builds for WebAssembly.
@@ -28,8 +29,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod align;
+pub mod correlate;
 pub mod det;
 mod error;
+pub mod fft;
 pub mod fir;
 #[cfg(any(test, feature = "testing"))]
 pub mod golden;
@@ -39,6 +43,8 @@ pub mod rng;
 pub mod signal;
 #[cfg(any(test, feature = "testing"))]
 pub mod source_rules;
+pub mod spectral;
+pub mod stats;
 pub mod window;
 
 pub use error::DspError;

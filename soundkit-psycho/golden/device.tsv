@@ -1,0 +1,24 @@
+# name, count of f64, SHA-256 of their bits (little-endian)
+speaker	403	b0a8139b83bfea43415edcac65f567b202899e8e216ef827ba6ece44cede346c
+delay of the head	37	8e4e15aee36b9b48de0c41ed13a0cad4ad1b35ff679cd1b0ae4e83c34e092629
+shadow of the head	1554	8ab9e5f7f4f24509fd81762abf01683548efd4347fee439c93490ac627ad4e2e
+paths of two speakers	3224	0a3128590bec7acbb5d21b63bd648c26c3f3e28f122a958e2b0b077e8b233f6d
+one speaker, rectangular, 44100 Hz	175	6eb983ca7f50f70906fd0d9574096f0b6376a3d6aff04c67197ff57d11e3e480
+one speaker, rectangular, 48000 Hz	125	ccdeee058022399662798115a999e2b8be1bf9f7331a35d13ceb95813ab7e204
+one speaker, rectangular, a move	660	e9610bd5d65496c372b84d8ea59e347f070b3e06f59ac48b2b52898c336aa89a
+one speaker, roex, 44100 Hz	175	9275ff2cfd1def7fb0e8b766e4b6cb889c878fbaaa9ab950fef68f918e758166
+one speaker, roex, 48000 Hz	125	c6e8e4cc307c0be636fc26baf92f645e00253b475d4e3d11f7724e3e3a06caa7
+one speaker, roex, a move	660	6038c34d321fd7c2284b3c99df43dbfecc51e35c6c73bd41d6afccb48439b38a
+two speakers, rectangular, 44100 Hz	175	4455aa995910507c7bfa0184227c113bf051cbefea22db6420d1db0851aa0f07
+two speakers, rectangular, 48000 Hz	125	ea5122fda559bcbcca375282057adff46e58f8ee5a5e880cad2d4a7c9832c49b
+two speakers, rectangular, a move	660	1c19a787c18e94f402fca741d3719dce66d18e05b681718ff26e377d4da4d061
+two speakers, roex, 44100 Hz	175	3dd2f612230318c71080bafda0e01a7dd5cf8c1ec89b68f73314e1363c3cf703
+two speakers, roex, 48000 Hz	125	8160335fcfd2e9487b48b9019cef856d64d74173ffda7c0a0732a1397a6311a5
+two speakers, roex, a move	660	792d9758baccef07a69312529bf15b760c7774a43c99b289be33bd5e08fddaa8
+headphones, rectangular, 44100 Hz	175	0636fa749d9a349902d1bd0d3ac6c219abf337817060825156f6a7685612d03a
+headphones, rectangular, 48000 Hz	125	ada6c2f02fc414cb97982865cc30bbd68c592b7dd17d0b9ef169b4df3b8bffe9
+headphones, rectangular, a move	660	4b522b9ef8504215d3814335e0fcb2115893b85d643e1485aede64997947305e
+headphones, roex, 44100 Hz	175	2f4e06c0bc9340f719629d0389a87665fa7d5a9fad2f1efbab308489f27c6e81
+headphones, roex, 48000 Hz	125	7c19c160a3733b3af617de438c8457bc67f9c889cff07a573b91b400097070e5
+headphones, roex, a move	660	b4ebcc45c1e25e884afcbde73918a6fa340573bddc9634b7c05721c7c19a11ff
+a cut by 60 dB and one into nothing	1620	b35794cae02a7cc75e627e54202d889f15a5312b9ec68a48a57d08acdfdcbca0

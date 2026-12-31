@@ -1,0 +1,13 @@
+# name, count of f64, SHA-256 of their bits (little-endian)
+20 phon, the rows of the table	29	9e7a4cadcf899a52567d259c90cf1f1b9b41baf4fb013c49cfdec6c3a809a23a
+20 phon, between the rows	403	34f22da44bf2a047edf516de48359f0fe6f29074a76715795c9ba6c19ef203df
+20 phon, weights	403	98ff98346be23f6aead21bbce7ad0e8ed699b14c448b644a4e628934cfd26d1d
+40 phon, the rows of the table	29	9b886bcd457478821c341c5fd1f12258c92df8fe6408fdf0a4b946a3541a2586
+40 phon, between the rows	403	3270dfa28a883a3dcfa0e85769b96ed2ab83a0a3bc281843b867965408b02c06
+40 phon, weights	403	de8b0f0274757f4478f4815bf840daeb8fb2a2fc9358ddf55dc8ac41d08a70e5
+75 phon, the rows of the table	29	f36be4cdba410bf09ea4eb421e79a3e15ef4db49cfecec031b51742ad57a77b1
+75 phon, between the rows	403	700a05232401ea0397e2175081ccd6594e10c2ba365fe052060b90391ba2be1c
+75 phon, weights	403	73ee7261b9ed695cc302634f14b4acdba19b4dc02e1323bb25fe3ccc8aa3bf60
+80 phon, the rows of the table	29	24361a585acac721d8b9a0f443e1ef0a58eb77249da85b2adcca4c96273354c0
+80 phon, between the rows	403	556c88b2b2a736333b4a390cf9c0cf0c04170ded9349f867e0f50ba761902d22
+80 phon, weights	403	d04ad6d4614d4a7ae885a914101d9124467677ca7196efe7a127ff44714b7eb5
