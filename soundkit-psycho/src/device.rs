@@ -416,15 +416,15 @@ pub struct EarFrame {
 ///
 /// // A tone that is in the middle, and one that is only at the sides.
 /// let (middle, sides) = (
-///     sine(1000, 1, 48_000, 0.25, 0.0, 48_000),
-///     sine(3000, 1, 48_000, 0.25, 0.0, 48_000),
+///     sine(1000, 1, 48_000, 0.25, 0.0, 4096),
+///     sine(3000, 1, 48_000, 0.25, 0.0, 4096),
 /// );
 /// let stereo: Vec<f64> = middle.iter().zip(&sides).flat_map(|(m, s)| [m + s, m - s]).collect();
 /// let left_ear = |listening| -> Result<Vec<f64>, soundkit_psycho::PsychoError> {
 ///     let mut levels = EarLevels::new(&EarConfig::new(48_000, listening))?;
 ///     let mut frames = Vec::new();
 ///     levels.push(&stereo, &mut frames)?;
-///     Ok(frames[10].power[0].clone())
+///     Ok(frames[0].power[0].clone())
 /// };
 /// let headphones = left_ear(Listening::Headphones)?;
 /// let speaker = left_ear(Listening::one_speaker())?;
@@ -810,21 +810,21 @@ pub struct Change {
 ///
 /// ```
 /// use soundkit_dsp::signal::white;
-/// use soundkit_psycho::device::{level_change, EarConfig, Keying, Listening};
+/// use soundkit_psycho::device::{level_change, EarConfig, EnvelopePoint, Keying, Listening};
 ///
-/// // Noise at the sides only, cut by half (6.02 dB) from the third second on.
-/// let sides = white(1, 6 * 48_000);
+/// // Noise at the sides only, cut by half (6.02 dB) after 128 ms.
+/// let sides = white(1, 6144);
 /// let without: Vec<f64> = sides.iter().flat_map(|s| [*s, -*s]).collect();
 /// let with: Vec<f64> = without
 ///     .iter()
 ///     .enumerate()
-///     .map(|(n, x)| if n / 2 < 3 * 48_000 { *x } else { 0.5 * x })
+///     .map(|(n, x)| if n / 2 < 3072 { *x } else { 0.5 * x })
 ///     .collect();
-/// let config = EarConfig::new(48_000, Listening::Headphones);
-/// let on: Vec<bool> = (0..config.frames_in(6 * 48_000))
-///     .map(|n| n * 1024 + 2048 >= 3 * 48_000)
-///     .collect();
-/// let change = level_change(&with, &without, &config, &Keying::from_flags(&on))?;
+/// // Off up to 43 ms and on from 213 ms. The frames between them hold some of both sides.
+/// let envelope = [(1024, 0.0), (5120, 1.0)].map(|(frame, wet)| EnvelopePoint { frame, wet });
+/// let keying = Keying::from_envelope(&envelope, 0)?;
+/// let config = EarConfig::new(24_000, Listening::Headphones);
+/// let change = level_change(&with, &without, &config, &keying)?;
 /// assert!((change.depth_db[0].unwrap() + 6.0206).abs() < 1e-3);
 /// # Ok::<(), soundkit_psycho::PsychoError>(())
 /// ```
@@ -1038,4 +1038,81 @@ fn mean(values: &[f64]) -> f64 {
         sum += value;
     }
     sum / values.len() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The level of the version with the move in dB and for how many frames it lasts. Every
+    /// second row is on.
+    fn change_of(rows: &[(f64, usize)]) -> BandChange {
+        let (mut with, mut on) = (Vec::new(), Vec::new());
+        for (i, &(db, frames)) in rows.iter().enumerate() {
+            with.extend(vec![10f64.powf(db / 10.0); frames]);
+            on.extend(vec![i % 2 == 1; frames]);
+        }
+        let (states, turns) = by_flags(&on);
+        band_change(1000.0, &with, &vec![1.0; with.len()], &states, &turns, 12)
+    }
+
+    #[test]
+    fn steps_have_the_size_of_the_move() {
+        // The last time on has nine frames, too few to read a step from.
+        let found = change_of(&[
+            (0.0, 12),
+            (-50.0, 12),
+            (0.0, 12),
+            (-90.0, 12),
+            (0.0, 12),
+            (-20.0, 9),
+        ]);
+        let near = |found: Option<f64>, right: f64| (found.unwrap() - right).abs() < 1e-9;
+        assert_eq!(
+            (found.steps, found.frames_on, found.frames_off),
+            (4, 33, 36)
+        );
+        assert!(near(found.depth_db, -50.0));
+        // Steps of 50, 50, 90 and 90 dB.
+        assert!(near(found.step_median_db, 70.0) && near(found.step_p90_db, 90.0));
+    }
+
+    #[test]
+    fn a_pause_is_not_compared_and_a_cut_to_nothing_has_no_depth() {
+        // 12 loud frames, a pause 50 dB under them in which the two differ, and 12 loud ones
+        // of which the move leaves nothing.
+        let row = |loud: f64, pause: f64, last: f64| [[loud; 12], [pause; 12], [last; 12]].concat();
+        let (with, without) = (row(1.0, 1e-3, 0.0), row(1.0, 1e-5, 1.0));
+        let on: Vec<bool> = (0..36).map(|n| n >= 24).collect();
+        let (states, turns) = by_flags(&on);
+        let found = band_change(1000.0, &with, &without, &states, &turns, 24);
+        assert_eq!((found.frames_off, found.frames_on), (12, 12));
+        assert_eq!(
+            (found.off_db, found.on_db, found.depth_db),
+            (Some(0.0), None, None)
+        );
+        assert!(found.gone);
+        assert_eq!((found.steps, found.step_median_db), (1, None));
+    }
+
+    #[test]
+    fn an_envelope_is_a_raised_cosine() {
+        let points = [(1000, 0.0), (5000, 1.0)].map(|(frame, wet)| EnvelopePoint { frame, wet });
+        for (frame, right) in [(0, 0.0), (2000, 0.146_447), (3000, 0.5), (9000, 1.0)] {
+            assert!((wet_at(&points, frame) - right).abs() < 1e-6);
+        }
+        // Frames of 2,048 samples and a hop of 512: the middles lie at 1,024, 1,536 and so on.
+        let config = EarConfig::new(24_000, Listening::Headphones);
+        let (states, turns) = by_envelope(&points, 0, &config, 12);
+        let count = |state| states.iter().filter(|&&s| s == state).count();
+        // Up to 1,256 it is under 0.01, and from 4,745 on over 0.99.
+        assert_eq!(
+            (count(State::Off), count(State::Between), count(State::On)),
+            (1, 7, 4)
+        );
+        assert_eq!(
+            (turns.len(), turns[0].start, turns[0].end, turns[0].rising),
+            (1, 0, 8, true)
+        );
+    }
 }

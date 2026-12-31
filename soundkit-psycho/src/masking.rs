@@ -400,12 +400,12 @@ impl Thresholds {
 ///
 /// let mut masker = Masker::new(&MaskingConfig::new(48_000))?;
 /// let mut frames = Vec::new();
-/// masker.push(&sine(1000, 1, 48_000, 0.5, 0.0, 48_000), &mut frames)?;
+/// masker.push(&sine(1000, 1, 48_000, 0.5, 0.0, 4096), &mut frames)?;
 /// // The first frame needs 2,048 samples, each further one 1,024.
-/// assert_eq!(frames.len(), 45);
+/// assert_eq!(frames.len(), 3);
 /// // A tone at 1 kHz lies in band 8, from 8 to 9 Bark, and covers less than itself there.
-/// assert_eq!(frames[9].tonality[8], 1.0);
-/// assert!(frames[9].threshold[8] < 0.01 * frames[9].band_power[8]);
+/// assert_eq!(frames[1].tonality[8], 1.0);
+/// assert!(frames[1].threshold[8] < 0.01 * frames[1].band_power[8]);
 /// # Ok::<(), soundkit_psycho::PsychoError>(())
 /// ```
 #[derive(Clone, Debug)]
@@ -477,7 +477,7 @@ pub struct Nmr {
 /// use soundkit_psycho::masking::{noise_to_mask, MaskingConfig};
 ///
 /// let config = MaskingConfig::new(48_000);
-/// let tone = |hz, size| sine(hz, 1, 48_000, size, 0.0, 48_000);
+/// let tone = |hz, size| sine(hz, 1, 48_000, size, 0.0, 4096);
 /// let bass = tone(75, 0.5);
 /// let with = |size| -> Vec<f64> {
 ///     bass.iter().zip(tone(1200, size)).map(|(b, v)| b + v).collect()

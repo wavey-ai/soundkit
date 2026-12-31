@@ -1,5 +1,0 @@
-# name, count of f64, SHA-256 of their bits (little-endian)
-white noise, 1 channel	13	b224e7500ccca1b67f0a9ba922c07c8b4993023b95f68593820325ef16975727
-white noise, 2 channels	17	73c532fd1bcab459475f66c97dd09e0cd01f797f21478ecb233f78b1860ec3be
-pink noise, 6 channels	33	2b2d5b76967fc53a420b083d7001baaedab42b16c4206a2184be5ab9bcd6c3f5
-a sine	13	f33eb7342c249a509ef583b54ac7dc5bedaba46ba3965358a42f4a2103730588

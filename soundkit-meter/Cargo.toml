@@ -6,17 +6,9 @@ license = "MIT"
 description = "Loudness, loudness range and true peak for SoundKit"
 repository = "https://github.com/wavey-ai/soundkit"
 
-[features]
-default = []
-# Opens the gates of integrated loudness by themselves (`gates_of_powers`), so that
-# the tests can hand them powers. Nothing that measures depends on it.
-testing = []
-# Tests that start an outside program to compare with. They are also ignored.
-outside-rulers = []
+[lib]
+# Each example would be built as a program of its own, for seconds.
+doctest = false
 
 [dependencies]
 soundkit-dsp = { path = "../soundkit-dsp", version = "0.14.0" }
-
-[dev-dependencies]
-soundkit-dsp = { path = "../soundkit-dsp", features = ["testing"] }
-soundkit-meter = { path = ".", features = ["testing"] }

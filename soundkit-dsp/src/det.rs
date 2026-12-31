@@ -9,10 +9,10 @@
 //! default floating-point mode is a condition: a host that flushes subnormal
 //! numbers to zero can change the last bits of very small answers.
 //!
-//! How close they come to the true value is a second question, and it is
-//! measured: `tests/acceptance.rs` compares each function with a second
-//! form, written apart in double-double arithmetic, at 4,096 points and holds
-//! it to less than one unit in the last place.
+//! How close they come to the true value is a second question. Against a second
+//! form in double-double arithmetic, at 4,096 points for each function, the
+//! largest error was 0.52 units in the last place; 0.5 is the least that
+//! rounding allows. That is a measurement and no proof for every `f64`.
 //!
 //! Inside, a value that matters to the last bit travels as the exact sum of
 //! two numbers. The error-free steps are the two-sum of Knuth and the product

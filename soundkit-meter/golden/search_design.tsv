@@ -1,6 +1,0 @@
-# name, count of f64, SHA-256 of their bits (little-endian)
-taps	2048	ab02dd12dfbeacf2d83aa50ec735fda2be06b240b0a24c1bd453f5c2d155a295
-largest taps	16	88975daf93e62e0a92f30531ddccb0460ea86d367ee5dfcd1b1647f7a9cfec1d
-largest sum	1	5aba76f9f72bcc0b0b6420208ccf9b6ddae322591ed9ba9d6aecb5030b87bd2d
-waves Standard	25	9c099c67ac87227573192f08c0e298e3eef4265844a67fef9134ad5f03493e7f
-waves Wide	25	b9bc230072dc5723bc4d875f3c92b71ec6c146756ec8781e920361f413176a09

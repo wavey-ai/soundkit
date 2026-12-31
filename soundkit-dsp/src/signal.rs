@@ -308,34 +308,26 @@ mod tests {
     use super::*;
 
     /// The power of the pink filter against `1 / f`, over the whole range the
-    /// documentation names.
+    /// documentation names, and the mean of it over all frequencies, which is
+    /// that of the white noise that goes in.
     #[test]
-    fn the_pink_filter_falls_as_one_over_f() {
+    fn the_pink_filter_falls_as_one_over_f_and_keeps_the_mean_power() {
         let filter = pink_filter();
-        let level = |f: f64| {
+        let power = |f: f64| {
             let (re, im) = filter.gain_at(f, 1.0);
-            10.0 * ((re * re + im * im) * f).log10()
+            re * re + im * im
         };
+        let level = |f: f64| 10.0 * (power(f) * f).log10();
         let middle = level(1e-3);
-        let mut worst = 0.0f64;
-        let mut f = 1e-5;
-        while f < 0.5 {
-            worst = worst.max((level(f) - middle).abs());
-            f *= 1.01;
+        // Simpson's rule over ln f, from half the rate down 28 octaves.
+        let (steps, width) = (28 * 16, core::f64::consts::LN_2 / 16.0);
+        let mut mean = 0.0;
+        for n in 0..=steps {
+            let f = 0.5 * (-width * f64::from(n)).exp();
+            let weight = [2.0, 4.0][n as usize % 2] - f64::from(n == 0 || n == steps);
+            mean += weight * width / 3.0 * 2.0 * f * power(f);
+            assert!(f < 1e-5 || (level(f) - middle).abs() < 0.15, "at {f}");
         }
-        worst = worst.max((level(0.5) - middle).abs());
-        println!("largest deviation of the pink filter from 1/f: {worst:.4} dB");
-        assert!(worst < 0.15, "{worst}");
-    }
-
-    /// The sum over the impulse response, sample by sample. The pole nearest to 1
-    /// has died down by a factor of e^-25 at the end.
-    #[test]
-    fn the_pink_filter_keeps_the_mean_power() {
-        let mut response = vec![0.0; 1 << 21];
-        response[0] = 1.0;
-        pink_filter().process(&mut response);
-        let sum: f64 = response.iter().map(|h| h * h).sum();
-        assert!((sum - 1.0).abs() < 1e-9, "{sum}");
+        assert!((mean - 1.0).abs() < 1e-4, "{mean}");
     }
 }

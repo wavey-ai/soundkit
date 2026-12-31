@@ -6,11 +6,6 @@ license = "MIT"
 description = "Deterministic maths, filters, noise and test signals for the measuring crates of SoundKit"
 repository = "https://github.com/wavey-ai/soundkit"
 
-[features]
-default = []
-# The source rule and the golden-file check, for the tests of this crate and
-# of the crates that build on it. Nothing that computes depends on it.
-testing = []
-
-[dev-dependencies]
-soundkit-dsp = { path = ".", features = ["testing"] }
+[lib]
+# Each example would be built as a program of its own, for seconds.
+doctest = false

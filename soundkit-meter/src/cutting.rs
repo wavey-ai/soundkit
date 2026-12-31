@@ -254,3 +254,49 @@ fn sibilance(windows: &[f64]) -> Option<f64> {
     let mean = sum / active.len() as f64;
     stats::percentile(&active, 0.99).and_then(|p99| det::db_from_power(p99 / mean))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundkit_dsp::signal::sine;
+
+    /// The lower edge of a band is in it and the upper one is not. The tones at 3, 12 and
+    /// 18 kHz have sizes of 1, 1/2 and 1/10.
+    #[test]
+    fn each_band_holds_its_own_tones() {
+        let rows = [(3_000, 0.5), (12_000, 0.25), (18_000, 0.05)]
+            .map(|(hz, size)| sine(hz, 1, 48_000, size, 0.0, 2_048));
+        let mono = (0..2_048).map(|n| rows.iter().map(|row| row[n]).sum());
+        let stereo: Vec<f64> = mono.flat_map(|sample: f64| [sample, sample]).collect();
+        let mut windows = 0;
+        for_each_window(&stereo, 48_000, SHORT, |bins| {
+            windows += 1;
+            let presence = bins.power_in(PRESENCE);
+            assert!((bins.power_in(HIGH) / presence - 0.25).abs() < 1e-6);
+            assert!((bins.power_in(AIR) / presence - 0.01).abs() < 1e-6);
+        })
+        .unwrap();
+        assert_eq!(windows, 1);
+
+        let flat = [[1.0, 0.0]; 480];
+        let bins = Bins {
+            mid: &flat,
+            side: &[[0.0; 2]; 480],
+            rate: 48_000,
+        };
+        // A bin is 100 Hz wide.
+        let counts = [(0, 100), PRESENCE, SIBILANCE, HIGH, AIR].map(|band| bins.power_in(band));
+        assert_eq!(counts, [1.0, 30.0, 50.0, 80.0, 40.0]);
+    }
+
+    /// Of 201 windows that count, number 199 is the 99th percentile. One more than 30 dB
+    /// under the loudest does not count.
+    #[test]
+    fn sibilance_is_the_99th_percentile_over_the_mean() {
+        let mut windows = vec![1.0; 198];
+        windows.extend([10.0, 0.009, 10.0, 10.0]);
+        let right = 10.0 * (10.0 * 201.0 / 228.0f64).log10();
+        assert!((sibilance(&windows).unwrap() - right).abs() < 1e-12);
+        assert_eq!(sibilance(&[0.0; 3]), None);
+    }
+}

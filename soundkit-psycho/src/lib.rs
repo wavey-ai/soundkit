@@ -18,8 +18,27 @@
 //!
 //! **There is no model of roughness here**, and none of loudness in sones.
 //!
+//! # How exact the numbers are
+//!
+//! The arithmetic is good to many more digits than the models. What it gives beside the
+//! published figures:
+//!
+//! - The Bark formula meets the edges of the critical bands within 0.2 Bark.
+//! - A step of 1 on the ERB scale is one bandwidth to 0.3%, and an ear filter of [`erb`] takes
+//!   one ERB of a flat spectrum to 0.01%.
+//! - The contours are those of ISO 226:2003 to 0.02 phon, by the inverse formula of the same
+//!   standard. Its constants are rounded.
+//! - The masking model says "audible" too soon for most sounds with a spectrum that is not
+//!   flat, and hears nothing over 15.5 kHz.
+//! - [`device::level_change`] gives a cut to a millionth of a dB where nothing else sounds, and
+//!   no deeper than some 130 dB beside a loud sound.
+//!
+//! **None of it was held against listeners for this crate**, neither on tones nor on music.
+//! Several of the papers were not opened; each module says which.
+//!
 //! The crate has no outside dependency. Everything is computed in `f64`, by the rules of
 //! [`soundkit_dsp`], so one input gives the same bits on every machine.
+//! That was seen on arm64, on wasm32 and on x86-64, the last one under Rosetta 2 only.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

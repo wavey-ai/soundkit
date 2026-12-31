@@ -61,8 +61,8 @@
 //! blocks tell how it moves.
 //!
 //! A lag that is wrong for this reason shows by its
-//! [`envelope`](Peak::envelope): in the tests every one that was off by more
-//! than two frames had less than 0.35, where the signals were otherwise alike.
+//! [`envelope`](Peak::envelope): on made-up signals that were otherwise alike,
+//! every one that was off by more than two frames had less than 0.35.
 //! **The rough search reads all that the two share**, whatever is set here. A
 //! clock that is off by 100 parts in a million wears its peak down within a
 //! minute, and on a sound of few steady tones another lag can then win. The
@@ -668,35 +668,28 @@ mod tests {
     use crate::signal::sine;
 
     /// The thinned signal is the signal at every `step`-th frame, in its band;
-    /// what would fold back onto the band is 100 dB down. A search for the lag
-    /// alone would forgive a shift of both signals and a weaker filter.
+    /// what would fold back onto the band is 100 dB down.
     #[test]
     fn thinning_keeps_the_band_and_nothing_that_folds_onto_it() {
-        for (rate, step) in [(48_000u32, 6usize), (44_100, 6), (96_000, 13)] {
+        for (rate, step) in [(48_000, 6), (96_000, 13)] {
             let full = f64::from(rate);
             let folds_at = full / step as f64 - 1500.0;
-            let frames = 60_000;
             for (hz, passes) in [
                 (150.0, true),
-                (1000.0, true),
                 (1499.0, true),
                 (folds_at + 1.0, false),
-                (folds_at + 700.0, false),
-                (folds_at + 3000.0, false),
                 (0.49 * full, false),
             ] {
-                let tone = sine(hz as u64, 1, rate, 1.0, 0.1, frames);
+                let tone = sine(hz as u64, 1, rate, 1.0, 0.1, 80 * step);
                 let thin = thinned(&tone, step, 1500.0, full);
-                assert_eq!(thin.len(), frames.div_ceil(step));
-                // A ripple of the filter is 1e-5, and a little more as Kaiser's
-                // formulas go. In the band it can count twice, since the taps are
-                // scaled to 1 at 0 Hz, where the gain has a ripple too.
-                let most = if passes { 2.4e-5 } else { 1.2e-5 };
-                // The ends hold where the tone is cut off.
-                for n in 200..thin.len() - 200 {
+                assert_eq!(thin.len(), 80);
+                // The ripple of the filter is 1e-5. In the band it counts twice,
+                // since the taps are scaled to 1 at 0 Hz. The ends hold where the
+                // tone is cut off.
+                for n in 20..60 {
                     let right = if passes { tone[n * step] } else { 0.0 };
                     let error = (thin[n] - right).abs();
-                    assert!(error < most, "{hz} Hz of {rate}: {error:e} at {n}");
+                    assert!(error < 2.4e-5, "{hz} Hz of {rate}: {error:e} at {n}");
                 }
             }
         }

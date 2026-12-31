@@ -758,15 +758,6 @@ impl Gated {
     }
 }
 
-/// The gates of integrated loudness alone, on the powers of blocks: how many lie
-/// over -70 LUFS, how many of those over the relative gate too, and the loudness of
-/// those. Only with the feature `testing`.
-#[cfg(any(test, feature = "testing"))]
-pub fn gates_of_powers(blocks: &[f64]) -> (u64, u64, Option<f64>) {
-    let gated = Gated::of(blocks.iter().copied());
-    (gated.over_absolute, gated.over_relative, lufs(gated.power))
-}
-
 /// The loudness of a whole stereo signal, left and right in turn, by the
 /// standard.
 pub fn loudness_stereo_f64(frames: &[f64], rate: u32) -> Result<Loudness, MeterError> {
@@ -797,30 +788,63 @@ mod tests {
     /// frame counts there no longer fit into 32 bits.
     #[test]
     fn a_late_start_changes_no_block() {
-        for rate in [8_000, 11_025, 96_000] {
-            let signal: Vec<f64> = (0..rate as usize * 7 / 2)
-                .map(|n| ((n * n) % 1009) as f64 / 1009.0 - 0.5)
-                .collect();
-            let start = LoudnessMeter::new(&LoudnessConfig::mono(rate)).unwrap();
-            // A whole number of seconds, so that the steps fall alike.
-            let mut late = start.clone();
-            late.front.steps = 10 * 1_000_000;
-            late.front.measured = 1_000_000 * u64::from(rate);
-            late.front.taken = late.front.measured;
-            late.front.edge = edge(late.front.steps + 1, rate);
-            assert!(late.front.measured > 1 << 32);
-            let [found, expected] = [late, start].map(|mut meter| {
-                meter.push_interleaved_f64(&signal).unwrap();
-                meter.finish()
-            });
-            assert_eq!(found.frames, expected.frames + 1_000_000 * u64::from(rate));
-            let same = Loudness {
-                frames: expected.frames,
-                ..found
-            };
-            assert_eq!(same, expected);
-            assert!(expected.range.is_some());
-        }
+        // 100 ms are no whole number of frames.
+        let rate = 4_005;
+        let signal: Vec<f64> = (0..rate as usize * 31 / 10)
+            .map(|n| ((n * n) % 1009) as f64 / 1009.0 - 0.5)
+            .collect();
+        let start = LoudnessMeter::new(&LoudnessConfig::mono(rate)).unwrap();
+        // A whole number of seconds, so that the steps fall alike.
+        let mut late = start.clone();
+        late.front.steps = 10 * 2_000_000;
+        late.untold = late.front.steps;
+        late.front.measured = 2_000_000 * u64::from(rate);
+        late.front.taken = late.front.measured;
+        late.front.edge = edge(late.front.steps + 1, rate);
+        assert!(late.front.measured > 1 << 32);
+        let [found, expected] = [late, start].map(|mut meter| {
+            meter.push_interleaved_f64(&signal).unwrap();
+            meter.finish()
+        });
+        assert_eq!(found.frames, expected.frames + 2_000_000 * u64::from(rate));
+        let same = Loudness {
+            frames: expected.frames,
+            ..found
+        };
+        assert_eq!(same, expected);
+        assert!(expected.range.is_some());
+    }
+
+    /// 100 ms of a tone at -23 dB with one of 25.9 kHz at full scale. A meter of the older
+    /// kind hears both.
+    #[test]
+    fn sound_over_24_khz_is_left_out() {
+        let mut config = LoudnessConfig::mono(52_000);
+        let turn = core::f64::consts::TAU / 52_000.0;
+        let signal: Vec<f64> = (0..5_200)
+            .map(|n| turn * f64::from(n))
+            .map(|t| 0.070_795 * (1_000.0 * t).sin() + (25_900.0 * t).sin())
+            .collect();
+        let mut read = |ultrasound: Ultrasound| {
+            config.ultrasound = ultrasound;
+            let mut meter = LoudnessMeter::new(&config).unwrap();
+            meter.push_interleaved_f64(&signal).unwrap();
+            assert_eq!(meter.ultrasound, Some(ultrasound));
+            meter.front.flush(&mut Kept::default());
+            meter.front.mean_of_steps(1).and_then(lufs).unwrap()
+        };
+        let found = read(Ultrasound::LeftOut);
+        assert!((found + 26.0).abs() < 0.05, "{found}");
+        assert!(read(Ultrasound::Counted) > -1.0);
+    }
+
+    /// A block that lies exactly on a gate does not count. The mean of 19 and 1 is 10, so
+    /// the relative gate is 1.
+    #[test]
+    fn a_block_on_a_gate_is_left_out() {
+        let gated = Gated::of([19.0, 1.0, ABSOLUTE_GATE].into_iter());
+        assert_eq!((gated.over_absolute, gated.over_absolute_power), (2, 10.0));
+        assert_eq!((gated.over_relative, gated.power), (1, 19.0));
     }
 
     /// The absolute gate in the source is the number nearest to 10^-6.9309, which

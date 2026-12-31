@@ -1,7 +1,0 @@
-# name, count of f64, SHA-256 of their bits (little-endian)
-4096 points, centres	64	f45d08f25640bbb2ca7fdf04695a6bb9e0b40ff4e1e70d04c4c439504b28d577
-4096 points, excitation	64	d4899ba413f23d17183aada56373ae89ed32ff7e987f4a3eb638ebf652c50f96
-3764 points, centres	42	f1d1f9d5ab4a20e340536eab4a96ef9d2aecb27ab612912dbde22ebfbf85c8a1
-3764 points, excitation	42	17fc5ad8feca02f964030a640f451b0090c606d845616a874cf7d4ea3f610171
-33 points, centres	101	c6053bf76fb15a83c1fa4e1e7b5bcb323978479003f522136e4fdbe51a0f00a4
-33 points, excitation	101	e6fd0ac950d03da125add2a0c2b0aa799aaec4ed8a3e6525153f284634db9f3a

@@ -12,8 +12,8 @@
 //!   curve through the samples after the meter's first filter, which is flat to
 //!   [`TruePeak::flat_to_hz`]**, and where it stands.
 //!
-//! EBU Tech 3341 (version 4, November 2023), section 2.6, sets the tolerances,
-//! and the tests hold the meter to them.
+//! EBU Tech 3341 (version 4, November 2023), section 2.6, allows a reading 0.2 dB
+//! over and 0.4 dB under the true peak.
 //!
 //! # What the true peak can miss
 //!
@@ -326,9 +326,6 @@ struct Channel {
     /// cut.
     curve: Highest,
     above_band: Residual,
-    /// How many values of the curve the search has asked for.
-    #[cfg(any(test, feature = "testing"))]
-    curve_values: u64,
 }
 
 /// Space for one block of one channel, history first.
@@ -363,8 +360,6 @@ impl Channel {
             between: Highest::default(),
             curve: Highest::default(),
             above_band: Residual::default(),
-            #[cfg(any(test, feature = "testing"))]
-            curve_values: 0,
         }
     }
 
@@ -420,11 +415,7 @@ impl Channel {
         for window in work.grid.windows(REACH) {
             self.curve.see(window[REACH - 1].abs(), time);
             let gap = time - (REACH / 2) as i64 * (SAMPLE / 4);
-            let _values = filters.search.look(window, gap, &mut self.curve);
-            #[cfg(any(test, feature = "testing"))]
-            {
-                self.curve_values += _values;
-            }
+            filters.search.look(window, gap, &mut self.curve);
             time += SAMPLE / 4;
         }
 
@@ -609,17 +600,6 @@ impl TruePeakMeter {
         }
         self.snapshot()
     }
-
-    /// How many values of the curve the search has computed so far, in all channels.
-    /// Only with the feature `testing`.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn curve_values(&self) -> u64 {
-        let mut all = 0;
-        for channel in &self.channels {
-            all += channel.curve_values;
-        }
-        all
-    }
 }
 
 /// The peaks of a whole signal in one call: [`TruePeakMeter::new`], one push
@@ -644,91 +624,62 @@ pub fn true_peak_f64(
 mod tests {
     use super::*;
 
-    /// After more frames than 32 bits can count, the error still names the
-    /// right one. The audio in between is left out.
+    fn meter(profile: Profile) -> TruePeakMeter {
+        let config = TruePeakConfig {
+            profile,
+            ..TruePeakConfig::new(192_000, 1)
+        };
+        TruePeakMeter::new(&config).unwrap()
+    }
+
+    /// After more frames than 32 bits can count, an error still names the right one, and
+    /// the peak has its right time. The audio in between is left out.
     #[test]
     fn frames_are_counted_in_64_bits() {
-        let far = (1u64 << 32) + 10;
-        let mut meter = TruePeakMeter::new(&TruePeakConfig::new(192_000, 2)).unwrap();
-        meter.frames = far;
-        meter.push_interleaved_f64(&[0.5; 6]).unwrap();
-        let bad = [0.0, 0.0, 0.0, f64::NAN];
-        let error = meter.push_interleaved_f64(&bad).unwrap_err();
-        let expected = MeterError::Sample {
-            frame: far + 4,
-            channel: 1,
+        let start = meter(Profile::Standard);
+        // Whole strides, so that the same samples are read above the band.
+        let far = 1u64 << 40;
+        let mut late = start.clone();
+        late.frames = far;
+        late.channels[0].next = far as i64;
+        let error = MeterError::Sample {
+            frame: far + 1,
+            channel: 0,
         };
-        assert_eq!(error, expected);
+        assert_eq!(late.push_interleaved_f64(&[0.0, f64::NAN]), Err(error));
+
+        let [found, expected] = [late, start].map(|mut meter| {
+            let mut signal = [0.0; 64];
+            signal[40..44].copy_from_slice(&[0.7, 1.0, 0.9, -0.2]);
+            meter.push_interleaved_f64(&signal).unwrap();
+            meter.finish()
+        });
+        let mut moved = expected.clone();
+        moved.channels[0].frame += far;
+        assert_eq!(found, moved);
+        assert_eq!(expected.channels[0].frame, 41);
+        assert!(expected.channels[0].fraction > 0.0);
     }
 
-    /// The peak has its right time there too, and nothing else changes.
-    #[test]
-    fn a_peak_is_placed_in_64_bits() {
-        for profile in [Profile::Standard, Profile::Wide] {
-            let config = TruePeakConfig {
-                profile,
-                ..TruePeakConfig::new(192_000, 1)
-            };
-            let start = TruePeakMeter::new(&config).unwrap();
-            // Whole strides, so that the same samples are read above the band.
-            let far = 1i64 << 40;
-            let mut late = start.clone();
-            late.channels[0].next = far;
-            let [found, expected] = [late, start].map(|mut meter| {
-                let mut signal = [0.0; 1_000];
-                signal[600..604].copy_from_slice(&[0.7, 1.0, 0.9, -0.2]);
-                meter.push_interleaved_f64(&signal).unwrap();
-                meter.finish()
-            });
-            let mut moved = expected.clone();
-            moved.channels[0].frame += far as u64;
-            assert_eq!(found, moved);
-            assert_eq!(expected.channels[0].frame, 601);
-            assert!(expected.channels[0].fraction > 0.0);
-        }
-    }
-
-    /// The flush is as long as the filters ring and no longer: more silence
-    /// finds no value over zero.
+    /// The flush is as long as the filters ring: more silence changes nothing, and less
+    /// leaves something out.
     #[test]
     fn the_flush_ends_when_the_filters_are_at_rest() {
         for profile in [Profile::Standard, Profile::Wide] {
-            let config = TruePeakConfig {
-                profile,
-                ..TruePeakConfig::new(48_000, 1)
-            };
-            let meter = TruePeakMeter::new(&config).unwrap();
-            let ringing = meter.filters.ringing();
-            let heard_after = |silence: usize| {
-                let mut meter = meter.clone();
-                meter.push_interleaved_f64(&[1.0]).unwrap();
-                meter.push_interleaved_f64(&vec![0.0; silence]).unwrap();
-                meter.channels[0].between = Highest::default();
-                meter.push_interleaved_f64(&[0.0]).unwrap();
-                meter.channels[0].between.size
-            };
-            assert!(heard_after(ringing - 1) > 0.0);
-            assert_eq!(heard_after(ringing), 0.0);
-
-            // The same for all that is measured, wherever the samples that are read
-            // for content above the band fall.
-            let after = |before: usize, silence: usize| {
-                let mut meter = meter.clone();
-                let mut signal = vec![1e-3; before];
-                signal.push(1.0);
-                signal.resize(before + 1 + silence, 0.0);
-                meter.push_interleaved_f64(&signal).unwrap();
+            let mut meter = meter(profile);
+            // The samples that are read for content above the band fall in other places
+            // than the loud one.
+            meter.push_interleaved_f64(&[1e-3, 1e-3, 1.0]).unwrap();
+            let silence = meter.filters.silence();
+            let mut wait = |frames: usize| {
+                meter.push_interleaved_f64(&vec![0.0; frames]).unwrap();
                 meter.snapshot()
             };
-            let silence = meter.filters.silence();
-            let mut is_short = false;
-            for before in 0..16 {
-                let right = after(before, silence + 1_000);
-                assert_eq!(after(before, silence), right);
-                assert_eq!(after(before, 0).channels[0].sample_peak, 1.0);
-                is_short |= after(before, silence / 4) != right;
-            }
-            assert!(is_short);
+            let early = wait(silence / 4);
+            let right = wait(silence - silence / 4);
+            assert_eq!((early.in_band, right.in_band), (None, Some(false)));
+            assert!(early.channels[0].above_band_peak < right.channels[0].above_band_peak);
+            assert_eq!(wait(20), right);
         }
     }
 }

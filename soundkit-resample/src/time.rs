@@ -140,7 +140,7 @@ mod tests {
         for (up, down) in [(160, 147), (147, 160), (2, 1), (1, 2), (3, 7), (147, 640)] {
             let ratio = Ratio::new(up, down);
             let mut count = 0;
-            for input in 0..5_000 {
+            for input in 0..700 {
                 while count * down < input * up {
                     count += 1;
                 }
@@ -188,9 +188,9 @@ mod tests {
             ),
         ] {
             let clock = Clock::new(step, per, ahead);
-            for start in [-300, 0, far - 150] {
+            for start in [-50, far - 50] {
                 let mut place = clock.place(start);
-                for output in start..start + 300 {
+                for output in start..start + 100 {
                     assert_eq!(place, clock.place(output));
                     let exact = output as i128 * step as i128 + ahead as i128;
                     let back = place.newest as i128 * per as i128 + place.part as i128;

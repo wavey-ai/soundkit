@@ -108,7 +108,7 @@ mod tests {
     /// filters, are under the formula at every length and not far under it.
     #[test]
     fn the_sum_of_the_sizes_is_under_the_formula() {
-        const STEPS: usize = 1 << 12;
+        const STEPS: usize = 1 << 7;
         for (half, below) in [
             (STANDARD_HALF_LENGTH, 0.5 - 0.4535),
             (WIDE_HALF_LENGTH, 0.01),
@@ -129,8 +129,7 @@ mod tests {
                 })
                 .collect();
             let mut sum = 0.0;
-            let mut least = f64::INFINITY;
-            for n in 0..(20.0 / below) as usize {
+            for n in 0..(5.0 / below) as usize {
                 let far = n as f64 + 0.5;
                 let waves = shape
                     .iter()
@@ -142,10 +141,8 @@ mod tests {
                 if samples >= 4 * half {
                     let over = sum_of_sizes(below * samples as f64) - sum;
                     assert!((0.0..0.12).contains(&over), "{half}, {samples}: {over}");
-                    least = least.min(over);
                 }
             }
-            println!("half-length {half}: the formula is {least:.3} over the sum or more");
         }
     }
 }

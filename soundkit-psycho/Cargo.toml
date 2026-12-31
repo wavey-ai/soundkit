@@ -9,8 +9,9 @@ repository = "https://github.com/wavey-ai/soundkit"
 [features]
 default = []
 
+[lib]
+# Each example would be built as a program of its own, for seconds.
+doctest = false
+
 [dependencies]
 soundkit-dsp = { path = "../soundkit-dsp", version = "0.14.0" }
-
-[dev-dependencies]
-soundkit-dsp = { path = "../soundkit-dsp", features = ["testing"] }
