@@ -8,6 +8,11 @@ small speakers, and key profiles.
 code is the published model. Whether a model fits a piece of music is another
 question, and the last section says where it does not.
 
+A second reader then attacked the crate. What he found and what was done about
+it has [a section of its own](#what-a-second-reader-found). The figures here are
+from after that. Two parts are from before it and say so: the 319 changed versions
+and the comparison with older programs.
+
 ## What ran, and where
 
 One machine: Apple M4, macOS 27.2.1, rustc 1.100.0 (0ef1bc386, 2026-11-09).
@@ -24,32 +29,33 @@ Three targets:
 | `cargo fmt -p soundkit-psycho --check` | passed |
 | `cargo clippy -p soundkit-psycho --all-targets --all-features --no-deps -- -D warnings` | passed |
 | `cargo doc -p soundkit-psycho --all-features --no-deps`, warnings as errors | passed |
-| `cargo test -p soundkit-psycho` | 26 passed, 0 failed, 1 ignored |
-| the same with `--release` | 26 passed, 0 failed, 1 ignored |
+| `cargo test -p soundkit-psycho` | 27 passed, 0 failed, 1 ignored |
+| the same with `--release` | 27 passed, 0 failed, 1 ignored |
 | the known answers, the refusals, the second form and the golden files, in release, on x86-64 and wasm32 | passed; the test that reads the source folder is ignored on wasm32 |
 | `cargo build -p soundkit-psycho --target wasm32-unknown-unknown --release` | passed |
 | `cargo tree -p soundkit-psycho -e normal` | `soundkit-dsp` and nothing else |
-| `cargo test -p soundkit-dsp --release` | 32 passed, 0 failed, 2 ignored |
+| `cargo test -p soundkit-dsp --release` | 35 passed, 0 failed, 2 ignored |
 
 The ignored test prints the golden files. The planted faults ran on arm64 only.
 
 ## The same bits on three targets
 
-61 results are digested over their bits, and the digests are met on all three
-targets, on arm64 with and without optimisation.
+63 results are digested over their bits, and the digests are met on all three
+targets, on arm64 with and without optimisation. The 61 of the first form are as they
+were; one came to `masking` and one to `device`.
 
 | File | Digests | SHA-256 of the file |
 |---|---:|---|
 | `golden/scales.tsv` | 7 | `c790920cc96586e210a8aa8fa84e3f58a79fb6cf0e58f27190364a3ecf6ee33e` |
 | `golden/contour.tsv` | 12 | `a60cd1ce51ef3424bc375efe6fe661c7f1607c8ecbfd404649db01a1226935be` |
 | `golden/erb.tsv` | 6 | `3ca8e8a32610812b677baa185d40afa1b5570dcc7700aebfe1dda6acfa3bc5f7` |
-| `golden/masking.tsv` | 12 | `1bfc99869008e25266b2fbc356d71d2ae8f44cb8615932edb12cc8efcb092e0f` |
-| `golden/device.tsv` | 22 | `557a9231198aa99ba0e01802e1043c90d888794095fcb2b4799c8d47c1d1273d` |
+| `golden/masking.tsv` | 13 | `7221a278ff5e182d3d75d9e92070164ebac2d9ea1ce87267678b18a74ecde549` |
+| `golden/device.tsv` | 23 | `5ff23a92873a27b4839e1e6a8d17d9e41650ceaef62e15bcc4b5a1fd1c5df0c3` |
 | `golden/tonal.tsv` | 2 | `0875d0c7ae1cd7ffff29f079b986607b9beac3a10aa50ffa0c78a5695dec9f47` |
 
 ## Known answers
 
-66 checks have an answer that was worked out from the source, not from the code.
+78 checks have an answer that was worked out from the source, not from the code.
 The ones that say most:
 
 | Part | Known answer | Found |
@@ -67,14 +73,17 @@ The ones that say most:
 | Head | the far ear at 150 degrees | -20 dB far up |
 | Two speakers 14 cm apart at 32 cm | the far one comes later | 109.9 microseconds |
 | One speaker | the sides cancel | nothing is left of them |
+| A move | cuts by 38, 42, 60, 90 and 200 dB | each within 1e-6 dB |
+| A move | a low-pass that comes half way, five tones, `1 / (1 + x^8)` | -0.4, -14.4, -39.2, -67.2 and -97.4 dB, each within 0.05 dB |
+| Noise to mask | a voice in the rests of a bass | its frames count |
 | Key | 24 plain scales with their chord | 24 right |
 
 A second form of every model, written from the same sources with the maths of the
 standard library, agrees on noises that no hand can work out: masks within 1.8e-14,
 24 ways of listening, 2,388 steps.
 
-111 wrong versions of that second form (31 of the scales, 37 of the masking, 23 of the
-listening, 20 of the changes) are planted one at a time. **Every one is caught by a known
+126 wrong versions of that second form (33 of the scales, 42 of the masking, 23 of the
+listening, 28 of the changes) are planted one at a time. **Every one is caught by a known
 answer.** The ten that the design names:
 
 | Fault | Caught by |
@@ -91,7 +100,7 @@ answer.** The ten that the design names:
 | the key profiles rotated | `keys_of_plain_scales`, `profiles_name_their_keys` |
 
 A throwaway program outside the repository also changed one operator or one number of the
-source at a time and asked the known answers alone: every second place, and every third in
+first form of the source at a time and asked the known answers alone: every second place, and every third in
 `device`, without the rows of the contour's table, which have a check of their own. 319 changed
 versions compiled. The known answers caught 250 of them at first. The others showed what
 was missing: a second copy of the key profiles, the bins at 0 Hz and at half the rate, the edges
@@ -103,7 +112,9 @@ One is a gap: nothing tests that a bank of filters may have 2^24 weights and not
 
 ## Beside older programs
 
-These comparisons ran once, outside the repository.
+These comparisons ran once, outside the repository, on the first form of the crate. The total
+ratio would come out otherwise now for signals with pauses, because the older model leaves
+their frames out, as the first form did.
 
 | Against | On | Largest difference |
 |---|---|---:|
@@ -128,9 +139,20 @@ recordings that no longer exist, so they could not be worked again.
   **a band of noise counts as a tone**, since the flatness is that of the whole frame.
 - BS.1387-2 gives forward masking to the excitation. The design gives it to the threshold.
 - `noise_to_mask` returns the share of disturbed frames too (BS.1387-2, 4.6).
+- **`noise_to_mask` takes the difference of the samples for the noise.** BS.1387-2 takes
+  that of the sizes in the spectra (3.4, equation (62)). So a turn of the phase, the polarity
+  and a delay count here and not there: pink noise turned upside down gives some +14 dB, and
+  one sample late some +4 dB. No figure can be held against one of a PEAQ meter.
+- BS.1387-2 finds the first and the last sound by a fixed level (5.2.4.4). Here they are the
+  first and the last frame within 50 dB of the loudest one, whatever the level.
 - The design's list of bands from 500 Hz is the default of `EarConfig`. The range can be set,
   because the default leaves out the bass.
 - `level_change` takes a `Keying`: flags, or the envelope of a move with its ramps.
+- The floor of 40 dB asks the version without the move only. The design asked both, and then a
+  deeper cut cannot be read.
+- `BandChange` also says how many frames count on either side (`frames_on`, `frames_off`) and
+  whether nothing is left (`gone`), `Change` how many bands are `gone` at each ear, and `Nmr` how
+  many frames lie before and after the sound (`frames_left_out`).
 - `push`, `RoexBank::new` and `excitation` return a `Result`, and `key` an `Option`.
 
 ## Read, and not opened
@@ -144,6 +166,33 @@ Zwicker and Terhardt 1980 (Bark), Zwicker 1961 (the band edges), Schroeder, Atal
 (spreading, taken from Johnston), ISO 389-7, and ISO 226:2023, which has replaced the edition
 used here. Their formulas are those the literature repeats, and each module says so.
 
+## What a second reader found
+
+He read the sources and the standard and ran programs of his own, without changing a file. The
+findings on this crate were worked again here. All are real. Each repair of the code has a check
+that failed on the code as it was.
+
+| Finding | What was done |
+|---|---|
+| **A cut by more than 40 dB is misread**, 60 dB as 7.5 dB: the frames under the floor fell out, and the few next to the change stood for all | the floor asks the version without the move only. Of a band with nothing left there is no depth, and `gone` says so. Where the signal itself is soft for most of the time, the frames at the edges do not stand for it |
+| What sounds in a pause of the reference is in no figure, though the standard counts it | every frame from the first to the last sound counts, and `frames_left_out` gives the others |
+| Eight wrong versions pass every known answer: two floors, a change from 0.4 on, 48 and 45 dB for 50, two other places of the speakers, the threshold in quiet fed to the forward masking | checks for each. Three more passed that belong to `align` in `soundkit-dsp` |
+| The noise is not the one that the standard takes | the documentation and this document say so |
+| "A tone counts in one band only" does not hold at an edge, where it lies in two | said so, with a check |
+| `key` promises an order for keys that fit alike, and rounding chose | they are alike within 1e-12, and the order holds for the 62 rows that repeat after six half tones |
+
+**One planted fault was taken off the list, because it was right.** `GateOfOneSide` asked the floor of
+the version without the move only. What the crate did instead is planted in its place as
+`GateOfBothSides`, and six checks catch it. The check on soft frames had let a depth of -7.5 dB
+pass for a cut of 60 dB, since it asked for a depth over -40 dB or none. It asks for -60 dB now.
+
+Besides, 19 single places of the new code were changed one at a time in a copy, and the
+known answers asked. They let seven pass at first: four widths of the edge of a time, a step from
+nothing to nothing, the frames after the last sound, and keys that are nearly alike. Each has a
+check now and is caught.
+
+The repairs themselves have not been attacked by a second reader.
+
 ## What the models get wrong
 
 The documentation of each module says it in full. The worst:
@@ -152,6 +201,9 @@ The documentation of each module says it in full. The worst:
   is not made for a change of level: for 1 dB more, `noise_to_mask` gives -10 dB for pink
   noise and +10 dB for a bass with some hiss.
 - **It is deaf over 15.5 kHz.** The last band has a threshold of 137 dB SPL.
+- **It takes any change of the samples for noise**, a turn of the phase as well.
+- `level_change` reads no cut that goes under some 130 dB beneath the sound next to it, since
+  the window lets that one through. A sound that a move adds to silence is in no figure.
 - Its spreading does not grow with the level, so a loud bass covers more in truth.
 - The speaker is a plain band from 500 Hz to 10 kHz, and the head a ball in a free field. From
   1 to 8 kHz what is left of the sides belongs to one place of the head.
