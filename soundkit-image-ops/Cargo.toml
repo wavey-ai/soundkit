@@ -1,6 +1,6 @@
 [package]
 name = "soundkit-image-ops"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 license = "MIT"
 description = "Pure-Rust image processing pipeline, linear-light print/dither FX, and OKLab perceptual palette extraction."
